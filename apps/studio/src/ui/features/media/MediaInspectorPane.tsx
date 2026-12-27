@@ -191,7 +191,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     viewLargePhoto: '查看大图',
     unexhibitedRawPill: '未展出原图',
     exhibitAsSingle: '作为单图展出',
-    rawFooterNote: '原始照片文件保留在项目目录内，这里支持一键转为单图或打包进组照展出。',
+    rawFooterNote: '原始照片文件保留在项目目录内，可转为单图或打包进组照展出',
     saveFailed: '保存失败',
     unsavedEdits: '待保存改动',
     autoSaved: '已自动保存',
@@ -216,7 +216,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     fieldValuePlaceholder: '内容',
     removeFieldBtn: '删除此栏',
     collectionsMultiLabel: '所属合集（可多选）',
-    noCollectionsYet: '尚未创建合集，可在「合集管理」新建。',
+    noCollectionsYet: '尚未创建合集，可在「合集管理」新建',
     hideFromSiteTitle: '暂不公开',
     hideSeriesDesc: '开启后在展示站中暂时隐藏整组',
     hideSingleDesc: '开启后在展示站中暂时隐藏',
@@ -257,7 +257,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     viewLargePhoto: '檢視大圖',
     unexhibitedRawPill: '未展出原片',
     exhibitAsSingle: '作為單圖展出',
-    rawFooterNote: '原始照片檔案保留在專案目錄內，這裡支援一鍵轉為單圖或打包進組照展出。',
+    rawFooterNote: '原始照片檔案保留在專案目錄內，可轉為單圖或打包進組照展出',
     saveFailed: '儲存失敗',
     unsavedEdits: '待儲存改動',
     autoSaved: '已自動儲存',
@@ -282,7 +282,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     fieldValuePlaceholder: '內容',
     removeFieldBtn: '刪除此欄',
     collectionsMultiLabel: '所屬合集（可多選）',
-    noCollectionsYet: '尚未建立合集，可在「合集管理」新建。',
+    noCollectionsYet: '尚未建立合集，可在「合集管理」新建',
     hideFromSiteTitle: '暫不公開',
     hideSeriesDesc: '開啟後在展示站中暫時隱藏整組',
     hideSingleDesc: '開啟後在展示站中暫時隱藏',
@@ -324,7 +324,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     unexhibitedRawPill: 'Unexhibited raw',
     exhibitAsSingle: 'Exhibit as single work',
     rawFooterNote:
-      'Original files remain safely in your project folder; this view manages exhibitions without deleting source images.',
+      'Original files remain in your project folder; this view manages exhibitions without deleting source images',
     saveFailed: 'Save failed',
     unsavedEdits: 'Unsaved edits',
     autoSaved: 'Saved',
@@ -349,7 +349,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     fieldValuePlaceholder: 'Value',
     removeFieldBtn: 'Remove field',
     collectionsMultiLabel: 'Collections (multi-select)',
-    noCollectionsYet: 'No collections yet.',
+    noCollectionsYet: 'No collections yet',
     hideFromSiteTitle: 'Hide from site',
     hideSeriesDesc: 'Temporarily hide this series on published site',
     hideSingleDesc: 'Temporarily hide this work on published site',
@@ -391,7 +391,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     unexhibitedRawPill: '未展示原版',
     exhibitAsSingle: '単写真として展示',
     rawFooterNote:
-      '元の写真ファイルはプロジェクトフォルダー内に保持され、ここでワンクリックで単写真化や組写真への追加が行えます。',
+      '元の写真ファイルはプロジェクトフォルダー内に保持され、ここから単写真化や組写真への追加が行えます',
     saveFailed: '保存に失敗しました',
     unsavedEdits: '未保存の変更',
     autoSaved: '自動保存済み',
@@ -417,7 +417,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     fieldValuePlaceholder: '内容',
     removeFieldBtn: 'この項目を削除',
     collectionsMultiLabel: '所属コレクション（複数選択可）',
-    noCollectionsYet: 'コレクションがまだありません。「コレクション管理」から作成できます。',
+    noCollectionsYet: 'コレクションがまだありません（「コレクション管理」から作成可）',
     hideFromSiteTitle: '非公開にする',
     hideSeriesDesc: 'オンにすると公開サイトでこの組写真を一時非表示にします',
     hideSingleDesc: 'オンにすると公開サイトでこの作品を一時非表示にします',
@@ -837,7 +837,7 @@ function RawAssetInspector(props: {
         </div>
 
         <button
-          className="btn btn-primary btn-with-icon"
+          className="btn btn-with-icon mi-stage-action-btn"
           data-psb="mi-to-single-btn"
           disabled={props.readOnly || props.busyAction}
           onClick={() => {
@@ -1896,7 +1896,7 @@ function WorkQuickInspector(props: {
 
         {isSeries ? (
           <button
-            className="btn btn-primary btn-with-icon"
+            className="btn btn-with-icon mi-stage-action-btn"
             data-psb="mi-arrange-series-btn"
             onClick={() => props.onOpenWorkEditor(work.id)}
             style={{ width: '100%' }}
@@ -2089,9 +2089,7 @@ function WorkQuickInspector(props: {
                 <span>{text.addFieldBtn}</span>
               </button>
             </div>
-            {effectiveCustomFields.length === 0 ? (
-              <div className="mi-note-sub">{text.customFieldsHint}</div>
-            ) : (
+            {effectiveCustomFields.length === 0 ? null : (
               <div className="mi-cf-rows">
                 {effectiveCustomFields.map((cf, idx) => (
                   <div className="custom-field-row" key={cf.key || idx}>

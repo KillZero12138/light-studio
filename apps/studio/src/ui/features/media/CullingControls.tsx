@@ -17,19 +17,36 @@ export function CullingCornerBadges(props: {
     return null;
   }
   return (
-    <div className="psb-cull-badges" data-psb="cull-corner-badges">
+    <div
+      className="psb-cull-badges"
+      data-has-rejected={flag === 'rejected' ? 'true' : undefined}
+      data-psb="cull-corner-badges"
+    >
       {rating > 0 ? (
-        <span className="psb-cull-pill" data-psb="cull-badge-rating">
-          <StarIcon filled size={12} /> {rating}
+        <span
+          aria-label={messages.culling.ratingStars.replace('{n}', String(rating))}
+          className="psb-cull-pill"
+          data-psb="cull-badge-rating"
+          title={messages.culling.ratingStars.replace('{n}', String(rating))}
+        >
+          <StarIcon filled size={10} />
+          <span>{rating}</span>
         </span>
       ) : null}
       {flag === 'picked' ? (
-        <span className="psb-cull-pill" data-flag="picked" data-psb="cull-badge-flag">
-          <CheckIcon size={12} /> {messages.culling.flagPicked}
+        <span
+          aria-label={messages.culling.flagPicked}
+          className="psb-cull-pill"
+          data-flag="picked"
+          data-psb="cull-badge-flag"
+          title={messages.culling.flagPicked}
+        >
+          <CheckIcon size={12} />
         </span>
       ) : flag === 'rejected' ? (
         <span className="psb-cull-pill" data-flag="rejected" data-psb="cull-badge-flag">
-          <CloseIcon size={12} /> {messages.culling.flagRejected}
+          <CloseIcon size={12} />
+          <span>{messages.culling.flagRejected}</span>
         </span>
       ) : null}
     </div>

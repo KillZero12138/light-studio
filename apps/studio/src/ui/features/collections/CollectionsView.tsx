@@ -991,7 +991,6 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                 >
                   <WorkThumb assetId={summary?.coverAssetId ?? null} title={title} />
                 </a>
-                <span className="col-order-idx num">{String(idx + 1).padStart(2, '0')}</span>
                 <div
                   aria-label={interpolate(extra.workActionsAria, { title })}
                   className="col-card-actions"
@@ -1049,7 +1048,10 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
               </div>
               <a className="col-work-foot col-work-foot-link" href={workEditorHash(workId)}>
                 <div style={{ minWidth: 0 }}>
-                  <div className="col-work-name">{title}</div>
+                  <div className="col-work-name">
+                    <span className="col-order-num num">{String(idx + 1).padStart(2, '0')}</span>
+                    <span>{title}</span>
+                  </div>
                   <div className="col-work-sub">{subMeta}</div>
                 </div>
               </a>
@@ -1227,7 +1229,11 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
         <div className="col-side-head">
           <h2 className="col-side-title">{text.heading}</h2>
           <button
-            className="btn btn-primary btn-sm btn-with-icon"
+            className={
+              props.rows.length === 0
+                ? 'btn btn-primary btn-sm btn-with-icon'
+                : 'btn btn-sm btn-with-icon'
+            }
             data-psb="collection-new-open"
             disabled={readOnly}
             id="col-new-btn"
@@ -1505,7 +1511,15 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
 
               <div className="col-header-actions">
                 <button
-                  className="btn btn-primary btn-with-icon"
+                  className={
+                    (
+                      editableCol !== null
+                        ? editableCol.workIds.length > 0
+                        : uniqueCountFor(selected.id, true) > 0
+                    )
+                      ? 'btn btn-primary btn-with-icon'
+                      : 'btn btn-with-icon'
+                  }
                   data-psb="collection-add-works"
                   disabled={readOnly || props.opSaving}
                   id="col-pick-add"

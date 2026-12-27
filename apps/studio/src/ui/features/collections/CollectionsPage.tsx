@@ -813,22 +813,22 @@ interface TopicPanelText {
 
 const TOPIC_PANEL_TEXT: Readonly<Record<Locale, TopicPanelText>> = {
   'zh-CN': {
-    addedStatus: '已加入当前合集。',
+    addedStatus: '已加入当前合集',
     emptyTitle: '暂无可挑选的内容',
     assignedBadge: '已归类',
   },
   'zh-TW': {
-    addedStatus: '已加入目前合集。',
+    addedStatus: '已加入目前合集',
     emptyTitle: '暫無可挑選的內容',
     assignedBadge: '已歸類',
   },
   en: {
-    addedStatus: 'Added to collection.',
+    addedStatus: 'Added to collection',
     emptyTitle: 'Nothing to pick yet',
     assignedBadge: 'Assigned',
   },
   ja: {
-    addedStatus: '現在のコレクションに追加しました。',
+    addedStatus: '現在のコレクションに追加しました',
     emptyTitle: '選択できる項目がありません',
     assignedBadge: '追加済み',
   },

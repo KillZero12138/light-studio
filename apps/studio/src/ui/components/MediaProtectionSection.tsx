@@ -205,19 +205,97 @@ export function MediaProtectionSection(props: {
               </label>
             </div>
             <div className="st-row-ctrl st-row-control">
-              <Select
-                dataPsb="protection-watermark-mode"
+              <select
+                aria-hidden="true"
+                className="psb-sr-only"
+                data-psb="protection-watermark-mode"
                 disabled={props.disabled}
                 id="protection-wm-mode"
-                onValueChange={(nextValue) =>
-                  updateWatermark({ mode: nextValue as 'text' | 'logo' })
+                onChange={(event) =>
+                  updateWatermark({ mode: event.target.value as 'text' | 'logo' })
                 }
-                options={[
-                  { value: 'text', label: mp.watermarkModeText },
-                  { value: 'logo', label: mp.watermarkModeLogo },
-                ]}
+                tabIndex={-1}
                 value={normalized.watermark.mode}
-              />
+              >
+                <option value="text">{mp.watermarkModeText}</option>
+                <option value="logo">{mp.watermarkModeLogo}</option>
+              </select>
+              <div
+                aria-label={mp.watermarkMode}
+                className="psb-protection-mode-grid"
+                data-psb="protection-watermark-mode-cards"
+                role="radiogroup"
+              >
+                {(
+                  [
+                    { id: 'text', label: mp.watermarkModeText },
+                    { id: 'logo', label: mp.watermarkModeLogo },
+                  ] as const
+                ).map((opt) => {
+                  const active = normalized.watermark.mode === opt.id;
+                  return (
+                    <button
+                      aria-checked={active}
+                      className={
+                        active ? 'psb-protection-mode-btn is-active' : 'psb-protection-mode-btn'
+                      }
+                      data-psb={`protection-watermark-mode-${opt.id}`}
+                      disabled={props.disabled}
+                      key={opt.id}
+                      onClick={() => updateWatermark({ mode: opt.id })}
+                      role="radio"
+                      type="button"
+                    >
+                      {opt.id === 'text' ? (
+                        <svg
+                          aria-hidden="true"
+                          className="psb-protection-mode-icon"
+                          fill="none"
+                          height="16"
+                          viewBox="0 0 16 16"
+                          width="16"
+                        >
+                          <path
+                            d="M2.5 12.5L5.75 3.5L9 12.5M3.5 9.75H8M10.25 7.75C10.7 7.25 11.35 7 12.05 7C13.15 7 13.75 7.55 13.75 8.6V12.5M13.75 9.85H11.6C10.65 9.85 10.1 10.3 10.1 11.15C10.1 11.95 10.65 12.5 11.55 12.5C12.5 12.5 13.25 12.05 13.75 11.35"
+                            stroke="currentColor"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth="1.25"
+                          />
+                        </svg>
+                      ) : (
+                        <svg
+                          aria-hidden="true"
+                          className="psb-protection-mode-icon"
+                          fill="none"
+                          height="16"
+                          viewBox="0 0 16 16"
+                          width="16"
+                        >
+                          <rect
+                            height="11"
+                            rx="1.75"
+                            stroke="currentColor"
+                            strokeWidth="1.25"
+                            width="13"
+                            x="1.5"
+                            y="2.5"
+                          />
+                          <circle cx="5.25" cy="6" fill="currentColor" r="1.1" />
+                          <path
+                            d="M3 11.5L6.5 8.25L9.25 10.75L11.25 9L13.25 11.5"
+                            stroke="currentColor"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth="1.2"
+                          />
+                        </svg>
+                      )}
+                      <span>{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -289,22 +367,106 @@ export function MediaProtectionSection(props: {
               </label>
             </div>
             <div className="st-row-ctrl st-row-control">
-              <Select
-                dataPsb="protection-watermark-position"
+              <select
+                aria-hidden="true"
+                className="psb-sr-only"
+                data-psb="protection-watermark-position"
                 disabled={props.disabled}
                 id="protection-wm-position"
-                onValueChange={(nextValue) =>
-                  updateWatermark({ position: nextValue as WatermarkPositionView })
+                onChange={(event) =>
+                  updateWatermark({ position: event.target.value as WatermarkPositionView })
                 }
-                options={[
-                  { value: 'bottom-right', label: mp.posBottomRight },
-                  { value: 'bottom-left', label: mp.posBottomLeft },
-                  { value: 'top-right', label: mp.posTopRight },
-                  { value: 'top-left', label: mp.posTopLeft },
-                  { value: 'center', label: mp.posCenter },
-                ]}
+                tabIndex={-1}
                 value={normalized.watermark.position}
-              />
+              >
+                <option value="bottom-right">{mp.posBottomRight}</option>
+                <option value="bottom-left">{mp.posBottomLeft}</option>
+                <option value="top-right">{mp.posTopRight}</option>
+                <option value="top-left">{mp.posTopLeft}</option>
+                <option value="center">{mp.posCenter}</option>
+              </select>
+              {(() => {
+                const positions: readonly {
+                  readonly id: WatermarkPositionView;
+                  readonly label: string;
+                }[] = [
+                  { id: 'top-left', label: mp.posTopLeft },
+                  { id: 'top-right', label: mp.posTopRight },
+                  { id: 'center', label: mp.posCenter },
+                  { id: 'bottom-left', label: mp.posBottomLeft },
+                  { id: 'bottom-right', label: mp.posBottomRight },
+                ];
+                const activePositionLabel =
+                  positions.find((p) => p.id === normalized.watermark.position)?.label ??
+                  mp.posBottomRight;
+                return (
+                  <div className="psb-wm-pos-wrap">
+                    <div
+                      aria-label={mp.watermarkPosition}
+                      className="psb-wm-pos-canvas"
+                      data-psb="protection-watermark-position-canvas"
+                      role="radiogroup"
+                    >
+                      <svg
+                        aria-hidden="true"
+                        className="psb-wm-pos-guides"
+                        fill="none"
+                        viewBox="0 0 156 104"
+                      >
+                        <rect
+                          height="88"
+                          rx="3"
+                          stroke="currentColor"
+                          strokeDasharray="3 3"
+                          strokeWidth="0.9"
+                          width="140"
+                          x="8"
+                          y="8"
+                        />
+                        <line
+                          stroke="currentColor"
+                          strokeWidth="0.8"
+                          x1="78"
+                          x2="78"
+                          y1="14"
+                          y2="90"
+                        />
+                        <line
+                          stroke="currentColor"
+                          strokeWidth="0.8"
+                          x1="14"
+                          x2="142"
+                          y1="52"
+                          y2="52"
+                        />
+                      </svg>
+                      {positions.map((pos) => {
+                        const active = normalized.watermark.position === pos.id;
+                        return (
+                          <button
+                            aria-checked={active}
+                            aria-label={pos.label}
+                            className={active ? 'psb-wm-pos-dot is-active' : 'psb-wm-pos-dot'}
+                            data-pos={pos.id}
+                            data-psb={`protection-watermark-pos-${pos.id}`}
+                            disabled={props.disabled}
+                            key={pos.id}
+                            onClick={() => updateWatermark({ position: pos.id })}
+                            role="radio"
+                            title={pos.label}
+                            type="button"
+                          >
+                            <span aria-hidden="true" className="psb-wm-pos-mark" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span className="psb-wm-pos-readout" data-psb="protection-watermark-pos-label">
+                      {activePositionLabel}
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
@@ -412,19 +574,67 @@ export function MediaProtectionSection(props: {
               </label>
             </div>
             <div className="st-row-ctrl st-row-control">
-              <Select
-                dataPsb="protection-exif-theme"
+              <select
+                aria-hidden="true"
+                className="psb-sr-only"
+                data-psb="protection-exif-theme"
                 disabled={props.disabled}
                 id="protection-ef-theme"
-                onValueChange={(nextValue) =>
-                  updateExifFrame({ theme: nextValue as 'paper' | 'ink' })
+                onChange={(event) =>
+                  updateExifFrame({ theme: event.target.value as 'paper' | 'ink' })
                 }
-                options={[
-                  { value: 'paper', label: mp.exifFrameThemePaper },
-                  { value: 'ink', label: mp.exifFrameThemeInk },
-                ]}
+                tabIndex={-1}
                 value={normalized.exifFrame.theme}
-              />
+              >
+                <option value="paper">{mp.exifFrameThemePaper}</option>
+                <option value="ink">{mp.exifFrameThemeInk}</option>
+              </select>
+              <div
+                aria-label={mp.exifFrameTheme}
+                className="psb-mat-swatches"
+                data-psb="protection-exif-theme-cards"
+                role="radiogroup"
+              >
+                {(
+                  [
+                    { id: 'paper', label: mp.exifFrameThemePaper },
+                    { id: 'ink', label: mp.exifFrameThemeInk },
+                  ] as const
+                ).map((opt) => {
+                  const active = normalized.exifFrame.theme === opt.id;
+                  return (
+                    <button
+                      aria-checked={active}
+                      className={active ? 'psb-mat-swatch is-active' : 'psb-mat-swatch'}
+                      data-mat-theme={opt.id}
+                      data-psb={`protection-exif-theme-${opt.id}`}
+                      disabled={props.disabled}
+                      key={opt.id}
+                      onClick={() => updateExifFrame({ theme: opt.id })}
+                      role="radio"
+                      type="button"
+                    >
+                      <span aria-hidden="true" className={`psb-mat-mini psb-mat-mini--${opt.id}`}>
+                        <span className="psb-mat-photo">
+                          <svg
+                            className="psb-mat-photo-art"
+                            fill="none"
+                            preserveAspectRatio="none"
+                            viewBox="0 0 100 36"
+                          >
+                            <path d="M0 36L28 16L52 28L76 12L100 26V36H0Z" fill="currentColor" />
+                          </svg>
+                        </span>
+                        <span className="psb-mat-strip">
+                          <span className="psb-mat-tick psb-mat-tick--left" />
+                          <span className="psb-mat-tick psb-mat-tick--right" />
+                        </span>
+                      </span>
+                      <span className="psb-mat-swatch-label">{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -581,10 +791,11 @@ export function MediaProtectionSection(props: {
       </div>
 
       <div className="psb-protection-preview-card" data-psb="protection-live-preview">
-        <p className="st-row-sub" style={{ margin: 0 }}>
-          {mp.previewHint}
-          {normalized.antiTheft.enabled ? ` ${mp.previewRightClickTest}` : ''}
-        </p>
+        {normalized.antiTheft.enabled ? (
+          <p className="st-row-sub" style={{ margin: 0 }}>
+            {mp.previewRightClickTest}
+          </p>
+        ) : null}
 
         <div
           className="psb-protection-stage"
@@ -663,7 +874,7 @@ export function MediaProtectionSection(props: {
 
         <div className="st-theme-actions">
           <button
-            className="btn btn-primary btn-sm"
+            className="btn btn-sm"
             data-psb="protection-reapply-btn"
             disabled={props.disabled || props.reapplying || logoMissing}
             onClick={props.onSaveAndReapply}

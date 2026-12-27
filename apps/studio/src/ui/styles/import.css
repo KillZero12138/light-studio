@@ -28,11 +28,11 @@
   min-block-size: 34px;
   padding: 0 12px;
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
   color: var(--psb-text, var(--text));
   box-shadow: none;
-  transition-property: background-color, border-color, color, transform, box-shadow;
+  transition-property: background-color, border-color, color, box-shadow;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -66,10 +66,10 @@
 
 .import-flow-body .imp-readonly-banner,
 .imp-readonly-banner {
-  margin: 14px 24px 0;
+  margin: 12px 24px 0;
   padding: 12px 16px;
   border: 0;
-  border-radius: var(--psb-radius-md, 12px);
+  border-radius: var(--psb-radius-md, 8px);
   background: var(--psb-accent-dim, var(--gold-dim));
   color: var(--psb-text, var(--text));
   font-size: var(--psb-text-control, 14px);
@@ -87,21 +87,23 @@
   border: 0;
 }
 
-/* 宁静无框拖放岛（零虚线边框、零装饰角标线，仅以舒朗留白与极轻色阶呈现） */
+/* 暗房接触印相收片台：克制取景角标 + 宽幅虚线放片舞台 + 零发光圆徽 */
 .import-flow-body .imp-empty-stage {
-  padding: 36px 32px 48px;
+  padding: 32px;
 }
 
 .import-flow-body .imp-drop-box,
 :root[data-theme='light'] .import-flow-body .imp-drop-box {
-  max-width: 680px;
-  padding: 48px;
-  gap: 22px;
-  border: 0;
-  border-radius: var(--psb-radius-overlay, 20px);
+  width: 100%;
+  max-width: 820px;
+  min-height: 360px;
+  padding: 48px 40px 32px;
+  gap: 20px;
+  border: 1px dashed var(--psb-line-strong, var(--line-strong));
+  border-radius: var(--psb-radius-card-lg, 12px);
   background: var(--psb-surface, var(--surface-low));
   box-shadow: none;
-  transition-property: background-color, box-shadow;
+  transition-property: background-color, border-color;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -109,32 +111,37 @@
 .import-flow-body[data-drag-over='true'] .imp-drop-box,
 :root[data-theme='light'] .import-flow-body[data-drag-over='true'] .imp-drop-box {
   background: var(--psb-accent-dim, var(--gold-dim));
-  box-shadow: inset 0 0 0 2px var(--psb-accent, var(--accent));
+  border-style: solid;
+  border-color: var(--psb-accent, var(--accent));
+  box-shadow: none;
 }
 
 .import-flow-body .imp-corner {
-  opacity: 0;
+  border-color: var(--psb-line-strong, var(--line-strong));
+  opacity: 0.65;
 }
 
 .import-flow-body .imp-drop-emblem {
-  width: 56px;
-  height: 56px;
-  border: 0;
-  background: var(--psb-accent-dim, var(--gold-dim));
-  color: var(--psb-accent, var(--accent));
+  width: 44px;
+  height: 44px;
+  border-radius: var(--psb-radius-md, 8px);
+  border: 1px solid var(--psb-line-strong, var(--line-strong));
+  background: transparent;
+  color: var(--psb-text-muted, var(--text-muted));
+  box-shadow: none;
 }
 
 .import-flow-body .imp-drop-emblem svg {
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
 }
 
 .import-flow-body .imp-drop-heading {
   font-family: var(--psb-font-sans, var(--font-sans));
-  font-size: 24px;
+  font-size: 22px;
   font-weight: var(--psb-weight-semibold, 600);
   line-height: 1.25;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   color: var(--psb-text, var(--text));
 }
 
@@ -147,23 +154,38 @@
   text-wrap: pretty;
 }
 
-.import-flow-body .imp-hero-btn {
-  min-block-size: 42px;
-  padding: 0 24px;
-  border-radius: var(--psb-radius-pill, 9999px);
-  border: 1px solid transparent;
-  font-size: var(--psb-text-body, 15px);
-  font-weight: var(--psb-weight-medium, 500);
+.imp-spec-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 20px;
+  width: 100%;
+  margin-top: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--psb-line-soft, var(--line));
+  font-size: var(--psb-text-caption, 12px);
+  color: var(--psb-text-subtle, var(--text-dim));
 }
 
-/* 次操作（「选择文件夹」）：克制细描边 + 轻透底色，与实心主按钮「选择照片」层次分明 */
+.import-flow-body .imp-hero-btn {
+  min-block-size: 40px;
+  padding: 0 20px;
+  border-radius: var(--psb-radius-md, 8px);
+  border: 1px solid transparent;
+  font-size: var(--psb-text-control, 14px);
+  font-weight: var(--psb-weight-medium, 500);
+  box-shadow: none;
+}
+
+/* 次操作（「选择文件夹」）：克制细描边 + 轻透底色 */
 .import-flow-body .imp-hero-btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
   padding: 0 20px;
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
   background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
-  color: var(--psb-accent, var(--accent));
+  color: var(--psb-text, var(--text));
   box-shadow: none;
-  transition-property: background-color, border-color, color, transform, box-shadow;
+  transition-property: background-color, border-color, color, box-shadow;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -173,28 +195,28 @@
   .imp-hero-btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
   border: 1px solid var(--psb-btn-outline-border, rgb(15 23 42 / 13%));
   background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2.5%));
-  color: var(--psb-accent, var(--accent));
+  color: var(--psb-text, var(--text));
   box-shadow: none;
 }
 
 .imp-dir-form {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
-  max-width: 520px;
+  max-width: 560px;
 }
 
 .imp-dir-input {
   flex: 1 1 auto;
   min-width: 0;
   height: 40px;
-  padding: 0 16px;
-  border: 1px solid transparent;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 0 12px;
+  border: 1px solid var(--psb-line-soft, var(--line));
+  border-radius: var(--psb-radius-md, 8px);
   background: var(--psb-input-bg, #1e232d);
   color: var(--psb-text, var(--text));
-  font-size: 14.5px;
+  font-size: 14px;
 }
 
 :root[data-theme='light'] .imp-dir-input {
@@ -207,15 +229,16 @@
   outline: none;
 }
 
-/* Apple-pill「扫描目录」与底栏主 CTA（深浅双主题均具清晰禁用态可读对比度） */
+/* 「扫描目录」与底栏主 CTA（克制 8px 圆角，无蓝晕） */
 .import-flow-body .imp-dir-form .btn-primary,
 .import-flow-body .imp-bottom-actions .btn-primary {
   min-block-size: 40px;
-  padding: 0 22px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 0 20px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: var(--psb-weight-semibold, 600);
+  box-shadow: none;
 }
 
 .import-flow-body .imp-dir-form .btn-primary:disabled,
@@ -299,11 +322,11 @@
   min-block-size: 32px;
   padding: 0 12px;
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
-  color: var(--psb-accent, var(--accent));
+  color: var(--psb-text, var(--text));
   box-shadow: none;
-  transition-property: background-color, border-color, color, transform, box-shadow;
+  transition-property: background-color, border-color, color, box-shadow;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -315,7 +338,7 @@
   .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
   border: 1px solid var(--psb-btn-outline-border, rgb(15 23 42 / 13%));
   background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2.5%));
-  color: var(--psb-accent, var(--accent));
+  color: var(--psb-text, var(--text));
   box-shadow: none;
 }
 
@@ -354,7 +377,7 @@
   color: var(--psb-text-subtle, var(--text-dim));
 }
 
-/* 队列卡片：无框 16px 柔弧卡、原比例看片槽与中性 1px 图片内描边 */
+/* 队列卡片：克制 10px 暗房边框卡、原比例看片槽与零静态投影 */
 .import-flow-body .imp-contact-scroll {
   padding: 16px 24px 32px;
   background: var(--psb-bg, var(--surface-high));
@@ -362,24 +385,24 @@
 
 .import-flow-body .imp-contact-grid {
   grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
-  gap: 18px;
+  gap: 16px;
 }
 
 .import-flow-body .imp-card,
 :root[data-theme='light'] .import-flow-body .imp-card {
-  border-radius: 16px;
-  border: 2px solid transparent;
+  border-radius: var(--psb-radius-lg, 10px);
+  border: 1px solid var(--psb-line-card, var(--line-soft));
   background: var(--psb-surface, var(--surface));
-  box-shadow: var(--psb-shadow-card, none);
-  transition-property: border-color, transform, box-shadow, opacity;
+  box-shadow: none;
+  transition-property: border-color, opacity;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 @media (hover: hover) and (pointer: fine) {
   .import-flow-body .imp-card[data-selectable='true']:hover {
-    transform: translateY(-2px);
-    box-shadow: var(--psb-shadow-popover, var(--shadow));
+    border-color: var(--psb-line-strong, var(--line-strong));
+    box-shadow: none;
   }
 }
 
@@ -393,12 +416,12 @@
 }
 
 .import-flow-body .imp-photo-stage {
-  padding: 12px;
+  padding: 8px;
   background: var(--psb-canvas-stage, var(--surface-low));
 }
 
 .import-flow-body .imp-photo-stage img {
-  border-radius: 8px;
+  border-radius: var(--psb-radius-xs, 4px);
   outline: 1px solid var(--psb-img-outline, oklch(1 0 0 / 0.1));
   outline-offset: -1px;
 }
@@ -406,16 +429,16 @@
 .import-flow-body .imp-card-check {
   width: 22px;
   height: 22px;
-  border-radius: 7px;
+  border-radius: var(--psb-radius-xs, 4px);
   font-weight: var(--psb-weight-semibold, 600);
 }
 
 .import-flow-body .imp-card-zoom,
 :root[data-theme='light'] .import-flow-body .imp-card-zoom {
-  inline-size: 32px;
-  block-size: 32px;
+  inline-size: 30px;
+  block-size: 30px;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: rgb(11 13 17 / 82%);
   color: #f8fafc;
   backdrop-filter: none;
@@ -423,7 +446,7 @@
 }
 
 .import-flow-body .imp-card-foot {
-  padding: 12px 14px;
+  padding: 12px 12px 4px;
   border-top: 0;
 }
 
@@ -433,10 +456,10 @@
 }
 
 .import-flow-body .imp-tag {
-  padding: 3px 10px;
+  padding: 2px 8px;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
-  font-size: 12.5px;
+  border-radius: var(--psb-radius-xs, 4px);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -490,7 +513,7 @@
   color: var(--psb-text, var(--text));
   font-size: 12.5px;
   font-weight: var(--psb-weight-semibold, 600);
-  letter-spacing: 0.04em;
+  letter-spacing: 0;
 }
 
 .imp-format-note {
@@ -526,6 +549,12 @@
   background: var(--psb-accent, var(--gold));
 }
 
+.import-flow-body .imp-card-meta {
+  font-size: var(--psb-text-caption, 12px);
+  font-variant-numeric: tabular-nums;
+  color: var(--psb-text-subtle, var(--text-dim));
+}
+
 .import-flow-body .imp-exif-chip {
   padding: 0;
   border: 0;
@@ -536,7 +565,7 @@
 
 .imp-exif-chip.is-error {
   padding: 2px 8px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-xs, 4px);
   color: var(--psb-danger, var(--danger));
   border-color: transparent;
   background: var(--psb-danger-dim, rgb(229 111 106 / 14%));
@@ -545,15 +574,15 @@
 .imp-card-remove,
 :root[data-theme='light'] .imp-card-remove {
   margin-left: auto;
-  padding: 3px 8px;
+  padding: 4px 8px;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text-muted, var(--text-dim));
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   cursor: pointer;
-  transition-property: color, background-color, transform;
+  transition-property: color, background-color;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -623,14 +652,14 @@
 
 .import-flow-body .imp-bottom-actions .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
   min-block-size: 36px;
-  padding: 0 14px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 0 12px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
   background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
   color: var(--psb-text, var(--text));
   font-size: var(--psb-text-control, 14px);
   box-shadow: none;
-  transition-property: background-color, border-color, color, transform, box-shadow;
+  transition-property: background-color, border-color, color, box-shadow;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -738,9 +767,9 @@
   width: 184px;
   min-width: 136px;
   height: 36px;
-  padding: 0 14px;
-  border: 1px solid transparent;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 0 12px;
+  border: 1px solid var(--psb-line-soft, var(--line));
+  border-radius: var(--psb-radius-md, 8px);
   background: var(--psb-input-bg, #1e232d);
   font-size: 13.5px;
 }
@@ -752,7 +781,7 @@
 .imp-done-text {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 
