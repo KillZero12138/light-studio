@@ -85,43 +85,84 @@
   flex-shrink: 0;
 }
 
-/* 三步快速入门条（紧凑单行短语，零大段文字墙） */
+/* 三步连贯横向进度轨（01 ── 02 ── 03） */
 .psb-ai-steps {
   list-style: none;
-  margin: 2px 0 0;
-  padding: 14px 0 0;
+  margin: 4px 0 0;
+  padding: 16px 0 0;
   border-top: 1px solid var(--psb-line-soft);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 28px;
+  gap: 12px 16px;
 }
 
 .psb-ai-step {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 180px;
+}
+
+.psb-ai-step:last-child {
+  flex: 0 1 auto;
 }
 
 .psb-ai-step-num {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--psb-radius-sm, 6px);
+  border: 1px solid var(--psb-line);
+  background: transparent;
   font-family: var(--psb-font-mono);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: var(--psb-weight-semibold, 600);
   font-variant-numeric: tabular-nums;
-  color: var(--psb-accent);
-  line-height: 1.4;
+  color: var(--psb-text-subtle);
+  line-height: 1;
   flex-shrink: 0;
 }
 
-.psb-ai-step-text {
-  font-size: 14.5px;
-  font-weight: var(--psb-weight-medium, 500);
+.psb-ai-step[data-step-state='done'] .psb-ai-step-num {
+  border-color: var(--psb-line-strong);
+  background: var(--psb-surface);
   color: var(--psb-text);
-  line-height: 1.45;
 }
 
-/* 按钮体系：显式次要操作克制细边 + 极轻底色，主操作唯一实心苹果蓝胶囊 */
+.psb-ai-step[data-step-state='active'] .psb-ai-step-num {
+  border-color: var(--psb-accent);
+  background: var(--psb-accent-dim);
+  color: var(--psb-accent);
+}
+
+.psb-ai-step-text {
+  font-size: 14px;
+  font-weight: var(--psb-weight-medium, 500);
+  color: var(--psb-text-muted);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.psb-ai-step[data-step-state='done'] .psb-ai-step-text,
+.psb-ai-step[data-step-state='active'] .psb-ai-step-text {
+  color: var(--psb-text);
+}
+
+.psb-ai-step-rail-line {
+  flex: 1 1 24px;
+  height: 1px;
+  min-width: 16px;
+  background: var(--psb-line-soft);
+}
+
+.psb-ai-step[data-step-state='done'] .psb-ai-step-rail-line {
+  background: var(--psb-line-strong);
+}
+
+/* 按钮体系：克制小圆角，次要操作中性细边，唯一主操作实心强调 */
 .psb-ai-hub .btn {
   display: inline-flex;
   align-items: center;
@@ -131,11 +172,11 @@
   height: auto;
   padding: 0 16px;
   border: 1px solid transparent;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   background: transparent;
-  color: var(--psb-accent);
+  color: var(--psb-text);
   font-family: inherit;
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: var(--psb-weight-medium, 500);
   text-decoration: none;
   cursor: pointer;
@@ -144,34 +185,34 @@
       var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
     border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
     color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform var(--psb-motion-press, 100ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .psb-ai-hub .btn:not(.btn-primary):not(.btn-danger) {
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
-  background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
-  color: var(--psb-accent);
+  background: var(--psb-btn-outline-bg, rgb(255 255 255 / 3.5%));
+  color: var(--psb-text);
 }
 
 :root[data-theme='light'] .psb-ai-hub .btn:not(.btn-primary):not(.btn-danger),
 .psb-theme[data-theme='light'] .psb-ai-hub .btn:not(.btn-primary):not(.btn-danger) {
-  border: 1px solid var(--psb-btn-outline-border, rgb(15 23 42 / 13%));
-  background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2.5%));
-  color: var(--psb-accent);
+  border: 1px solid var(--psb-btn-outline-border, rgb(15 23 42 / 14%));
+  background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2%));
+  color: var(--psb-text);
 }
 
 .psb-ai-hub .btn.btn-sm {
   min-height: 36px;
-  padding: 0 14px;
+  padding: 0 12px;
+  border-radius: var(--psb-radius-sm, 6px);
   font-size: 14px;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .psb-ai-hub .btn:not(.btn-primary):not(.btn-danger):hover:not(:disabled) {
-    background: var(--psb-btn-outline-hover-bg, rgb(255 255 255 / 9%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(255 255 255 / 20%));
-    color: var(--psb-accent-hover, var(--psb-accent));
+    background: var(--psb-btn-outline-hover-bg, rgb(255 255 255 / 8%));
+    border-color: var(--psb-btn-outline-hover-border, rgb(255 255 255 / 22%));
+    color: var(--psb-text);
   }
 
   :root[data-theme='light']
@@ -180,14 +221,14 @@
   .psb-theme[data-theme='light']
     .psb-ai-hub
     .btn:not(.btn-primary):not(.btn-danger):hover:not(:disabled) {
-    background: var(--psb-btn-outline-hover-bg, rgb(15 23 42 / 6%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(15 23 42 / 22%));
-    color: var(--psb-accent-hover, var(--psb-accent));
+    background: var(--psb-btn-outline-hover-bg, rgb(15 23 42 / 5%));
+    border-color: var(--psb-btn-outline-hover-border, rgb(15 23 42 / 24%));
+    color: var(--psb-text);
   }
 }
 
 .psb-ai-hub .btn:active:not(:disabled) {
-  transform: scale(0.97);
+  opacity: 0.92;
 }
 
 .psb-ai-hub .btn:focus-visible {
@@ -196,25 +237,25 @@
 }
 
 .psb-ai-hub .btn.btn-primary {
-  min-height: 44px;
-  padding: 0 24px;
+  min-height: 40px;
+  padding: 0 20px;
   background: var(--psb-accent-solid);
-  border: 0;
+  border: 1px solid transparent;
   color: var(--psb-accent-ink, #ffffff);
-  font-size: 15px;
+  font-size: 14.5px;
 }
 
 .psb-ai-hub .btn.btn-primary.btn-sm {
-  min-height: 44px;
-  padding: 0 22px;
-  font-size: 15px;
+  min-height: 36px;
+  padding: 0 16px;
+  font-size: 14px;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .psb-ai-hub .btn.btn-primary:hover:not(:disabled) {
     background: var(--psb-accent-solid-hover);
     color: var(--psb-accent-ink, #ffffff);
-    box-shadow: 0 4px 16px color-mix(in srgb, var(--psb-accent-solid) 32%, transparent);
+    box-shadow: none;
   }
 }
 
@@ -281,21 +322,22 @@
   line-height: 1.25;
 }
 
-/* 安全把关三档卡片：大尺度、读得懂、轻色阶区分 */
+/* 安全把关三档选项：推荐项主次拉差 + 极简路径图，打破三等分盒子感 */
 .psb-ai-tier-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 18px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr) minmax(0, 1fr);
+  gap: 20px;
 }
 
 .psb-ai-tier-btn {
   display: flex;
-  align-items: flex-start;
-  gap: 14px;
-  padding: 22px 24px;
-  border-radius: 18px;
-  border: 1.5px solid transparent;
-  background: rgb(255 255 255 / 3.5%);
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding: 16px 20px;
+  border-radius: var(--psb-radius-lg, 10px);
+  border: 1px solid var(--psb-line-soft);
+  background: transparent;
   color: var(--psb-text);
   font-family: inherit;
   text-align: left;
@@ -304,19 +346,19 @@
   transition:
     background-color var(--psb-motion-fast, 160ms)
       var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform var(--psb-motion-press, 100ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.psb-ai-tier-btn[data-recommended='true']:not(.psb-ai-tier-btn--active) {
+  border-color: var(--psb-line);
+  background: var(--psb-surface);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .psb-ai-tier-btn:hover:not(.psb-ai-tier-btn--active) {
-    background: var(--psb-action-hover-bg, rgb(255 255 255 / 7%));
+    border-color: var(--psb-line-strong);
+    background: var(--psb-action-hover-bg, var(--psb-hover-subtle));
   }
-}
-
-.psb-ai-tier-btn:active:not(:disabled) {
-  transform: scale(0.985);
 }
 
 .psb-ai-tier-btn:focus-visible {
@@ -326,21 +368,24 @@
 
 .psb-ai-tier-btn--active {
   border-color: var(--psb-accent);
-  background: rgb(92 156 255 / 10%);
+  background: var(--psb-accent-dim);
 }
 
-.psb-ai-tier-icon {
-  margin-top: 2px;
-  flex-shrink: 0;
-  color: var(--psb-accent);
-  display: inline-flex;
-}
-
-.psb-ai-tier-body {
+.psb-ai-tier-top {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  min-width: 0;
+}
+
+.psb-ai-tier-flow {
+  color: var(--psb-text-subtle);
+  flex-shrink: 0;
+}
+
+.psb-ai-tier-btn--active .psb-ai-tier-flow {
+  color: var(--psb-accent);
 }
 
 .psb-ai-tier-title-row {
@@ -351,7 +396,7 @@
 }
 
 .psb-ai-tier-title {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: var(--psb-weight-semibold, 600);
   color: var(--psb-text);
   line-height: 1.3;
@@ -360,18 +405,18 @@
 .psb-ai-tier-tag {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 2px 8px;
+  border-radius: var(--psb-radius-xs, 4px);
   background: var(--psb-accent-dim);
   color: var(--psb-accent);
   font-size: 12px;
   font-weight: var(--psb-weight-semibold, 600);
-  line-height: 1.4;
+  line-height: 1.35;
 }
 
 .psb-ai-tier-sub {
-  font-size: 14.5px;
-  line-height: 1.65;
+  font-size: 14px;
+  line-height: 1.55;
   color: var(--psb-text-muted);
 }
 
@@ -435,46 +480,47 @@
   box-shadow: inset 0 -2px 0 var(--psb-tab-indicator, var(--psb-accent));
 }
 
-/* 接入方式引导条：徽章 + 一句话说明适用场景与用法 */
+/* 接入方式引导行：无框左发丝线提示，杜绝框套框 */
 .psb-ai-method-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
-  padding: 12px 16px;
-  border-radius: 14px;
+  padding: 4px 0 4px 16px;
+  border-radius: 0;
   border: 0;
-  background: rgb(92 156 255 / 7%);
+  border-left: 2px solid var(--psb-accent);
+  background: transparent;
   min-width: 0;
 }
 
 .psb-ai-method-badge {
   display: inline-flex;
   align-items: center;
-  padding: 2px 10px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 2px 8px;
+  border-radius: var(--psb-radius-xs, 4px);
   background: var(--psb-accent-dim);
   color: var(--psb-accent);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: var(--psb-weight-semibold, 600);
-  line-height: 1.45;
+  line-height: 1.4;
   flex-shrink: 0;
 }
 
 .psb-ai-method-text {
   margin: 0;
   flex: 1 1 260px;
-  font-size: 14.5px;
+  font-size: 14px;
   line-height: 1.55;
-  color: var(--psb-text);
+  color: var(--psb-text-muted);
 }
 
-/* 11 端 AI 客户端选择器：开放式文字页签（零 11 枚灰胶囊） */
+/* 11 端 AI 客户端选择器：紧凑单行排布，避免末项 Jan 孤儿换行 */
 .psb-ai-clients {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 22px;
+  gap: 4px 16px;
   border-bottom: 1px solid var(--psb-line-soft);
 }
 
@@ -484,21 +530,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-block-size: 38px;
-  padding: 5px 2px 9px;
+  min-block-size: 36px;
+  padding: 4px 0 8px;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--psb-text-muted);
   font-family: inherit;
-  font-size: 14.5px;
+  font-size: 13.5px;
   font-weight: var(--psb-weight-medium, 500);
   cursor: pointer;
   white-space: nowrap;
   transition:
     color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform var(--psb-motion-press, 100ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -529,12 +574,13 @@
 
 .psb-ai-notice,
 .psb-ai-guide {
-  padding: 14px 18px;
+  padding: 4px 0 4px 16px;
   border: 0;
-  border-radius: 14px;
-  background: var(--psb-accent-dim);
-  color: var(--psb-text);
-  font-size: 14.5px;
+  border-left: 2px solid var(--psb-accent);
+  border-radius: 0;
+  background: transparent;
+  color: var(--psb-text-muted);
+  font-size: 14px;
   line-height: 1.6;
 }
 
@@ -582,70 +628,265 @@
   overflow-wrap: anywhere;
 }
 
-/* 轻柔状态标签（中性态去底色，语义态柔和着色） */
+/* 状态标签：收紧小圆角，仅用于特别/异常信息 */
 .psb-ai-badge {
   display: inline-flex;
   align-items: center;
   padding: 2px 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-xs, 4px);
   border: 0;
   background: transparent;
   color: var(--psb-text-muted);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: var(--psb-weight-medium, 500);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
 .psb-ai-badge--ok {
-  padding: 4px 12px;
+  padding: 2px 8px;
   background: var(--psb-success-dim);
   color: var(--psb-success);
 }
 
 .psb-ai-badge--warn {
-  padding: 4px 12px;
+  padding: 2px 8px;
   background: var(--psb-warning-dim);
   color: var(--psb-warning);
 }
 
 .psb-ai-badge--error {
-  padding: 4px 12px;
+  padding: 2px 8px;
   background: var(--psb-danger-dim);
   color: var(--psb-danger);
+}
+
+.psb-ai-token-meta,
+.psb-ai-token-state,
+.psb-ai-audit-ok {
+  font-size: 13px;
+  color: var(--psb-text-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 
 .psb-ai-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 20px 28px;
+  gap: 20px 24px;
+}
+
+/* 摄影品味档案：4 组可视化暗房样本选板（组内紧凑 8px，组间呼吸 24px） */
+.psb-ai-taste-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px 28px;
+}
+
+.psb-ai-specimen-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.psb-ai-specimen-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 8px 10px;
+  border-radius: var(--psb-radius-md, 8px);
+  border: 1px solid var(--psb-line-soft);
+  background: transparent;
+  color: var(--psb-text-muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: var(--psb-weight-medium, 500);
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    background-color var(--psb-motion-fast, 160ms)
+      var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .psb-ai-specimen-card:hover:not(.is-active):not(:disabled) {
+    border-color: var(--psb-line-strong);
+    background: var(--psb-action-hover-bg, var(--psb-hover-subtle));
+    color: var(--psb-text);
+  }
+}
+
+.psb-ai-specimen-card.is-active {
+  border-color: var(--psb-accent);
+  background: var(--psb-accent-dim);
+  color: var(--psb-text);
+  font-weight: var(--psb-weight-semibold, 600);
+}
+
+.psb-ai-specimen-card:focus-visible {
+  outline: none;
+  box-shadow: var(--psb-focus);
+}
+
+.psb-ai-specimen-card:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.psb-ai-specimen-svg {
+  display: block;
+  width: 64px;
+  height: 40px;
+  flex-shrink: 0;
+}
+
+.psb-ai-specimen-svg .psb-spec-frame {
+  fill: var(--psb-surface-raised, var(--psb-surface));
+  stroke: var(--psb-line-strong);
+  stroke-width: 1;
+}
+
+.psb-ai-specimen-card.is-active .psb-ai-specimen-svg .psb-spec-frame {
+  stroke: var(--psb-accent);
+}
+
+.psb-ai-specimen-svg .psb-spec-mat {
+  fill: var(--psb-surface);
+  stroke: var(--psb-line);
+  stroke-width: 1;
+}
+
+.psb-ai-specimen-svg .psb-spec-ink {
+  fill: var(--psb-text);
+}
+
+.psb-ai-specimen-svg .psb-spec-ink-muted {
+  fill: var(--psb-text-subtle);
+}
+
+.psb-ai-specimen-svg .psb-spec-accent {
+  fill: var(--psb-accent);
+}
+
+.psb-ai-specimen-label {
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* 令牌权限与有效期紧凑分段条 */
+.psb-ai-seg-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.psb-ai-seg-strip-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--psb-radius-sm, 6px);
+  border: 1px solid var(--psb-line-soft);
+  background: transparent;
+  color: var(--psb-text-muted);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: var(--psb-weight-medium, 500);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background-color var(--psb-motion-fast, 160ms)
+      var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .psb-ai-seg-strip-btn:hover:not(.is-active):not(:disabled) {
+    border-color: var(--psb-line-strong);
+    color: var(--psb-text);
+  }
+}
+
+.psb-ai-seg-strip-btn.is-active {
+  border-color: var(--psb-accent);
+  background: var(--psb-accent-dim);
+  color: var(--psb-accent);
+  font-weight: var(--psb-weight-semibold, 600);
+}
+
+.psb-ai-seg-strip-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--psb-focus);
+}
+
+.psb-ai-taste-rules-field {
+  margin-top: 8px;
+  padding-top: 20px;
+  border-top: 1px solid var(--psb-line-soft);
+}
+
+.psb-ai-taste-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
 }
 
 .psb-ai-field {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
 }
 
+/* 与视觉选卡 / 分段条双向同步的 Base UI Select 无视觉占位镜像 */
+.psb-ai-field .psb-select-trigger.psb-ai-sr-mirror,
+:root[data-theme='light'] .psb-ai-field .psb-select-trigger.psb-ai-sr-mirror,
+.psb-theme[data-theme='light'] .psb-ai-field .psb-select-trigger.psb-ai-sr-mirror {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
+  width: 2px;
+  min-width: 2px;
+  height: 2px;
+  min-height: 2px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  opacity: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  background: transparent;
+  box-shadow: none;
+}
+
 .psb-ai-field label {
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: var(--psb-weight-medium, 500);
   color: var(--psb-text-muted);
 }
 
-/* 文本输入框保持清晰内凹填充，下拉选择器轻盈易辨 */
+/* 文本输入框与多行手记区保持克制 8px 圆角 */
 .psb-ai-field input,
+.psb-ai-field textarea,
 .psb-ai-tokens .psb-ai-inline-field input {
   width: 100%;
-  min-height: 44px;
-  padding: 10px 16px;
-  border-radius: var(--psb-radius-md, 12px);
-  border: 1px solid transparent;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--psb-radius-md, 8px);
+  border: 1px solid var(--psb-line-soft);
   background-color: var(--psb-input-bg, #1e232d);
   color: var(--psb-text);
   font-family: inherit;
-  font-size: 15px;
+  font-size: 14.5px;
+  line-height: 1.55;
   transition:
     background-color var(--psb-motion-fast, 160ms)
       var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
@@ -653,15 +894,20 @@
     box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
+.psb-ai-field textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+
 .psb-ai-field select {
   appearance: none;
   -webkit-appearance: none;
   width: 100%;
-  min-height: 44px;
-  padding: 9px 38px 9px 14px;
-  border-radius: var(--psb-radius-md, 12px);
-  border: 1px solid transparent;
-  background-color: rgb(255 255 255 / 3.5%);
+  min-height: 40px;
+  padding: 8px 36px 8px 12px;
+  border-radius: var(--psb-radius-md, 8px);
+  border: 1px solid var(--psb-line-soft);
+  background-color: var(--psb-surface);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%239fa6b5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 14px center;
@@ -687,6 +933,8 @@
 .psb-ai-field select:focus-visible,
 .psb-ai-field input:focus,
 .psb-ai-field input:focus-visible,
+.psb-ai-field textarea:focus,
+.psb-ai-field textarea:focus-visible,
 .psb-ai-tokens .psb-ai-inline-field input:focus,
 .psb-ai-tokens .psb-ai-inline-field input:focus-visible {
   outline: none;
@@ -715,10 +963,10 @@
 .psb-ai-token-once {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   padding: 16px 20px;
-  border-radius: 16px;
-  border: 0;
+  border-radius: var(--psb-radius-lg, 10px);
+  border: 1px solid var(--psb-warning-line, var(--psb-line-soft));
   background: var(--psb-warning-dim);
   min-width: 0;
 }
@@ -790,21 +1038,21 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 18px;
-  border-radius: 14px;
+  padding: 12px 16px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 0;
   background: var(--psb-danger-dim);
   color: var(--psb-danger);
-  font-size: 14.5px;
+  font-size: 14px;
 }
 
 .psb-ai-probe-box {
-  padding: 14px 18px;
-  border-radius: 14px;
+  padding: 12px 16px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 0;
   background: var(--psb-success-dim);
   color: var(--psb-text);
-  font-size: 14.5px;
+  font-size: 14px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
@@ -815,10 +1063,10 @@
 }
 
 .psb-ai-feedback {
-  padding: 14px 18px;
-  border-radius: 14px;
+  padding: 12px 16px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 0;
-  font-size: 14.5px;
+  font-size: 14px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
@@ -853,15 +1101,15 @@
 
 .psb-ai-code-block {
   margin: 0;
-  padding: 22px 24px;
-  border: 0;
-  border-radius: 16px;
+  padding: 20px;
+  border: 1px solid var(--psb-line-soft);
+  border-radius: var(--psb-radius-lg, 10px);
   background: var(--psb-surface);
   color: var(--psb-text);
   font-family: var(--psb-font-mono);
   font-variant-ligatures: none;
-  font-size: 14px;
-  line-height: 1.7;
+  font-size: 13.5px;
+  line-height: 1.65;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -926,27 +1174,25 @@
   overflow-wrap: anywhere;
 }
 
-/* 浅色模式极轻色阶适配 */
+/* 浅色模式克制表面阶梯（零静态投影） */
 :root[data-theme='light'] .psb-ai-code-block,
-.psb-theme[data-theme='light'] .psb-ai-code-block,
-:root[data-theme='light'] .psb-ai-tier-btn:not(.psb-ai-tier-btn--active),
-.psb-theme[data-theme='light'] .psb-ai-tier-btn:not(.psb-ai-tier-btn--active) {
+.psb-theme[data-theme='light'] .psb-ai-code-block {
   background: #f5f7fb;
   box-shadow: none;
 }
 
-:root[data-theme='light'] .psb-ai-method-strip,
-.psb-theme[data-theme='light'] .psb-ai-method-strip {
-  background: rgb(37 99 235 / 5%);
+:root[data-theme='light'] .psb-ai-tier-btn[data-recommended='true']:not(.psb-ai-tier-btn--active),
+.psb-theme[data-theme='light']
+  .psb-ai-tier-btn[data-recommended='true']:not(.psb-ai-tier-btn--active) {
+  background: #f7f9fc;
 }
 
 @media (hover: hover) and (pointer: fine) {
   :root[data-theme='light'] .psb-ai-tier-btn:hover:not(.psb-ai-tier-btn--active),
   .psb-theme[data-theme='light'] .psb-ai-tier-btn:hover:not(.psb-ai-tier-btn--active) {
-    background: #ffffff;
-    box-shadow:
-      0 6px 18px rgb(15 23 42 / 7%),
-      0 1px 3px rgb(15 23 42 / 4%);
+    background: var(--psb-hover-subtle);
+    border-color: var(--psb-line-strong);
+    box-shadow: none;
   }
 }
 
@@ -957,8 +1203,10 @@
 }
 
 :root[data-theme='light'] .psb-ai-field input,
+:root[data-theme='light'] .psb-ai-field textarea,
 :root[data-theme='light'] .psb-ai-tokens .psb-ai-inline-field input,
 .psb-theme[data-theme='light'] .psb-ai-field input,
+.psb-theme[data-theme='light'] .psb-ai-field textarea,
 .psb-theme[data-theme='light'] .psb-ai-tokens .psb-ai-inline-field input {
   background-color: var(--psb-input-bg, #eef2f7);
   box-shadow: none;
@@ -978,13 +1226,14 @@
   }
 
   .psb-ai-steps {
-    gap: 8px 20px;
+    gap: 8px 16px;
   }
 }
 
 @media (max-width: 860px) {
   .psb-ai-tier-grid,
-  .psb-ai-form-grid {
+  .psb-ai-form-grid,
+  .psb-ai-taste-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -1112,15 +1361,16 @@
   box-shadow: var(--psb-focus);
 }
 
-/* 01 | 伸缩标签：11 端桌面客户端选择器 */
+/* 01 | 伸缩标签：11 端桌面客户端选择器（单行 1120px 齐整落位） */
 .psb-ai-clients[data-fluid-mode='stretchy-pill'] {
-  gap: 6px;
-  padding: 4px 0 8px;
+  gap: 4px;
+  padding: 4px 0 12px;
 }
 
 .psb-ai-clients[data-fluid-mode='stretchy-pill'] .psb-ai-client-chip {
   min-block-size: 32px;
-  padding: 4px 12px;
+  padding: 4px 10px;
+  font-size: 13.5px;
   border: 0;
   background: transparent;
   border-radius: var(--psb-radius-pill, 9999px);

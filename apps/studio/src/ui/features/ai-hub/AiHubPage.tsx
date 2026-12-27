@@ -16,17 +16,14 @@ import {
   CopyIcon,
   DesktopIcon,
   DownloadIcon,
-  InboxIcon,
   KeyIcon,
   PackageIcon,
   PlugIcon,
   PulseIcon,
   RefreshIcon,
   Select,
-  ShieldCheckIcon,
   SparklesIcon,
   TerminalIcon,
-  WandIcon,
   useFluidTabIndicator,
 } from '@psb/ui-kit';
 
@@ -169,14 +166,315 @@ function buildFallbackPrompt(
   return copy.buildFallbackPromptDesktop(entryCmd, DEFAULT_FALLBACK_CLI, tierMeta.title);
 }
 
-function TierIcon(props: { readonly tier: SafetyTierView }): ReactElement {
+/**
+ * Minimal inline SVG write-path diagrams for the 3 safety tiers.
+ * Strictly zero parentheses in attributes/values to honor ai-hub SSR guardrails.
+ */
+function TierFlowCue(props: { readonly tier: SafetyTierView }): ReactElement {
   if (props.tier === 'auto') {
-    return <WandIcon size={16} />;
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-tier-flow"
+        fill="none"
+        height="20"
+        viewBox="0 0 88 20"
+        width="88"
+      >
+        <circle cx="8" cy="10" fill="currentColor" opacity="0.65" r="3" />
+        <line
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeWidth="1.5"
+          x1="14"
+          x2="70"
+          y1="10"
+          y2="10"
+        />
+        <path
+          d="M66 6.5 L71 10 L66 13.5"
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth="1.5"
+        />
+        <rect height="10" rx="2" stroke="currentColor" strokeWidth="1.5" width="10" x="75" y="5" />
+      </svg>
+    );
   }
   if (props.tier === 'tiered') {
-    return <ShieldCheckIcon size={16} />;
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-tier-flow"
+        fill="none"
+        height="20"
+        viewBox="0 0 88 20"
+        width="88"
+      >
+        <circle cx="8" cy="10" fill="currentColor" opacity="0.7" r="3" />
+        <path
+          d="M14 10 L26 10 L32 5 L71 5"
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth="1.4"
+        />
+        <path
+          d="M26 10 L32 15 L40 15"
+          opacity="0.7"
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth="1.4"
+        />
+        <rect
+          height="6"
+          opacity="0.85"
+          rx="1.5"
+          stroke="currentColor"
+          strokeDasharray="2 1.5"
+          strokeWidth="1.3"
+          width="14"
+          x="42"
+          y="12"
+        />
+        <line
+          opacity="0.7"
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeWidth="1.4"
+          x1="58"
+          x2="71"
+          y1="15"
+          y2="15"
+        />
+        <rect height="12" rx="2" stroke="currentColor" strokeWidth="1.5" width="10" x="75" y="4" />
+      </svg>
+    );
   }
-  return <InboxIcon size={16} />;
+  return (
+    <svg
+      aria-hidden="true"
+      className="psb-ai-tier-flow"
+      fill="none"
+      height="20"
+      viewBox="0 0 88 20"
+      width="88"
+    >
+      <circle cx="8" cy="10" fill="currentColor" opacity="0.65" r="3" />
+      <line
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeWidth="1.5"
+        x1="14"
+        x2="31"
+        y1="10"
+        y2="10"
+      />
+      <rect
+        height="10"
+        rx="2"
+        stroke="currentColor"
+        strokeDasharray="2.5 1.8"
+        strokeWidth="1.5"
+        width="18"
+        x="34"
+        y="5"
+      />
+      <line
+        opacity="0.65"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeWidth="1.5"
+        x1="55"
+        x2="71"
+        y1="10"
+        y2="10"
+      />
+      <rect height="10" rx="2" stroke="currentColor" strokeWidth="1.5" width="10" x="75" y="5" />
+    </svg>
+  );
+}
+
+function TasteSpacingSpecimen(props: { readonly value: TasteSpacingPreferenceView }): ReactElement {
+  if (props.value === 'dense') {
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-specimen-svg"
+        fill="none"
+        height="40"
+        viewBox="0 0 64 40"
+        width="64"
+      >
+        <rect className="psb-spec-frame" height="16" rx="1.5" width="18" x="4" y="4" />
+        <rect className="psb-spec-frame" height="16" rx="1.5" width="18" x="23" y="4" />
+        <rect className="psb-spec-frame" height="16" rx="1.5" width="18" x="42" y="4" />
+        <rect className="psb-spec-frame" height="14" rx="1.5" width="27" x="4" y="22" />
+        <rect className="psb-spec-frame" height="14" rx="1.5" width="27" x="33" y="22" />
+      </svg>
+    );
+  }
+  if (props.value === 'spacious') {
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-specimen-svg"
+        fill="none"
+        height="40"
+        viewBox="0 0 64 40"
+        width="64"
+      >
+        <rect className="psb-spec-frame" height="20" rx="1.5" width="32" x="16" y="10" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      aria-hidden="true"
+      className="psb-ai-specimen-svg"
+      fill="none"
+      height="40"
+      viewBox="0 0 64 40"
+      width="64"
+    >
+      <rect className="psb-spec-frame" height="13" rx="1.5" width="22" x="7" y="6" />
+      <rect className="psb-spec-frame" height="13" rx="1.5" width="22" x="35" y="6" />
+      <rect className="psb-spec-frame" height="11" rx="1.5" width="22" x="7" y="23" />
+      <rect className="psb-spec-frame" height="11" rx="1.5" width="22" x="35" y="23" />
+    </svg>
+  );
+}
+
+function TasteToneSpecimen(props: { readonly value: TasteTonePreferenceView }): ReactElement {
+  const palette =
+    props.value === 'carbon'
+      ? { bg: '#0b0c0e', photo: '#1d222b', accent: '#ddc28e', line: '#2d3340' }
+      : props.value === 'warm-slate'
+        ? { bg: '#262421', photo: '#3a3631', accent: '#d8c39e', line: '#4d4841' }
+        : { bg: '#f5f2eb', photo: '#dcd7cc', accent: '#8b6d3b', line: '#c7c1b4' };
+  return (
+    <svg
+      aria-hidden="true"
+      className="psb-ai-specimen-svg psb-ai-specimen-svg--tone"
+      fill="none"
+      height="40"
+      viewBox="0 0 64 40"
+      width="64"
+    >
+      <rect
+        fill={palette.bg}
+        height="38"
+        rx="3"
+        stroke={palette.line}
+        strokeWidth="1"
+        width="62"
+        x="1"
+        y="1"
+      />
+      <rect fill={palette.photo} height="20" rx="1.5" width="44" x="10" y="6" />
+      <rect fill={palette.accent} height="2.5" rx="1" width="16" x="10" y="30" />
+      <rect fill={palette.line} height="2.5" rx="1" width="12" x="30" y="30" />
+    </svg>
+  );
+}
+
+function TasteVoiceSpecimen(props: { readonly value: TasteVoicePreferenceView }): ReactElement {
+  if (props.value === 'narrative') {
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-specimen-svg"
+        fill="none"
+        height="40"
+        viewBox="0 0 64 40"
+        width="64"
+      >
+        <rect className="psb-spec-frame" height="14" rx="1.5" width="48" x="8" y="4" />
+        <rect className="psb-spec-ink" height="2" rx="1" width="44" x="8" y="22" />
+        <rect className="psb-spec-ink-muted" height="2" rx="1" width="48" x="8" y="27" />
+        <rect className="psb-spec-ink-muted" height="2" rx="1" width="34" x="8" y="32" />
+      </svg>
+    );
+  }
+  if (props.value === 'minimal') {
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-specimen-svg"
+        fill="none"
+        height="40"
+        viewBox="0 0 64 40"
+        width="64"
+      >
+        <rect className="psb-spec-frame" height="24" rx="1.5" width="48" x="8" y="4" />
+        <rect className="psb-spec-ink" height="2" rx="1" width="14" x="8" y="32" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      aria-hidden="true"
+      className="psb-ai-specimen-svg"
+      fill="none"
+      height="40"
+      viewBox="0 0 64 40"
+      width="64"
+    >
+      <rect className="psb-spec-frame" height="18" rx="1.5" width="40" x="12" y="5" />
+      <rect className="psb-spec-ink" height="2" rx="1" width="24" x="20" y="28" />
+      <rect className="psb-spec-ink-muted" height="1.5" rx="0.75" width="14" x="25" y="33" />
+    </svg>
+  );
+}
+
+function TasteWatermarkSpecimen(props: {
+  readonly value: TasteWatermarkPreferenceView;
+}): ReactElement {
+  if (props.value === 'corner') {
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-specimen-svg"
+        fill="none"
+        height="40"
+        viewBox="0 0 64 40"
+        width="64"
+      >
+        <rect className="psb-spec-frame" height="30" rx="2" width="48" x="8" y="5" />
+        <rect className="psb-spec-accent" height="3" rx="1" width="11" x="41" y="29" />
+      </svg>
+    );
+  }
+  if (props.value === 'footer') {
+    return (
+      <svg
+        aria-hidden="true"
+        className="psb-ai-specimen-svg"
+        fill="none"
+        height="40"
+        viewBox="0 0 64 40"
+        width="64"
+      >
+        <rect className="psb-spec-mat" height="32" rx="2" width="48" x="8" y="4" />
+        <rect className="psb-spec-frame" height="21" rx="1" width="42" x="11" y="7" />
+        <rect className="psb-spec-accent" height="2.5" rx="1" width="16" x="24" y="31" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      aria-hidden="true"
+      className="psb-ai-specimen-svg"
+      fill="none"
+      height="40"
+      viewBox="0 0 64 40"
+      width="64"
+    >
+      <rect className="psb-spec-frame" height="30" rx="2" width="48" x="8" y="5" />
+    </svg>
+  );
 }
 
 function WizardTabIcon(props: { readonly tab: AiHubWizardTabId }): ReactElement {
@@ -819,6 +1117,12 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                 : copy.desktopManualGuide;
 
   const quickSteps = isServerMode ? copy.quickStepsServer : copy.quickStepsDesktop;
+  const stepTwoDone =
+    copiedId !== null ||
+    applyState.kind === 'success' ||
+    bundleFeedback?.kind === 'ok' ||
+    issuedPlaintextToken !== null;
+  const stepThreeDone = probeState.kind === 'done' && probeState.result.ok;
 
   const statsText = interpolate(copy.siteStatsTemplate, {
     siteName: props.siteContext.siteName,
@@ -834,7 +1138,6 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
           <div className="psb-ai-header-main">
             <h1 className="psb-ai-title">{copy.pageTitle}</h1>
             <div className="psb-ai-site-pill" data-psb="ai-hub-site-stats">
-              <span aria-hidden="true" className="status-dot" />
               <span>{statsText}</span>
             </div>
           </div>
@@ -847,18 +1150,32 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
             <span>{copy.goPagesBtn}</span>
           </a>
         </div>
-        <p className="psb-ai-lead" data-psb="ai-hub-lead">
-          {isServerMode ? copy.pageSubtitleServer : copy.pageSubtitle}
-        </p>
         <ol className="psb-ai-steps" data-psb="ai-hub-steps">
-          {quickSteps.map((step) => (
-            <li className="psb-ai-step" key={step.num}>
-              <span aria-hidden="true" className="psb-ai-step-num">
-                {step.num}
-              </span>
-              <span className="psb-ai-step-text">{step.text}</span>
-            </li>
-          ))}
+          {quickSteps.map((step, index) => {
+            const state =
+              index === 0
+                ? 'done'
+                : index === 1
+                  ? stepTwoDone
+                    ? 'done'
+                    : 'active'
+                  : stepThreeDone
+                    ? 'done'
+                    : stepTwoDone
+                      ? 'active'
+                      : 'upcoming';
+            return (
+              <li className="psb-ai-step" data-step-state={state} key={step.num}>
+                <span aria-hidden="true" className="psb-ai-step-num">
+                  {step.num}
+                </span>
+                <span className="psb-ai-step-text">{step.text}</span>
+                {index < quickSteps.length - 1 ? (
+                  <span aria-hidden="true" className="psb-ai-step-rail-line" />
+                ) : null}
+              </li>
+            );
+          })}
         </ol>
       </header>
 
@@ -870,11 +1187,13 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
         <div className="psb-ai-tier-grid" role="radiogroup" aria-label={copy.safetyTitle}>
           {copy.tiers.map((tier) => {
             const active = safetyTier === tier.id;
+            const recommended = tier.id === 'tiered';
             return (
               <button
                 aria-checked={active}
                 className={active ? 'psb-ai-tier-btn psb-ai-tier-btn--active' : 'psb-ai-tier-btn'}
                 data-psb={`ai-tier-${tier.id}`}
+                data-recommended={recommended ? 'true' : undefined}
                 data-tier={tier.id}
                 disabled={readOnly || tierSaving}
                 key={tier.id}
@@ -884,18 +1203,16 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                 role="radio"
                 type="button"
               >
-                <span className="psb-ai-tier-icon">
-                  <TierIcon tier={tier.id} />
-                </span>
-                <span className="psb-ai-tier-body">
+                <span className="psb-ai-tier-top">
                   <span className="psb-ai-tier-title-row">
                     <span className="psb-ai-tier-title">{tier.title}</span>
-                    {tier.id === 'tiered' ? (
+                    {recommended ? (
                       <span className="psb-ai-tier-tag">{copy.tierRecommendedBadge}</span>
                     ) : null}
                   </span>
-                  <span className="psb-ai-tier-sub">{tier.sub}</span>
+                  <TierFlowCue tier={tier.id} />
                 </span>
+                <span className="psb-ai-tier-sub">{tier.sub}</span>
               </button>
             );
           })}
@@ -940,7 +1257,9 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
         </div>
 
         <div className="psb-ai-method-strip" data-psb="ai-wizard-guide">
-          <span className="psb-ai-method-badge">{copy.tabBadges[effectiveTab]}</span>
+          {effectiveTab === 'prompt' ? (
+            <span className="psb-ai-method-badge">{copy.tabBadges[effectiveTab]}</span>
+          ) : null}
           <p className="psb-ai-method-text">{wizardGuideLine}</p>
         </div>
 
@@ -1041,6 +1360,7 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
               <div className="psb-ai-field">
                 <label htmlFor="ai-token-scope">{copy.tokenScopeLabel}</label>
                 <Select
+                  className="psb-ai-sr-mirror"
                   dataPsb="ai-token-scope-select"
                   disabled={readOnly || tokenBusy}
                   id="ai-token-scope"
@@ -1053,10 +1373,41 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                   ]}
                   value={tokenScope}
                 />
+                <div
+                  aria-label={copy.tokenScopeLabel}
+                  className="psb-ai-seg-strip"
+                  role="radiogroup"
+                >
+                  {(
+                    [
+                      { id: 'read-only', label: copy.tokenScopeReadOnly },
+                      { id: 'read-write', label: copy.tokenScopeReadWrite },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      aria-checked={tokenScope === opt.id}
+                      className={
+                        tokenScope === opt.id
+                          ? 'psb-ai-seg-strip-btn is-active'
+                          : 'psb-ai-seg-strip-btn'
+                      }
+                      disabled={readOnly || tokenBusy}
+                      key={opt.id}
+                      onClick={() => {
+                        setTokenScope(opt.id);
+                      }}
+                      role="radio"
+                      type="button"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="psb-ai-field">
                 <label htmlFor="ai-token-expiry">{copy.tokenExpiryLabel}</label>
                 <Select
+                  className="psb-ai-sr-mirror"
                   dataPsb="ai-token-expiry-select"
                   disabled={readOnly || tokenBusy}
                   id="ai-token-expiry"
@@ -1076,6 +1427,41 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                   }))}
                   value={tokenExpiryPreset}
                 />
+                <div
+                  aria-label={copy.tokenExpiryLabel}
+                  className="psb-ai-seg-strip"
+                  role="radiogroup"
+                >
+                  {TOKEN_EXPIRY_PRESETS.map((preset) => {
+                    const label =
+                      preset === 'never'
+                        ? copy.tokenExpiryNever
+                        : preset === '7d'
+                          ? copy.tokenExpiry7d
+                          : preset === '30d'
+                            ? copy.tokenExpiry30d
+                            : copy.tokenExpiry90d;
+                    return (
+                      <button
+                        aria-checked={tokenExpiryPreset === preset}
+                        className={
+                          tokenExpiryPreset === preset
+                            ? 'psb-ai-seg-strip-btn is-active'
+                            : 'psb-ai-seg-strip-btn'
+                        }
+                        disabled={readOnly || tokenBusy}
+                        key={preset}
+                        onClick={() => {
+                          setTokenExpiryPreset(preset);
+                        }}
+                        role="radio"
+                        type="button"
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
             <div className="psb-ai-inline-field">
@@ -1151,27 +1537,25 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                       <code className="psb-ai-path-code">
                         {`${copy.tokenPrefixLabel} ${item.prefix}`}
                       </code>
-                      <span className="psb-ai-badge" data-psb="ai-token-scope-badge">
+                      <span className="psb-ai-token-meta" data-psb="ai-token-scope-badge">
                         {(item.scope ?? 'read-write') === 'read-only'
                           ? copy.tokenScopeReadOnly
                           : copy.tokenScopeReadWrite}
                       </span>
                       {item.expiresAt !== undefined ? (
-                        <span className="psb-ai-badge" data-psb="ai-token-expiry">
+                        <span className="psb-ai-token-meta" data-psb="ai-token-expiry">
                           {`${copy.tokenExpiresPrefix} ${item.expiresAt.slice(0, 10)}`}
                         </span>
                       ) : null}
                     </div>
                     <div className="psb-ai-token-actions">
-                      <span
-                        className={item.active ? 'psb-ai-badge psb-ai-badge--ok' : 'psb-ai-badge'}
-                      >
-                        {item.active
-                          ? copy.tokenActiveBadge
-                          : item.expired === true
-                            ? copy.tokenExpiredBadge
-                            : copy.tokenRevokedBadge}
-                      </span>
+                      {item.active ? (
+                        <span className="psb-ai-token-state">{copy.tokenActiveBadge}</span>
+                      ) : (
+                        <span className="psb-ai-badge psb-ai-badge--warn">
+                          {item.expired === true ? copy.tokenExpiredBadge : copy.tokenRevokedBadge}
+                        </span>
+                      )}
                       {item.active ? (
                         <button
                           className="btn btn-sm btn-secondary"
@@ -1466,11 +1850,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                       key={`${entry.ts}-${entry.method}-${String(idx)}`}
                     >
                       <div className="psb-ai-audit-main">
-                        <span
-                          className={`psb-ai-badge ${outcome.ok ? 'psb-ai-badge--ok' : 'psb-ai-badge--error'}`}
-                        >
-                          {outcome.label}
-                        </span>
+                        {outcome.ok ? (
+                          <span className="psb-ai-audit-ok">{outcome.label}</span>
+                        ) : (
+                          <span className="psb-ai-badge psb-ai-badge--error">{outcome.label}</span>
+                        )}
                         <span className="psb-ai-audit-target">{target}</span>
                         <span className="psb-ai-audit-meta">
                           {entry.label ?? copy.auditNoTokenLabel}
@@ -1518,10 +1902,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
             )}
           </div>
 
-          <div className="psb-ai-form-grid">
+          <div className="psb-ai-taste-grid">
             <div className="psb-ai-field">
               <label htmlFor="taste-spacing">{copy.tasteSpacingLabel}</label>
               <Select
+                className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-spacing"
                 disabled={readOnly || tasteStatus === 'saving'}
                 id="taste-spacing"
@@ -1536,11 +1921,43 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                 }))}
                 value={tasteSpacing}
               />
+              <div
+                aria-label={copy.tasteSpacingLabel}
+                className="psb-ai-specimen-grid"
+                data-psb="ai-taste-spacing-cards"
+                role="radiogroup"
+              >
+                {TASTE_SPACING_OPTIONS.map((opt) => {
+                  const selected = tasteSpacing === opt;
+                  return (
+                    <button
+                      aria-checked={selected}
+                      className={
+                        selected ? 'psb-ai-specimen-card is-active' : 'psb-ai-specimen-card'
+                      }
+                      data-psb={`ai-taste-spacing-${opt}`}
+                      disabled={readOnly || tasteStatus === 'saving'}
+                      key={opt}
+                      onClick={() => {
+                        setTasteSpacing(opt);
+                        setTasteStatus('dirty');
+                        setTasteErrorKind(null);
+                      }}
+                      role="radio"
+                      type="button"
+                    >
+                      <TasteSpacingSpecimen value={opt} />
+                      <span className="psb-ai-specimen-label">{copy.tasteSpacingOptions[opt]}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="psb-ai-field">
               <label htmlFor="taste-tone">{copy.tasteToneLabel}</label>
               <Select
+                className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-tone"
                 disabled={readOnly || tasteStatus === 'saving'}
                 id="taste-tone"
@@ -1555,11 +1972,43 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                 }))}
                 value={tasteTone}
               />
+              <div
+                aria-label={copy.tasteToneLabel}
+                className="psb-ai-specimen-grid"
+                data-psb="ai-taste-tone-cards"
+                role="radiogroup"
+              >
+                {TASTE_TONE_OPTIONS.map((opt) => {
+                  const selected = tasteTone === opt;
+                  return (
+                    <button
+                      aria-checked={selected}
+                      className={
+                        selected ? 'psb-ai-specimen-card is-active' : 'psb-ai-specimen-card'
+                      }
+                      data-psb={`ai-taste-tone-${opt}`}
+                      disabled={readOnly || tasteStatus === 'saving'}
+                      key={opt}
+                      onClick={() => {
+                        setTasteTone(opt);
+                        setTasteStatus('dirty');
+                        setTasteErrorKind(null);
+                      }}
+                      role="radio"
+                      type="button"
+                    >
+                      <TasteToneSpecimen value={opt} />
+                      <span className="psb-ai-specimen-label">{copy.tasteToneOptions[opt]}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="psb-ai-field">
               <label htmlFor="taste-voice">{copy.tasteVoiceLabel}</label>
               <Select
+                className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-voice"
                 disabled={readOnly || tasteStatus === 'saving'}
                 id="taste-voice"
@@ -1574,11 +2023,43 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                 }))}
                 value={tasteVoice}
               />
+              <div
+                aria-label={copy.tasteVoiceLabel}
+                className="psb-ai-specimen-grid"
+                data-psb="ai-taste-voice-cards"
+                role="radiogroup"
+              >
+                {TASTE_VOICE_OPTIONS.map((opt) => {
+                  const selected = tasteVoice === opt;
+                  return (
+                    <button
+                      aria-checked={selected}
+                      className={
+                        selected ? 'psb-ai-specimen-card is-active' : 'psb-ai-specimen-card'
+                      }
+                      data-psb={`ai-taste-voice-${opt}`}
+                      disabled={readOnly || tasteStatus === 'saving'}
+                      key={opt}
+                      onClick={() => {
+                        setTasteVoice(opt);
+                        setTasteStatus('dirty');
+                        setTasteErrorKind(null);
+                      }}
+                      role="radio"
+                      type="button"
+                    >
+                      <TasteVoiceSpecimen value={opt} />
+                      <span className="psb-ai-specimen-label">{copy.tasteVoiceOptions[opt]}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="psb-ai-field">
               <label htmlFor="taste-watermark">{copy.tasteWatermarkLabel}</label>
               <Select
+                className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-watermark"
                 disabled={readOnly || tasteStatus === 'saving'}
                 id="taste-watermark"
@@ -1593,27 +2074,62 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                 }))}
                 value={tasteWatermark}
               />
+              <div
+                aria-label={copy.tasteWatermarkLabel}
+                className="psb-ai-specimen-grid"
+                data-psb="ai-taste-watermark-cards"
+                role="radiogroup"
+              >
+                {TASTE_WATERMARK_OPTIONS.map((opt) => {
+                  const selected = tasteWatermark === opt;
+                  return (
+                    <button
+                      aria-checked={selected}
+                      className={
+                        selected ? 'psb-ai-specimen-card is-active' : 'psb-ai-specimen-card'
+                      }
+                      data-psb={`ai-taste-watermark-${opt}`}
+                      disabled={readOnly || tasteStatus === 'saving'}
+                      key={opt}
+                      onClick={() => {
+                        setTasteWatermark(opt);
+                        setTasteStatus('dirty');
+                        setTasteErrorKind(null);
+                      }}
+                      role="radio"
+                      type="button"
+                    >
+                      <TasteWatermarkSpecimen value={opt} />
+                      <span className="psb-ai-specimen-label">
+                        {copy.tasteWatermarkOptions[opt]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
-          <div className="psb-ai-field">
+          <div className="psb-ai-field psb-ai-taste-rules-field">
             <label htmlFor="taste-rules">{copy.tasteRulesLabel}</label>
-            <div className="psb-ai-inline-field">
-              <input
-                data-psb="ai-taste-rules"
-                disabled={readOnly || tasteStatus === 'saving'}
-                id="taste-rules"
-                onChange={(event) => {
-                  setTasteRulesText(event.target.value);
-                  setTasteStatus('dirty');
-                  setTasteErrorKind(null);
-                }}
-                placeholder={copy.tasteRulesPlaceholder}
-                type="text"
-                value={tasteRulesText}
-              />
+            <textarea
+              data-psb="ai-taste-rules"
+              disabled={readOnly || tasteStatus === 'saving'}
+              id="taste-rules"
+              onChange={(event) => {
+                setTasteRulesText(event.target.value);
+                setTasteStatus('dirty');
+                setTasteErrorKind(null);
+              }}
+              placeholder={copy.tasteRulesPlaceholder}
+              rows={2}
+              value={tasteRulesText}
+            />
+            <div className="psb-ai-taste-foot">
               <button
-                className="btn btn-sm btn-primary"
+                className={
+                  tasteStatus === 'dirty' ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-secondary'
+                }
                 data-psb="ai-taste-save-btn"
                 disabled={readOnly || tasteStatus === 'saving'}
                 onClick={() => {

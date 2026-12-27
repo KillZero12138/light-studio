@@ -18,7 +18,6 @@ import type {
   SiteButtonKitIdView,
   SiteFontPairIdView,
   SitePaletteIdView,
-  SiteRadiusTierIdView,
   SiteScalePresetIdView,
   SiteThemeView,
 } from '../data/types.js';
@@ -99,10 +98,12 @@ const PALETTE_SWATCHES: Readonly<
   pure: { bg: '#FAFAFA', accent: '#2F5D50', ink: '#171717' },
 };
 
-const FONT_SPECIMEN: Readonly<Record<SiteFontPairIdView, { readonly sampleClass: string }>> = {
-  'sans-modern': { sampleClass: 'psb-theme-font-sample--sans' },
-  'serif-editorial': { sampleClass: 'psb-theme-font-sample--serif' },
-  'mono-catalog': { sampleClass: 'psb-theme-font-sample--mono' },
+const FONT_SPECIMEN: Readonly<
+  Record<SiteFontPairIdView, { readonly sampleClass: string; readonly sampleText: string }>
+> = {
+  'sans-modern': { sampleClass: 'psb-theme-font-sample--sans', sampleText: 'Aa' },
+  'serif-editorial': { sampleClass: 'psb-theme-font-sample--serif', sampleText: 'Aa' },
+  'mono-catalog': { sampleClass: 'psb-theme-font-sample--mono', sampleText: 'Aa 01' },
 };
 
 export function SiteThemePanel(props: SiteThemePanelProps): ReactElement {
@@ -223,7 +224,7 @@ export function SiteThemePanel(props: SiteThemePanelProps): ReactElement {
                   aria-hidden="true"
                   className={`psb-theme-font-sample ${FONT_SPECIMEN[id].sampleClass}`}
                 >
-                  Aa
+                  {FONT_SPECIMEN[id].sampleText}
                 </span>
                 <span className="psb-theme-font-name">{text.fontPairs[id]}</span>
               </button>
@@ -234,19 +235,33 @@ export function SiteThemePanel(props: SiteThemePanelProps): ReactElement {
 
       <section className="psb-site-theme-group" aria-label={text.radiusTierLabel}>
         <h4 className="psb-site-theme-label">{text.radiusTierLabel}</h4>
-        <div className="psb-theme-segmented-wrap" data-psb="site-theme-radius">
-          <SegmentedControl<SiteRadiusTierIdView>
-            disabled={props.disabled === true}
-            label={text.radiusTierLabel}
-            onChange={(next) => {
-              update('radiusTier', next);
-            }}
-            options={SITE_RADIUS_TIER_IDS.map((id) => ({
-              value: id,
-              label: text.radiusTiers[id],
-            }))}
-            value={current.radiusTier}
-          />
+        <div
+          aria-label={text.radiusTierLabel}
+          className="psb-theme-radius-grid"
+          data-psb="site-theme-radius"
+          role="radiogroup"
+        >
+          {SITE_RADIUS_TIER_IDS.map((id) => {
+            const selected = current.radiusTier === id;
+            return (
+              <button
+                aria-checked={selected}
+                className="psb-theme-radius-btn"
+                data-psb={`site-theme-radius-${id}`}
+                data-radius-tier={id}
+                disabled={props.disabled === true}
+                key={id}
+                onClick={() => {
+                  update('radiusTier', id);
+                }}
+                role="radio"
+                type="button"
+              >
+                <span aria-hidden="true" className="psb-theme-radius-glyph" data-radius-tier={id} />
+                <span className="psb-theme-radius-name">{text.radiusTiers[id]}</span>
+              </button>
+            );
+          })}
         </div>
       </section>
 

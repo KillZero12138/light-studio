@@ -193,6 +193,7 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
               <div className="pub-sync-field">
                 <label htmlFor={`${uid}-cf-env`}>{copy.fields.cfEnvironment}</label>
                 <Select
+                  className="pub-sync-sr-mirror"
                   disabled={props.readOnly || props.syncing}
                   id={`${uid}-cf-env`}
                   onValueChange={(nextValue) =>
@@ -206,6 +207,34 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
                   ]}
                   value={props.form.cfEnvironment}
                 />
+                <div
+                  aria-label={copy.fields.cfEnvironment}
+                  className="pub-sync-seg"
+                  role="radiogroup"
+                >
+                  {(
+                    [
+                      { id: 'production', label: copy.fields.cfEnvProd },
+                      { id: 'preview', label: copy.fields.cfEnvPreview },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      aria-checked={props.form.cfEnvironment === opt.id}
+                      className={
+                        props.form.cfEnvironment === opt.id
+                          ? 'pub-sync-seg-btn is-active'
+                          : 'pub-sync-seg-btn'
+                      }
+                      disabled={props.readOnly || props.syncing}
+                      key={opt.id}
+                      onClick={() => props.onChangeForm({ cfEnvironment: opt.id })}
+                      role="radio"
+                      type="button"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="pub-sync-field pub-sync-field-wide">
                 <label htmlFor={`${uid}-cf-dom`}>{copy.fields.customDomainOptional}</label>
@@ -256,6 +285,7 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
               <div className="pub-sync-field">
                 <label htmlFor={`${uid}-gh-dir`}>{copy.fields.ghPublishDir}</label>
                 <Select
+                  className="pub-sync-sr-mirror"
                   disabled={props.readOnly || props.syncing}
                   id={`${uid}-gh-dir`}
                   onValueChange={(nextValue) =>
@@ -269,6 +299,34 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
                   ]}
                   value={props.form.ghPublishDir}
                 />
+                <div
+                  aria-label={copy.fields.ghPublishDir}
+                  className="pub-sync-seg"
+                  role="radiogroup"
+                >
+                  {(
+                    [
+                      { id: '/', label: copy.fields.ghDirRoot },
+                      { id: '/docs', label: copy.fields.ghDirDocs },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      aria-checked={props.form.ghPublishDir === opt.id}
+                      className={
+                        props.form.ghPublishDir === opt.id
+                          ? 'pub-sync-seg-btn is-active'
+                          : 'pub-sync-seg-btn'
+                      }
+                      disabled={props.readOnly || props.syncing}
+                      key={opt.id}
+                      onClick={() => props.onChangeForm({ ghPublishDir: opt.id })}
+                      role="radio"
+                      type="button"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="pub-sync-field pub-sync-field-wide">
                 <label htmlFor={`${uid}-gh-dom`}>{copy.fields.customDomainOptional}</label>
@@ -494,7 +552,7 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
 
           {props.plan !== null ? (
             <button
-              className="btn btn-primary btn-sm btn-with-icon"
+              className="btn btn-sm btn-with-icon pub-sync-cta"
               data-testid="deploy-sync-open-confirm"
               disabled={!canRunRemote}
               onClick={props.onOpenDiffConfirm}

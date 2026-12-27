@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import {
+  ArrowUpRightIcon,
   CheckIcon,
   CloseIcon,
   ColumnsIcon,
@@ -15,7 +16,8 @@ import {
 
 import '../../styles/proposals.css';
 
-import { useUiLanguage } from '../../app/messages.js';
+import { useUiLanguage, type Locale } from '../../app/messages.js';
+import { routeToHash } from '../../app/router.js';
 import { useDialogFocus } from '../../hooks/use-dialog-focus.js';
 import {
   createProposalsClient,
@@ -52,6 +54,25 @@ const NON_VISUAL_OPERATIONS: ReadonlySet<string> = new Set([
 ]);
 
 const MAX_DETAIL_ROWS = 8;
+
+const EMPTY_GUIDANCE: Readonly<Record<Locale, { readonly desc: string; readonly cta: string }>> = {
+  'zh-CN': {
+    desc: '当 AI 助手按分级把关或全部暂存修改站点时，改动会先汇总在这里等你逐条核对',
+    cta: '前往 AI 助手',
+  },
+  'zh-TW': {
+    desc: '當 AI 助手依分級把關或全部暫存修改網站時，改動會先匯總在這裡等你逐條核對',
+    cta: '前往 AI 助手',
+  },
+  en: {
+    desc: 'Edits staged by AI Assistant under Tiered or Staging safety modes appear here for review before writing to your site',
+    cta: 'Open AI Assistant',
+  },
+  ja: {
+    desc: 'AI アシスタントが段階審査またはすべて保留モードで編集した変更は、反映前にこちらへ届きます',
+    cta: 'AI アシスタントへ',
+  },
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -739,7 +760,23 @@ export function ProposalsDrawer(props: ProposalsDrawerProps): ReactElement | nul
 
           <div className="psb-proposals-stage-scroll">
             {activeProposal === null ? (
-              <div className="psb-proposals-empty">{copy.emptyList}</div>
+              <div className="psb-proposals-empty" data-psb="proposals-empty-state">
+                <p className="psb-proposals-empty-title">{copy.emptyList}</p>
+                <p className="psb-proposals-empty-desc">
+                  {(EMPTY_GUIDANCE[uiLang] ?? EMPTY_GUIDANCE['zh-CN']).desc}
+                </p>
+                <div className="psb-proposals-empty-actions">
+                  <a
+                    className="psb-proposals-btn psb-proposals-btn--sm"
+                    data-psb="proposals-empty-ai-link"
+                    href={routeToHash('ai')}
+                    onClick={props.onClose}
+                  >
+                    <ArrowUpRightIcon size={14} />
+                    <span>{(EMPTY_GUIDANCE[uiLang] ?? EMPTY_GUIDANCE['zh-CN']).cta}</span>
+                  </a>
+                </div>
+              </div>
             ) : diffMode === 'details' ? (
               <div className="psb-details-shell" data-psb="diff-details-shell">
                 {activeProposal.summary ? (
@@ -769,12 +806,18 @@ export function ProposalsDrawer(props: ProposalsDrawerProps): ReactElement | nul
                         <header className="psb-detail-card-head">
                           <h3 className="psb-detail-title">{item.title}</h3>
                           <div className="psb-detail-badges">
-                            <span className="psb-proposals-tag">
+                            <span className="psb-detail-meta-text">
                               {operationTextOf(item.operation, copy)}
                             </span>
-                            <span className={`psb-detail-risk is-${item.risk}`}>
-                              {riskTextOf(item.risk, copy)}
-                            </span>
+                            {item.risk === 'low' ? (
+                              <span className="psb-detail-meta-text">
+                                {riskTextOf(item.risk, copy)}
+                              </span>
+                            ) : (
+                              <span className={`psb-detail-risk is-${item.risk}`}>
+                                {riskTextOf(item.risk, copy)}
+                              </span>
+                            )}
                             <span
                               className={`psb-proposals-tag${applied || checked ? ' is-ok' : ''}`}
                             >

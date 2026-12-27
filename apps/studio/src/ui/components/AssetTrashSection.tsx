@@ -658,10 +658,12 @@ export function AssetTrashSection(props: AssetTrashSectionProps): ReactElement {
               >
                 <div className="psb-trash-meta">
                   <div className="psb-trash-title-line">
-                    <span className={`psb-trash-kind-badge psb-trash-kind-badge--${item.kind}`}>
-                      {kindIcon(item.kind)}
-                      <span>{kindLabel(copy, item.kind)}</span>
-                    </span>
+                    {activeTab === 'all' ? (
+                      <span className={`psb-trash-kind-meta psb-trash-kind-meta--${item.kind}`}>
+                        {kindIcon(item.kind)}
+                        <span>{kindLabel(copy, item.kind)}</span>
+                      </span>
+                    ) : null}
                     <span className="psb-trash-title">{displayTitle}</span>
                   </div>
                   <span className="psb-trash-sub num">{buildSubtitle(copy, item)}</span>

@@ -444,9 +444,9 @@ const SETTINGS_COPY: Readonly<Record<Locale, SettingsCopy>> = {
     historyActiveLabel: '当前生效版本',
     historyInitialTitle: '初始版本',
     historyCurrentBadge: '当前',
-    historyEmpty: '当前还没有版本提交记录。',
+    historyEmpty: '当前还没有版本提交记录',
     historyLoading: '正在读取版本历史…',
-    historyError: '暂时无法读取版本历史。',
+    historyError: '暂时无法读取版本历史',
     historyShowMore: '展开更早记录（余 {count} 条）',
     historyDefaultTitle: '更新了项目内容',
   },
@@ -552,9 +552,9 @@ const SETTINGS_COPY: Readonly<Record<Locale, SettingsCopy>> = {
     historyActiveLabel: '目前生效版本',
     historyInitialTitle: '初始版本',
     historyCurrentBadge: '目前',
-    historyEmpty: '目前還沒有版本提交紀錄。',
+    historyEmpty: '目前還沒有版本提交紀錄',
     historyLoading: '正在讀取版本歷史…',
-    historyError: '暫時無法讀取版本歷史。',
+    historyError: '暫時無法讀取版本歷史',
     historyShowMore: '展開更早紀錄（餘 {count} 條）',
     historyDefaultTitle: '更新了專案內容',
   },
@@ -662,9 +662,9 @@ const SETTINGS_COPY: Readonly<Record<Locale, SettingsCopy>> = {
     historyActiveLabel: 'Latest committed version',
     historyInitialTitle: 'Initial version',
     historyCurrentBadge: 'Current',
-    historyEmpty: 'No version commits recorded yet.',
+    historyEmpty: 'No version commits recorded yet',
     historyLoading: 'Loading version history…',
-    historyError: 'Failed to load version history.',
+    historyError: 'Failed to load version history',
     historyShowMore: 'Show earlier commits ({count} more)',
     historyDefaultTitle: 'Updated project files',
   },
@@ -781,9 +781,9 @@ const SETTINGS_COPY: Readonly<Record<Locale, SettingsCopy>> = {
     historyActiveLabel: '現在の確定バージョン',
     historyInitialTitle: '初期バージョン',
     historyCurrentBadge: '現在',
-    historyEmpty: 'バージョン履歴はまだ記録されていません。',
+    historyEmpty: 'バージョン履歴はまだ記録されていません',
     historyLoading: 'バージョン履歴を読み込み中…',
-    historyError: 'バージョン履歴を読み込めませんでした。',
+    historyError: 'バージョン履歴を読み込めませんでした',
     historyShowMore: 'さらに古い履歴を表示（残り {count} 件）',
     historyDefaultTitle: 'プロジェクト内容を更新しました',
   },
@@ -812,12 +812,6 @@ function chapterScope(key: SettingsTabKey, copy: ReturnType<typeof settingsCopy>
 
 function tabLabel(key: SettingsTabKey, copy: ReturnType<typeof settingsCopy>): string {
   return key === 'protection' ? messages.mediaProtection.navLabel : copy.tabs[key];
-}
-
-function chapterNumber(visibleTabs: readonly SettingsTabKey[], key: SettingsTabKey): string {
-  const idx = visibleTabs.indexOf(key);
-  const num = idx >= 0 ? idx + 1 : 1;
-  return String(num).padStart(2, '0');
 }
 
 function NavTabIcon(props: { readonly tab: SettingsTabKey }): ReactElement {
@@ -1679,16 +1673,10 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
 
         <div className="settings-scroll" onScroll={handleScrollSpy} ref={scrollRef}>
           <div className="settings-content">
-            <div className="st-scope-title is-app">{copy.scopeApp}</div>
-
             {/* 工作台：外观与偏好 */}
             <section className="st-chapter st-section" data-sec-key="app" id="set-sec-app">
               <header className="st-chapter-head">
-                <h2 className="st-chapter-title">
-                  <span className="st-chapter-num">{chapterNumber(visibleTabs, 'app')}</span>
-                  <NavTabIcon tab="app" />
-                  <span>{copy.tabs.app}</span>
-                </h2>
+                <h2 className="st-chapter-title">{copy.tabs.app}</h2>
               </header>
 
               <div className="st-subhead">
@@ -1700,10 +1688,10 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <label className="st-row-label" htmlFor="settings-workbench-theme">
                     {copy.themeLabel}
                   </label>
-                  <div className="st-row-sub">{copy.themeSub}</div>
                 </div>
                 <div className="st-row-ctrl st-row-control">
                   <Select
+                    className="st-sr-mirror"
                     dataPsb="settings-workbench-theme"
                     id="settings-workbench-theme"
                     onValueChange={(nextValue) => {
@@ -1715,6 +1703,47 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     ]}
                     value={effectiveTheme}
                   />
+                  <div
+                    aria-label={copy.themeLabel}
+                    className="st-theme-swatches"
+                    data-psb="settings-workbench-theme-cards"
+                    role="radiogroup"
+                  >
+                    {(
+                      [
+                        { id: 'dark', label: copy.themeDark },
+                        { id: 'light', label: copy.themeLight },
+                      ] as const
+                    ).map((opt) => {
+                      const active = effectiveTheme === opt.id;
+                      return (
+                        <button
+                          aria-checked={active}
+                          className={active ? 'st-theme-swatch is-active' : 'st-theme-swatch'}
+                          data-psb={`settings-theme-${opt.id}`}
+                          data-workbench-theme={opt.id}
+                          key={opt.id}
+                          onClick={() => {
+                            handleThemeChange(opt.id);
+                          }}
+                          role="radio"
+                          type="button"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`st-theme-swatch-mini st-theme-swatch-mini--${opt.id}`}
+                          >
+                            <span className="st-theme-swatch-rail" />
+                            <span className="st-theme-swatch-stage">
+                              <span className="st-theme-swatch-bar" />
+                              <span className="st-theme-swatch-photo" />
+                            </span>
+                          </span>
+                          <span className="st-theme-swatch-label">{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -1741,22 +1770,15 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
               <div className="st-subhead">
                 <h3 className="st-subhead-label">{messages.topbar.languageLabel}</h3>
               </div>
-              <p className="st-hint">{messages.topbar.languageHint}</p>
               <div className="st-theme-wrap" data-psb="settings-language-section">
                 <LanguageSwitcher variant="cards" />
               </div>
             </section>
 
-            <div className="st-scope-title is-site">{copy.scopeSite}</div>
-
             {/* 当前站点：公开网站 */}
             <section className="st-chapter st-section" data-sec-key="site" id="set-sec-site">
               <header className="st-chapter-head">
-                <h2 className="st-chapter-title">
-                  <span className="st-chapter-num">{chapterNumber(visibleTabs, 'site')}</span>
-                  <NavTabIcon tab="site" />
-                  <span>{copy.tabs.site}</span>
-                </h2>
+                <h2 className="st-chapter-title">{copy.tabs.site}</h2>
               </header>
 
               {readOnly ? (
@@ -1775,7 +1797,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <label className="st-row-label" htmlFor="settings-site-name">
                     {messages.settings.nameLabel}
                   </label>
-                  <div className="st-row-sub">{messages.settings.nameHint}</div>
                 </div>
                 <div className="st-row-ctrl st-row-control">
                   <input
@@ -1803,7 +1824,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <label className="st-row-label" htmlFor="settings-site-author">
                     {messages.settings.authorLabel}
                   </label>
-                  <div className="st-row-sub">{messages.settings.authorHint}</div>
                 </div>
                 <div className="st-row-ctrl st-row-control">
                   <input
@@ -1900,7 +1920,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
               <div className="st-row-spread">
                 <div className="st-row-spread-text st-row-info">
                   <span className="st-row-main">{copy.navAndBoardLabel}</span>
-                  <span className="st-row-sub">{copy.navAndBoardSub}</span>
                 </div>
                 <div className="st-row-actions st-row-control">
                   <a className="btn btn-sm" href="#/pages?view=board">
@@ -1917,7 +1936,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <label className="st-row-label" htmlFor="settings-site-footer">
                     {copy.footerLabel}
                   </label>
-                  <div className="st-row-sub">{copy.footerEmpty}</div>
                 </div>
                 <div className="st-row-ctrl st-row-control">
                   <div className="psb-footer-editor" data-psb="settings-footer-editor">
@@ -2045,7 +2063,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <div className="st-row-spread">
                     <div className="st-row-spread-text st-row-info">
                       <span className="st-row-main">{copy.defaultLightboxLabel}</span>
-                      <span className="st-row-sub">{copy.defaultLightboxSub}</span>
                     </div>
                     <div className="st-row-actions st-row-control">
                       <button
@@ -2094,11 +2111,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
             {/* 当前站点：风格与外观 */}
             <section className="st-chapter st-section" data-sec-key="theme" id="set-sec-theme">
               <header className="st-chapter-head">
-                <h2 className="st-chapter-title">
-                  <span className="st-chapter-num">{chapterNumber(visibleTabs, 'theme')}</span>
-                  <NavTabIcon tab="theme" />
-                  <span>{copy.tabs.theme}</span>
-                </h2>
+                <h2 className="st-chapter-title">{copy.tabs.theme}</h2>
               </header>
 
               <div className="st-theme-wrap" data-psb="settings-theme-card">
@@ -2122,7 +2135,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                 {props.schemaVersion === 1 ? <p className="st-hint">{copy.themeV1Hint}</p> : null}
                 <div className="st-theme-actions">
                   <button
-                    className="btn btn-primary btn-sm"
+                    className="btn btn-sm"
                     data-psb="settings-theme-save"
                     disabled={
                       readOnly ||
@@ -2169,13 +2182,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                 id="set-sec-protection"
               >
                 <header className="st-chapter-head">
-                  <h2 className="st-chapter-title">
-                    <span className="st-chapter-num">
-                      {chapterNumber(visibleTabs, 'protection')}
-                    </span>
-                    <NavTabIcon tab="protection" />
-                    <span>{messages.mediaProtection.chapterTitle}</span>
-                  </h2>
+                  <h2 className="st-chapter-title">{messages.mediaProtection.chapterTitle}</h2>
                 </header>
 
                 <MediaProtectionSection
@@ -2203,11 +2210,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
             {/* 当前站点：目录与备份 */}
             <section className="st-chapter st-section" data-sec-key="storage" id="set-sec-storage">
               <header className="st-chapter-head">
-                <h2 className="st-chapter-title">
-                  <span className="st-chapter-num">{chapterNumber(visibleTabs, 'storage')}</span>
-                  <NavTabIcon tab="storage" />
-                  <span>{copy.tabs.storage}</span>
-                </h2>
+                <h2 className="st-chapter-title">{copy.tabs.storage}</h2>
               </header>
 
               {props.counts === undefined ? null : (
@@ -2241,7 +2244,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <div className="st-row">
                     <div className="st-row-info">
                       <span className="st-row-label">{copy.dirPathLabel}</span>
-                      <div className="st-row-sub">{copy.dirPathSub}</div>
                     </div>
                     <div className="st-row-ctrl st-row-control">
                       <div className="st-dir-actions">
@@ -2329,11 +2331,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
             {showAgentChapter ? (
               <section className="st-chapter st-section" data-sec-key="agent" id="set-sec-agent">
                 <header className="st-chapter-head">
-                  <h2 className="st-chapter-title">
-                    <span className="st-chapter-num">{chapterNumber(visibleTabs, 'agent')}</span>
-                    <NavTabIcon tab="agent" />
-                    <span>{copy.tabs.agent}</span>
-                  </h2>
+                  <h2 className="st-chapter-title">{copy.tabs.agent}</h2>
                 </header>
 
                 <AiAssistantRedirectSection lang={lang} />
@@ -2352,11 +2350,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                 id="set-sec-account"
               >
                 <header className="st-chapter-head">
-                  <h2 className="st-chapter-title">
-                    <span className="st-chapter-num">{chapterNumber(visibleTabs, 'account')}</span>
-                    <NavTabIcon tab="account" />
-                    <span>{copy.tabs.account}</span>
-                  </h2>
+                  <h2 className="st-chapter-title">{copy.tabs.account}</h2>
                 </header>
 
                 <div className="st-subhead">
@@ -2421,11 +2415,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
             {/* 当前站点：版本历史 */}
             <section className="st-chapter st-section" data-sec-key="history" id="set-sec-history">
               <header className="st-chapter-head">
-                <h2 className="st-chapter-title">
-                  <span className="st-chapter-num">{chapterNumber(visibleTabs, 'history')}</span>
-                  <NavTabIcon tab="history" />
-                  <span>{copy.tabs.history}</span>
-                </h2>
+                <h2 className="st-chapter-title">{copy.tabs.history}</h2>
               </header>
 
               {timeline === undefined || timeline.status === 'loading' ? (
@@ -2539,11 +2529,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
               id="set-sec-about"
             >
               <header className="st-chapter-head">
-                <h2 className="st-chapter-title">
-                  <span className="st-chapter-num">{chapterNumber(visibleTabs, 'about')}</span>
-                  <NavTabIcon tab="about" />
-                  <span>{messages.settings.aboutSectionTitle}</span>
-                </h2>
+                <h2 className="st-chapter-title">{messages.settings.aboutSectionTitle}</h2>
               </header>
 
               <dl className="st-fact-list">
@@ -2752,7 +2738,7 @@ function BackupArchiveSection(props: {
         />
         <div className="st-backup-actions">
           <button
-            className="btn btn-primary btn-sm"
+            className="btn btn-sm"
             data-psb="settings-backup-btn"
             disabled={downloading || restoring}
             onClick={handleDownload}
@@ -3027,7 +3013,7 @@ function AiAssistantRedirectSection(props: { readonly lang?: Locale }): ReactEle
       </div>
       <div className="st-row-actions st-row-control">
         <a
-          className="btn btn-sm btn-primary btn-with-icon"
+          className="btn btn-sm btn-with-icon"
           data-psb="settings-ai-redirect"
           href={routeToHash('ai')}
         >

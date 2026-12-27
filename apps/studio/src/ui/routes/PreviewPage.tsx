@@ -23,6 +23,7 @@ import {
 } from '@psb/ui-kit';
 
 import { interpolate, messages, pickText, useUiLanguage, type Locale } from '../app/messages.js';
+import { localeDisplayName } from '../components/site-locales-model.js';
 import type { BuildViewState } from '../data/build-events.js';
 import type { StudioClient } from '../data/client.js';
 import type { PageSummaryView, PreviewProbe } from '../data/types.js';
@@ -422,7 +423,7 @@ export function PreviewPage(props: PreviewPageProps): ReactElement {
                 }}
                 options={effectiveLocales.map((loc) => ({
                   value: loc,
-                  label: loc,
+                  label: localeDisplayName(loc),
                 }))}
                 size="sm"
                 value={activeLocale}
@@ -433,7 +434,11 @@ export function PreviewPage(props: PreviewPageProps): ReactElement {
 
           <div className="tb-cluster">
             <button
-              className="btn btn-sm btn-primary btn-with-icon"
+              className={
+                effectiveProbe.state !== 'ready'
+                  ? 'btn btn-sm btn-primary btn-with-icon'
+                  : 'btn btn-sm btn-with-icon'
+              }
               data-psb="preview-build-btn"
               disabled={running || readOnly}
               onClick={props.onBuild}
