@@ -36,13 +36,13 @@
   font-size: 15px;
   font-weight: 600;
   color: var(--psb-text);
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
 }
 
 .psb-bi-select-row {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   font-size: var(--psb-text-control, 14px);
   font-weight: 500;
   color: var(--psb-text-muted);
@@ -52,7 +52,7 @@
   width: 100%;
   min-height: 36px;
   padding: 0 32px 0 10px;
-  border-radius: var(--psb-radius-md, 12px);
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
   background-color: var(--psb-action-bg, transparent);
   color: var(--psb-text);
@@ -86,7 +86,7 @@
 .psb-bi-variant-thumb {
   width: 100%;
   aspect-ratio: 16 / 10;
-  border-radius: 12px;
+  border-radius: 8px;
   border: 0;
   overflow: hidden;
   background: var(--psb-media);
@@ -108,10 +108,10 @@
   padding-top: 10px;
 }
 
-/* 参数表单分组：安静水平发丝线分隔，去除堆叠厚重方框 */
+/* 参数表单分组：安静水平发丝线分隔，组内紧 4px 组间松 16px */
 .psb-bi-params-fieldset {
   margin: 0;
-  padding: 14px 0;
+  padding: 16px 0;
   border: 0;
   border-bottom: 1px solid var(--psb-line-soft);
   border-radius: 0;
@@ -160,7 +160,7 @@
 .psb-block-field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -174,9 +174,9 @@
 .psb-block-field input[type='number'] {
   box-sizing: border-box;
   width: 100%;
-  min-height: 38px;
+  min-height: 36px;
   padding: 0 12px;
-  border-radius: var(--psb-radius-md, 12px);
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
   background-color: var(--psb-input-bg, #1e232d);
   color: var(--psb-text);
@@ -186,6 +186,10 @@
     border-color var(--psb-motion-fast) var(--psb-ease-out, var(--psb-ease)),
     box-shadow var(--psb-motion-fast) var(--psb-ease-out, var(--psb-ease)),
     background-color var(--psb-motion-fast) var(--psb-ease-out, var(--psb-ease));
+}
+
+.psb-block-field input[type='number'] {
+  font-variant-numeric: tabular-nums;
 }
 
 :root[data-theme='light'] .psb-block-field input[type='text'],
@@ -274,8 +278,8 @@
   align-items: center;
   gap: 8px;
   min-height: 34px;
-  padding: 4px 10px;
-  border-radius: 10px;
+  padding: 4px 8px;
+  border-radius: 8px;
   border: 1.5px solid transparent;
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text);
@@ -318,7 +322,7 @@
 .psb-bi-palette-chip {
   width: 16px;
   height: 16px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-xs, 4px);
   border: 1.5px solid var(--psb-line-strong);
   flex-shrink: 0;
 }
@@ -407,8 +411,8 @@
 
 .psb-bi-advisory {
   margin: 0;
-  padding: 10px 12px;
-  border-radius: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
   border: 0;
   background: var(--psb-warning-dim);
   color: var(--psb-warning);
@@ -421,10 +425,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
+  padding: 8px 0;
+  border-radius: 0;
   border: 0;
-  background: var(--psb-surface);
+  border-top: 1px solid var(--psb-line-soft);
+  background: transparent;
   font-size: var(--psb-text-note, 13px);
   color: var(--psb-text);
 }
@@ -436,7 +441,7 @@
   cursor: pointer;
 }
 
-/* 轻富文本工具条：Apple 开放式纯文字/图标动作（平时零灰胶囊） */
+/* 轻富文本工具条：开放式纯文字/图标动作 */
 .psb-bi-richtext-wrap {
   display: flex;
   flex-direction: column;
@@ -451,8 +456,8 @@
 
 .psb-bi-richtext-toolbar button {
   min-height: 30px;
-  padding: 0 9px;
-  border-radius: 8px;
+  padding: 0 8px;
+  border-radius: 6px;
   border: 0;
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text-muted);
@@ -486,17 +491,17 @@
   display: grid;
   gap: 8px;
   padding: 12px;
-  border-radius: 14px;
-  border: 0;
+  border-radius: 10px;
+  border: 1px solid var(--psb-accent-line);
   background: var(--psb-surface);
-  box-shadow: inset 0 0 0 1.5px var(--psb-accent-line);
+  box-shadow: none;
 }
 
 .psb-bi-richtext-link-form input {
   width: 100%;
-  min-height: 38px;
+  min-height: 36px;
   padding: 0 12px;
-  border-radius: var(--psb-radius-md, 12px);
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
   background: var(--psb-input-bg, #1e232d);
   color: var(--psb-text);
@@ -512,8 +517,8 @@
 .psb-bi-binding-fieldset textarea {
   width: 100%;
   min-height: 84px;
-  padding: 10px 12px;
-  border-radius: var(--psb-radius-md, 12px);
+  padding: 8px 12px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
   background: var(--psb-input-bg, #1e232d);
   color: var(--psb-text);
@@ -529,24 +534,29 @@
   outline: none;
 }
 
-/* 已选作品 / 照片排序与局部改写列表 */
+/* 已选作品 / 照片排序与局部改写列表：发丝线平铺行 */
 .psb-bi-selected-list {
   margin: 0;
   padding: 0;
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
 }
 
 .psb-bi-selected-item {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: 14px;
+  padding: 10px 0;
+  border-radius: 0;
   border: 0;
-  background: var(--psb-surface);
+  border-bottom: 1px solid var(--psb-line-soft);
+  background: transparent;
+}
+
+.psb-bi-selected-item:last-child {
+  border-bottom: 0;
 }
 
 .psb-bi-selected-row {
@@ -647,9 +657,9 @@
 
 .psb-bi-picker-search {
   flex: 1 1 220px;
-  min-height: 38px;
-  padding: 0 14px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
   background: var(--psb-input-bg, #1e232d);
   color: var(--psb-text);
@@ -666,7 +676,7 @@
 .psb-bi-picker-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(134px, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .psb-bi-picker-card {
@@ -675,8 +685,8 @@
   flex-direction: column;
   gap: 8px;
   padding: 8px;
-  border-radius: 14px;
-  border: 1.5px solid transparent;
+  border-radius: 10px;
+  border: 1px solid var(--psb-line-card);
   background: var(--psb-surface);
   color: var(--psb-text);
   font-family: inherit;
@@ -706,14 +716,14 @@
 .psb-bi-picker-card[aria-pressed='true'] {
   border-color: var(--psb-accent);
   background: var(--psb-accent-dim);
-  box-shadow: 0 0 0 1px var(--psb-accent-dim);
+  box-shadow: none;
 }
 
 .psb-bi-picker-card-thumb {
   position: relative;
   width: 100%;
   aspect-ratio: 4 / 3;
-  border-radius: 10px;
+  border-radius: 4px;
   overflow: hidden;
   background: var(--psb-media);
   outline: 1px solid var(--psb-img-outline);
@@ -736,7 +746,7 @@
   min-width: 22px;
   height: 22px;
   padding: 0 6px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-xs, 4px);
   background: var(--psb-accent-solid);
   color: var(--psb-accent-ink, #ffffff);
   font-size: 12px;
@@ -765,17 +775,18 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: 14px;
+  padding: 8px 0;
+  border-radius: 0;
   border: 0;
-  background: var(--psb-surface);
+  border-bottom: 1px solid var(--psb-line-soft);
+  background: transparent;
 }
 
 .psb-bi-heading-thumb-box {
   width: 88px;
   height: 40px;
-  border-radius: 8px;
-  border: 0;
+  border-radius: 4px;
+  border: 1px solid var(--psb-line-card);
   background: var(--psb-bg-lowest);
   flex-shrink: 0;
   display: grid;
@@ -850,9 +861,9 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
-  border-radius: 14px;
-  border: 1.5px solid transparent;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--psb-line-card);
   background: var(--psb-surface);
   color: var(--psb-text);
   font-family: inherit;
@@ -883,7 +894,7 @@
   border-color: var(--psb-accent);
   background: var(--psb-accent-dim);
   color: var(--psb-accent);
-  box-shadow: 0 0 0 1px var(--psb-accent-dim);
+  box-shadow: none;
 }
 
 .psb-bi-heading-card .psb-bi-heading-thumb-box {
@@ -969,16 +980,16 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
-  border-radius: 12px;
-  border: 0;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--psb-line-card);
   background: var(--psb-bg-rail);
 }
 
 .psb-bi-trans-stage {
   position: relative;
   height: 68px;
-  border-radius: 10px;
+  border-radius: 4px;
   border: 0;
   overflow: hidden;
   background: var(--psb-media);
@@ -987,13 +998,14 @@
 .psb-bi-trans-next {
   position: absolute;
   inset: 0;
-  padding: 10px;
+  padding: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
   font-size: var(--psb-text-note, 13px);
-  color: #f3f1ec;
-  background: linear-gradient(135deg, #252b36, #3e3628);
+  color: var(--psb-text);
+  background: var(--psb-surface-raised);
+  border: 1px solid var(--psb-line-strong);
 }
 
 .psb-bi-link-entry {

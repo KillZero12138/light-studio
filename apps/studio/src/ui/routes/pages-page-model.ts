@@ -673,27 +673,39 @@ export function computeDefaultBoardPositions(
   const lowerRowPages = innerPages.filter((page) => page.kind !== 'home');
 
   const navCols = 4;
-  topRowPages.forEach((page, index) => {
-    positions[page.id] = {
-      x: 24 + (index % navCols) * 296,
-      y: 176 + Math.floor(index / navCols) * 300,
-    };
-  });
+  const innerCols = 3;
+  const rowGap = 84;
+  const fallbackCardHeight = 236;
 
-  let maxTopBottom = 176 + 236;
-  for (const page of topRowPages) {
-    const pos = positions[page.id];
-    if (pos === undefined) continue;
-    const h = cardSizes?.[page.id]?.height ?? 236;
-    maxTopBottom = Math.max(maxTopBottom, pos.y + h);
+  let currentY = 176;
+  for (let rowStart = 0; rowStart < topRowPages.length; rowStart += navCols) {
+    const rowSlice = topRowPages.slice(rowStart, rowStart + navCols);
+    let rowMaxH = fallbackCardHeight;
+    rowSlice.forEach((page, colIndex) => {
+      positions[page.id] = {
+        x: 24 + colIndex * 296,
+        y: currentY,
+      };
+      const h = cardSizes?.[page.id]?.height ?? fallbackCardHeight;
+      rowMaxH = Math.max(rowMaxH, h);
+    });
+    currentY += rowMaxH + rowGap;
   }
-  const innerBaseY = Math.max(488, maxTopBottom + 84);
-  lowerRowPages.forEach((page, index) => {
-    positions[page.id] = {
-      x: 48 + (index % 3) * 304,
-      y: innerBaseY + Math.floor(index / 3) * 290,
-    };
-  });
+
+  let innerY = Math.max(488, currentY);
+  for (let rowStart = 0; rowStart < lowerRowPages.length; rowStart += innerCols) {
+    const rowSlice = lowerRowPages.slice(rowStart, rowStart + innerCols);
+    let rowMaxH = fallbackCardHeight;
+    rowSlice.forEach((page, colIndex) => {
+      positions[page.id] = {
+        x: 48 + colIndex * 304,
+        y: innerY,
+      };
+      const h = cardSizes?.[page.id]?.height ?? fallbackCardHeight;
+      rowMaxH = Math.max(rowMaxH, h);
+    });
+    innerY += rowMaxH + rowGap;
+  }
   return positions;
 }
 

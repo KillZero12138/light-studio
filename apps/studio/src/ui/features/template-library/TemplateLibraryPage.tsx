@@ -115,9 +115,61 @@ export interface TemplateLibraryPageProps {
 }
 
 const BATCH_SIZE = 36;
-const MASONRY_GAP_PX = 18;
-const BLOCK_CHROME_ESTIMATE_PX = 104;
-const COMP_CHROME_ESTIMATE_PX = 112;
+const MASONRY_GAP_PX = 24;
+const BLOCK_CHROME_ESTIMATE_PX = 128;
+const COMP_CHROME_ESTIMATE_PX = 136;
+
+function formatFamilyDisplayName(
+  familyId: string,
+  copy: ReturnType<typeof getTemplateLibraryCopy>,
+): string {
+  const known = copy.families[familyId]?.name;
+  if (known !== undefined && known.trim() !== '') return known;
+  if (familyId === 'custom' || familyId === 'project') return copy.blocksTab.customFamily;
+  return familyId
+    .split('-')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+function renderStyleFamilyPreviewSvg(familyId: string, tone: BlockPreviewTone): ReactElement {
+  const isLight = tone === 'light';
+  const bg = isLight ? '#f4f2ec' : '#121316';
+  const plate = isLight ? '#e4e0d8' : '#20242c';
+  const plateStrong = isLight ? '#d5cfc4' : '#2b303b';
+  const ink = isLight ? '#1a1d24' : '#e6ebf2';
+  const muted = isLight ? '#8a919e' : '#636c7a';
+  const rule = isLight ? 'rgba(26,29,36,0.14)' : 'rgba(230,235,242,0.14)';
+
+  if (familyId === 'soft-minimal') {
+    return (
+      <svg aria-hidden="true" className="tl-family-preview-svg" fill="none" viewBox="0 0 132 82">
+        <rect fill={bg} height="82" rx="6" width="132" x="0" y="0" />
+        <rect fill={ink} height="4" opacity="0.82" rx="2" width="38" x="47" y="12" />
+        <rect fill={muted} height="2.5" opacity="0.6" rx="1.25" width="54" x="39" y="19" />
+        <rect fill={plateStrong} height="42" rx="6" width="52" x="14" y="29" />
+        <rect fill={plate} height="28" rx="6" width="46" x="72" y="29" />
+        <rect fill={muted} height="2.5" opacity="0.55" rx="1.25" width="32" x="72" y="62" />
+        <rect fill={muted} height="2.5" opacity="0.38" rx="1.25" width="22" x="72" y="67" />
+      </svg>
+    );
+  }
+
+  return (
+    <svg aria-hidden="true" className="tl-family-preview-svg" fill="none" viewBox="0 0 132 82">
+      <rect fill={bg} height="82" rx="6" width="132" x="0" y="0" />
+      <line stroke={rule} strokeWidth="1" x1="10" x2="122" y1="18" y2="18" />
+      <rect fill={ink} height="4.5" width="46" x="10" y="9" />
+      <rect fill={muted} height="3" opacity="0.65" width="18" x="104" y="10" />
+      <rect fill={plateStrong} height="48" width="66" x="10" y="24" />
+      <rect fill={plate} height="24" width="40" x="82" y="24" />
+      <line stroke={rule} strokeWidth="1" x1="82" x2="122" y1="54" y2="54" />
+      <rect fill={ink} height="3.5" opacity="0.82" width="34" x="82" y="59" />
+      <rect fill={muted} height="2.5" opacity="0.55" width="28" x="82" y="66" />
+    </svg>
+  );
+}
 
 type PickerModalState =
   | { readonly open: false }
@@ -876,7 +928,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
     const title = localizedName(block.manifest.name, uiLang) || block.blockId;
     const fam = resolveBlockFamilyId(block);
     const famLabel =
-      block.origin === 'project' ? copy.blocksTab.customFamily : (copy.families[fam]?.name ?? fam);
+      block.origin === 'project' ? copy.blocksTab.customFamily : formatFamilyDisplayName(fam, copy);
     const fineLabel = fineCategoryDisplayLabel(normalizeBlockFineCategory(block), copy.fines);
     setPreviewTarget({
       kind: 'block',
@@ -893,7 +945,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
   const openCompositionPreview = (comp: CompositionView): void => {
     const title = localizedName(comp.recipe.name, uiLang) || comp.compositionId;
     const fam = comp.family?.id ?? 'swiss-editorial';
-    const famLabel = copy.families[fam]?.name ?? fam;
+    const famLabel = formatFamilyDisplayName(fam, copy);
     setPreviewTarget({
       kind: 'composition',
       composition: comp,
@@ -908,7 +960,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
 
   const openStarterPreview = (starter: SiteTemplateSummaryView): void => {
     const title = pickLocalizedText(starter.name, uiLang, { sourceLocale: 'zh-CN' }) || starter.id;
-    const famLabel = copy.families[starter.styleFamilyId]?.name ?? starter.styleFamilyId;
+    const famLabel = formatFamilyDisplayName(starter.styleFamilyId, copy);
     setPreviewTarget({
       kind: 'starter',
       starter,
@@ -926,7 +978,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
     const title = localizedName(block.manifest.name, uiLang) || block.blockId;
     const fam = resolveBlockFamilyId(block);
     const famLabel =
-      block.origin === 'project' ? copy.blocksTab.customFamily : (copy.families[fam]?.name ?? fam);
+      block.origin === 'project' ? copy.blocksTab.customFamily : formatFamilyDisplayName(fam, copy);
     const fineLabel = fineCategoryDisplayLabel(normalizeBlockFineCategory(block), copy.fines);
     const dims = getBlockThumbDimensions(block, defaultVariant, tone);
     const metrics = computeCardVisualHeight(
@@ -987,16 +1039,16 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
           <div className="tl-card-title-row">
             <h3 className="tl-card-title">{title}</h3>
           </div>
-          <div className="tl-chip-row">
-            <span className="tl-chip">{`${famLabel} · ${fineLabel}`}</span>
+          <div className="tl-card-meta-row">
+            <span className="tl-card-meta">{`${famLabel} · ${fineLabel}`}</span>
             {interactive ? (
-              <span className="tl-chip tl-chip-accent">{copy.blocksTab.interactiveBadge}</span>
+              <span className="tl-badge-accent">{copy.blocksTab.interactiveBadge}</span>
             ) : null}
           </div>
           <div className="tl-card-actions">
             <button
               type="button"
-              className="tl-btn tl-btn-secondary tl-btn-icon"
+              className="tl-btn tl-btn-ghost tl-btn-icon"
               aria-label={`${copy.blocksTab.previewButton} ${title}`}
               title={copy.blocksTab.previewButton}
               data-psb={`tpl-block-preview-${block.blockId}`}
@@ -1007,7 +1059,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
             </button>
             <button
               type="button"
-              className="tl-btn tl-btn-primary"
+              className="tl-btn tl-btn-secondary tl-btn-card-action"
               disabled={isEffectiveReadOnly}
               data-psb={`tpl-block-add-${block.blockId}`}
               onClick={() =>
@@ -1098,16 +1150,15 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
           <div className="tl-card-title-row">
             <h3 className="tl-card-title">{title}</h3>
           </div>
-          <div className="tl-chip-row">
-            <span className="tl-chip">{famLabel}</span>
-            <span className="tl-chip">
-              {copy.pagesTab.blocksCount.replace('{count}', String(comp.recipe.entries.length))}
+          <div className="tl-card-meta-row">
+            <span className="tl-card-meta">
+              {`${famLabel} · ${copy.pagesTab.blocksCount.replace('{count}', String(comp.recipe.entries.length))}`}
             </span>
           </div>
           <div className="tl-card-actions">
             <button
               type="button"
-              className="tl-btn tl-btn-secondary tl-btn-icon"
+              className="tl-btn tl-btn-ghost tl-btn-icon"
               aria-label={`${copy.pagesTab.previewButton} ${title}`}
               title={copy.pagesTab.previewButton}
               data-psb={`tpl-comp-preview-${comp.compositionId}`}
@@ -1135,7 +1186,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
             </button>
             <button
               type="button"
-              className="tl-btn tl-btn-primary"
+              className="tl-btn tl-btn-secondary tl-btn-card-action"
               disabled={isEffectiveReadOnly}
               data-psb={`tpl-comp-create-${comp.compositionId}`}
               onClick={() =>
@@ -1352,35 +1403,38 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
                         className={`tl-family-card ${isCurrent ? 'is-current' : ''}`}
                         data-psb={`tpl-family-card-${familyId}`}
                       >
-                        <div className="tl-family-card-top">
-                          <h3>{famCopy?.name ?? familyId}</h3>
-                          {isCurrent ? (
-                            <span className="tl-badge tl-badge-accent">
-                              {copy.sitesTab.currentStyleBadge}
-                            </span>
-                          ) : null}
+                        <div className="tl-family-preview-frame" aria-hidden="true">
+                          {renderStyleFamilyPreviewSvg(familyId, tone)}
                         </div>
-                        {famCopy?.summary ? (
-                          <p className="tl-family-summary">{famCopy.summary}</p>
-                        ) : null}
-                        <div className="tl-card-actions">
-                          <button
-                            type="button"
-                            className={
-                              isCurrent ? 'tl-btn tl-btn-secondary' : 'tl-btn tl-btn-primary'
-                            }
-                            disabled={isEffectiveReadOnly}
-                            data-psb={`tpl-swap-family-${familyId}`}
-                            onClick={() =>
-                              setSwapState({
-                                open: true,
-                                initialTier: isCurrent ? 'theme-only' : 'remap-blocks',
-                                initialFamilyId: familyId,
-                              })
-                            }
-                          >
-                            {copy.sitesTab.swapStyleButton}
-                          </button>
+                        <div className="tl-family-content">
+                          <div className="tl-family-card-top">
+                            <h3>{formatFamilyDisplayName(familyId, copy)}</h3>
+                            {isCurrent ? (
+                              <span className="tl-badge tl-badge-accent">
+                                {copy.sitesTab.currentStyleBadge}
+                              </span>
+                            ) : null}
+                          </div>
+                          {famCopy?.summary ? (
+                            <p className="tl-family-summary">{famCopy.summary}</p>
+                          ) : null}
+                          <div className="tl-card-actions tl-family-actions">
+                            <button
+                              type="button"
+                              className="tl-btn tl-btn-secondary tl-btn-card-action"
+                              disabled={isEffectiveReadOnly}
+                              data-psb={`tpl-swap-family-${familyId}`}
+                              onClick={() =>
+                                setSwapState({
+                                  open: true,
+                                  initialTier: isCurrent ? 'theme-only' : 'remap-blocks',
+                                  initialFamilyId: familyId,
+                                })
+                              }
+                            >
+                              {copy.sitesTab.swapStyleButton}
+                            </button>
+                          </div>
                         </div>
                       </article>
                     );
@@ -1401,8 +1455,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
                       const starterDesc = pickLocalizedText(starter.description, uiLang, {
                         sourceLocale: 'zh-CN',
                       });
-                      const famName =
-                        copy.families[starter.styleFamilyId]?.name ?? starter.styleFamilyId;
+                      const famName = formatFamilyDisplayName(starter.styleFamilyId, copy);
                       const homePage =
                         starter.pages.find((p) => p.kind === 'home') ?? starter.pages[0];
                       const previewIds = (homePage?.blockIds ?? []).slice(0, 3);
@@ -1445,19 +1498,18 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
                             {starterDesc !== '' ? (
                               <p className="tl-card-desc">{starterDesc}</p>
                             ) : null}
-                            <div className="tl-chip-row">
-                              <span className="tl-chip">{famName}</span>
-                              <span className="tl-chip">
-                                {copy.sitesTab.pagesCount.replace(
+                            <div className="tl-card-meta-row">
+                              <span className="tl-card-meta">
+                                {`${famName} · ${copy.sitesTab.pagesCount.replace(
                                   '{count}',
                                   String(starter.pageCount),
-                                )}
+                                )}`}
                               </span>
                             </div>
                             <div className="tl-card-actions">
                               <button
                                 type="button"
-                                className="tl-btn tl-btn-secondary tl-btn-icon"
+                                className="tl-btn tl-btn-ghost tl-btn-icon"
                                 data-psb={`tpl-starter-preview-${starter.id}`}
                                 onClick={() => openStarterPreview(starter)}
                               >
@@ -1466,7 +1518,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
                               </button>
                               <button
                                 type="button"
-                                className="tl-btn tl-btn-primary"
+                                className="tl-btn tl-btn-secondary tl-btn-card-action"
                                 disabled={isEffectiveReadOnly}
                                 data-psb={`tpl-starter-apply-${starter.id}`}
                                 onClick={() =>
@@ -1511,7 +1563,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
                         className={`tl-facet-pill ${compFamilyFilter === famId ? 'is-active' : ''}`}
                         onClick={() => setCompFamilyFilter(famId)}
                       >
-                        {copy.families[famId]?.name ?? famId}
+                        {formatFamilyDisplayName(famId, copy)}
                       </button>
                     ))}
                   </div>
@@ -1668,7 +1720,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
                               setVisibleCount(BATCH_SIZE);
                             }}
                           >
-                            {copy.families[famId]?.name ?? famId}
+                            {formatFamilyDisplayName(famId, copy)}
                           </button>
                         ))}
                         {projectBlocks.length > 0 ? (

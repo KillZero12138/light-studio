@@ -171,7 +171,7 @@ const WORKBENCH_TEXT: Readonly<Record<Locale, WorkbenchText>> = {
     incomingHeading: '本页入口来源',
     incomingEmpty: '暂无其他页面或顶部导航指向此页，访客可能无法直接进入。',
     quickStructureHeading: '层级与网址快编',
-    tidyBoard: '一键整齐排布',
+    tidyBoard: '自动整理排布',
     boardHubTitle: '网站顶部导航（总入口）',
     boardOrphanHint: '暂无入口 · 可放入顶部导航或由其他页连入',
     targetTypeLabels: {
@@ -216,7 +216,7 @@ const WORKBENCH_TEXT: Readonly<Record<Locale, WorkbenchText>> = {
     incomingHeading: '本頁入口來源',
     incomingEmpty: '暫無其他頁面或頂部選單指向此頁，訪客可能無法直接進入。',
     quickStructureHeading: '層級與網址快編',
-    tidyBoard: '一鍵整齊排布',
+    tidyBoard: '自動整理排布',
     boardHubTitle: '網站頂部導覽欄（總入口）',
     boardOrphanHint: '暫無入口 · 可放入頂欄或由其他頁連入',
     targetTypeLabels: {
@@ -776,11 +776,11 @@ export function PagesPage(props: PagesPageProps): ReactElement {
       return <Badge tone="warning">{text.withdrawn}</Badge>;
     }
     if (props.addresses === undefined && loadedAddresses === undefined) {
-      return <Badge tone="success">{text.active}</Badge>;
+      return <span className="psb-pages-state-plain">{text.active}</span>;
     }
     const published = (activeAddresses[addressLocale] ?? {})[page.id] !== undefined;
     return published ? (
-      <Badge tone="success">{text.active}</Badge>
+      <span className="psb-pages-state-plain">{text.active}</span>
     ) : (
       <Badge tone="neutral">{text.unpublished}</Badge>
     );
@@ -890,9 +890,9 @@ export function PagesPage(props: PagesPageProps): ReactElement {
         kind: <span className="psb-editor-muted">{text.kindLabels[page.kind]}</span>,
         order: <span className="psb-pages-order">{page.order}</span>,
         navigation: (
-          <Badge tone={page.inNavigation ? 'gold' : 'neutral'}>
+          <span className="psb-pages-state-plain">
             {page.inNavigation ? text.inNavigation : text.notInNavigation}
-          </Badge>
+          </span>
         ),
         life: lifeBadge(page),
         intro:
@@ -1144,11 +1144,11 @@ export function PagesPage(props: PagesPageProps): ReactElement {
                                 {page.title}
                               </span>
                               {incoming.length > 0 ? (
-                                <Badge tone="success">
+                                <span className="psb-pages-state-plain">
                                   {interpolate(wb.linkedFrom, {
                                     title: incoming[0]?.fromPageTitle ?? '',
                                   })}
-                                </Badge>
+                                </span>
                               ) : isOrphan ? (
                                 <Badge tone="warning">{wb.orphanBadge}</Badge>
                               ) : null}
@@ -1227,7 +1227,7 @@ export function PagesPage(props: PagesPageProps): ReactElement {
                           {wb.setFocus}
                         </button>
                         <a
-                          className="psb-button psb-button--primary psb-button--sm"
+                          className="psb-button psb-button--secondary psb-button--sm"
                           href={pageEditorHash(selectedPage.id)}
                         >
                           {wb.editPageCta}
@@ -1261,7 +1261,9 @@ export function PagesPage(props: PagesPageProps): ReactElement {
                         <ul className="psb-pages-link-list">
                           {selectedOutgoing.map((link, idx) => (
                             <li key={idx}>
-                              <Badge tone="neutral">{wb.targetTypeLabels[link.targetType]}</Badge>
+                              <span className="psb-pages-link-type">
+                                {wb.targetTypeLabels[link.targetType]}
+                              </span>
                               <span>{link.label}</span>
                               <span className="psb-editor-muted">({link.sourceLabel})</span>
                             </li>

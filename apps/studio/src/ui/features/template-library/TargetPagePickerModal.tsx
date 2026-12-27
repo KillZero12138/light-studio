@@ -235,7 +235,11 @@ export function TargetPagePickerModal(props: TargetPagePickerModalProps): ReactE
                   >
                     <span className="tl-page-pick-main">
                       <span className="tl-page-pick-title">{page.title || page.id}</span>
-                      <span className="tl-badge">{badge}</span>
+                      {page.kind === 'home' ? (
+                        <span className="tl-badge tl-badge-accent">{badge}</span>
+                      ) : (
+                        <span className="tl-page-pick-role tl-card-meta">{badge}</span>
+                      )}
                     </span>
                     <span className="tl-page-pick-action">
                       {isBusy ? copy.pagePicker.applying : <ArrowRightIcon size={16} />}

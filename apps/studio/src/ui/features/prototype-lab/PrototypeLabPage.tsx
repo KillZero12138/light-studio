@@ -399,24 +399,31 @@ export function PrototypeLabPage(props: PrototypeLabPageProps): ReactElement {
           </div>
         ) : (
           <ul className="proto-draft-list" data-psb="proto-draft-list">
-            {prototypes.map((item) => (
-              <li key={item.id}>
-                <button
-                  type="button"
-                  className={`proto-draft-btn ${item.id === selected?.id ? 'is-active' : ''}`}
-                  data-psb={`proto-draft-${item.id}`}
-                  onClick={() => setSelectedId(item.id)}
-                >
-                  <span className="proto-draft-name">{item.title}</span>
-                  <span className="proto-draft-meta">
-                    <span>{item.id}</span>
-                    <span className="proto-status-tag" data-status={item.status}>
-                      {copy.statusLabels[item.status]}
+            {prototypes.map((item) => {
+              const isRoutineDraft = item.status === 'draft';
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    className={`proto-draft-btn ${item.id === selected?.id ? 'is-active' : ''}`}
+                    data-psb={`proto-draft-${item.id}`}
+                    onClick={() => setSelectedId(item.id)}
+                  >
+                    <span className="proto-draft-head">
+                      <span className="proto-draft-name">{item.title}</span>
+                      <span
+                        className={
+                          isRoutineDraft ? 'proto-status-tag psb-sr-only' : 'proto-status-tag'
+                        }
+                        data-status={item.status}
+                      >
+                        {copy.statusLabels[item.status]}
+                      </span>
                     </span>
-                  </span>
-                </button>
-              </li>
-            ))}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         )}
       </aside>
@@ -593,60 +600,66 @@ export function PrototypeLabPage(props: PrototypeLabPageProps): ReactElement {
         ) : null}
 
         <div className="proto-actions-stack">
-          <button
-            type="button"
-            className="proto-btn"
-            data-psb="proto-auto-fix"
-            disabled={readOnly || selected === null || busy}
-            onClick={() => void handleAutoFix()}
-          >
-            <WandIcon size={14} />
-            <span>{copy.autoFixLabel}</span>
-          </button>
-
-          <button
-            type="button"
-            className="proto-btn proto-btn--primary"
-            data-psb="proto-promote-btn"
-            disabled={readOnly || selected === null || busy || report?.verdict === 'red'}
-            onClick={() => void handlePromote()}
-          >
-            <CheckIcon size={14} />
-            <span>{copy.promoteLabel}</span>
-          </button>
-
-          <button
-            type="button"
-            className="proto-btn"
-            data-psb="proto-mount-home"
-            disabled={readOnly || selected === null || busy || report?.verdict === 'red'}
-            onClick={() => void handleMountHome()}
-          >
-            <PlusIcon size={14} />
-            <span>{copy.mountHomeLabel}</span>
-          </button>
-
-          {stagedProposalId !== null && props.onOpenProposals !== undefined ? (
+          <div className="proto-actions-primary-group">
             <button
               type="button"
-              className="proto-btn"
-              data-psb="proto-open-proposals"
-              onClick={props.onOpenProposals}
+              className="proto-btn proto-btn--primary"
+              data-psb="proto-promote-btn"
+              disabled={readOnly || selected === null || busy || report?.verdict === 'red'}
+              onClick={() => void handlePromote()}
             >
-              {copy.openProposalsLabel}
+              <CheckIcon size={14} />
+              <span>{copy.promoteLabel}</span>
             </button>
-          ) : null}
 
-          <button
-            type="button"
-            className="proto-btn proto-btn--danger"
-            data-psb="proto-delete-btn"
-            disabled={readOnly || selected === null || busy}
-            onClick={() => setConfirmDeleteOpen(true)}
-          >
-            <TrashIcon size={14} />
-            <span>{copy.deleteButton}</span>
-          </button>
+            <div className="proto-actions-secondary-row">
+              <button
+                type="button"
+                className="proto-btn"
+                data-psb="proto-auto-fix"
+                disabled={readOnly || selected === null || busy}
+                onClick={() => void handleAutoFix()}
+              >
+                <WandIcon size={14} />
+                <span>{copy.autoFixLabel}</span>
+              </button>
+
+              <button
+                type="button"
+                className="proto-btn"
+                data-psb="proto-mount-home"
+                disabled={readOnly || selected === null || busy || report?.verdict === 'red'}
+                onClick={() => void handleMountHome()}
+              >
+                <PlusIcon size={14} />
+                <span>{copy.mountHomeLabel}</span>
+              </button>
+            </div>
+
+            {stagedProposalId !== null && props.onOpenProposals !== undefined ? (
+              <button
+                type="button"
+                className="proto-btn"
+                data-psb="proto-open-proposals"
+                onClick={props.onOpenProposals}
+              >
+                {copy.openProposalsLabel}
+              </button>
+            ) : null}
+          </div>
+
+          <div className="proto-actions-danger-zone">
+            <button
+              type="button"
+              className="proto-btn proto-btn--danger"
+              data-psb="proto-delete-btn"
+              disabled={readOnly || selected === null || busy}
+              onClick={() => setConfirmDeleteOpen(true)}
+            >
+              <TrashIcon size={14} />
+              <span>{copy.deleteButton}</span>
+            </button>
+          </div>
         </div>
       </aside>
 
