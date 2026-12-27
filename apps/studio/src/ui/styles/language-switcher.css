@@ -5,13 +5,13 @@
 .psb-lang-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 12px;
   color: var(--psb-text);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   font-family: inherit;
   font-size: 13.5px;
   font-weight: var(--psb-weight-medium, 500);
@@ -49,7 +49,7 @@
 .psb-lang-trigger--gate {
   height: 36px;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   background-color: transparent;
   color: var(--onb-text);
 }
@@ -103,8 +103,8 @@
 .psb-lang-card {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
-  padding: 8px 2px;
+  gap: 8px;
+  padding: 8px 4px;
   background-color: var(--psb-action-bg, transparent);
   border: 0;
   border-radius: 0;
@@ -125,7 +125,7 @@
   .psb-lang-card:hover:not([aria-pressed='true']) {
     color: var(--psb-text);
     background-color: var(--psb-action-hover-bg, var(--psb-hover-subtle));
-    border-radius: var(--psb-radius-xs, 6px) var(--psb-radius-xs, 6px) 0 0;
+    border-radius: var(--psb-radius-xs, 4px) var(--psb-radius-xs, 4px) 0 0;
   }
 }
 
@@ -135,7 +135,7 @@
 
 .psb-lang-card:focus-visible {
   outline: none;
-  border-radius: var(--psb-radius-xs, 6px);
+  border-radius: var(--psb-radius-xs, 4px);
   box-shadow: var(--psb-focus);
 }
 
@@ -147,7 +147,7 @@
 
 .psb-lang-card[aria-pressed='true']:focus-visible {
   outline: none;
-  border-radius: var(--psb-radius-xs, 6px) var(--psb-radius-xs, 6px) 0 0;
+  border-radius: var(--psb-radius-xs, 4px) var(--psb-radius-xs, 4px) 0 0;
   box-shadow:
     inset 0 -2px 0 var(--psb-tab-indicator, var(--psb-accent)),
     var(--psb-focus);
@@ -175,14 +175,14 @@
 @media (max-width: 1260px) {
   .psb-lang-trigger {
     height: 32px;
-    padding: 0 10px;
+    padding: 0 8px;
     gap: 4px;
     font-size: 12.5px;
   }
 
   .psb-app-shell[data-editor='true'] .psb-lang-trigger {
     padding: 0 8px;
-    gap: 3px;
+    gap: 4px;
   }
 }
 
@@ -199,20 +199,20 @@
 
 @media (max-width: 720px) {
   .psb-lang-cards {
-    gap: 14px;
+    gap: 12px;
   }
 }
 
 /* === PR #55 fluid tab & ink-drop transitions === */
 /* 01 | 伸缩标签胶囊（设置页四语切换页签） */
 .psb-lang-cards[data-fluid-mode='stretchy-pill'] {
-  gap: 6px;
+  gap: 4px;
   padding: 2px;
   border-bottom: 0;
 }
 
 .psb-lang-cards[data-fluid-mode='stretchy-pill'] .psb-lang-card {
-  padding: 8px 14px;
+  padding: 8px 12px;
   border-color: transparent;
   background-color: transparent;
   border-radius: var(--psb-radius-pill, 9999px);

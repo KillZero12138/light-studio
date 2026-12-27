@@ -277,7 +277,6 @@ export function AuthGate(props: AuthGateProps): ReactElement {
     <div className="psb-onboarding-top">
       <div className="psb-onb-top-left">
         <BrandMark size={24} />
-        <span className="psb-onb-pill">{extraCopy.serverPill}</span>
       </div>
       <div className="psb-onb-top-right">
         <LanguageSwitcher className="psb-lang-trigger--gate" variant="menu" />
@@ -303,10 +302,7 @@ export function AuthGate(props: AuthGateProps): ReactElement {
       <div className="psb-auth-gate psb-onb-gate" data-onb-theme={theme} data-psb="auth-setup-gate">
         <div className={needsSiteSetup ? 'psb-auth-card psb-auth-card--wide' : 'psb-auth-card'}>
           {gateHeader}
-          <SurfaceCard
-            description={needsSiteSetup ? text.setupDescriptionWithSite : text.setupDescription}
-            title={needsSiteSetup ? text.setupTitleWithSite : text.setupTitle}
-          >
+          <SurfaceCard title={needsSiteSetup ? text.setupTitleWithSite : text.setupTitle}>
             <form className="psb-auth-form" onSubmit={submitSetup}>
               <div className="psb-onb-security-bar" data-psb="auth-security-bar">
                 {securityIcon}

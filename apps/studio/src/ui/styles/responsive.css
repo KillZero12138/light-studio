@@ -45,8 +45,8 @@
 /* 1100–1260px 与桌面窄视口护栏：避免 L 形外壳、编辑器顶栏与主工作区之间出现挤压或横向溢出。 */
 @media (max-width: 1260px) {
   .psb-topbar {
-    gap: 6px;
-    padding-inline: 10px;
+    gap: 8px;
+    padding-inline: 12px;
   }
 
   .psb-topbar-mode-tabs {

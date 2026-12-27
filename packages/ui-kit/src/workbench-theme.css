@@ -213,17 +213,17 @@
   --psb-space-6: 32px;
   --psb-space-7: 48px;
 
-  /* Soft-Arc × Apple 同心圆角标尺与细滚动条 */
+  /* Crisp Darkroom × Concentric Radius Scale */
   --psb-radius-0: 0px;
-  --psb-radius-xs: 6px;
-  --psb-radius-sm: 10px;
-  --psb-radius-inner: 10px;
-  --psb-radius-md: 12px;
+  --psb-radius-xs: 4px;
+  --psb-radius-sm: 6px;
+  --psb-radius-inner: 6px;
+  --psb-radius-md: 8px;
   --psb-radius-track: 9999px;
-  --psb-radius-lg: 18px;
-  --psb-radius-card-lg: 22px;
-  --psb-radius-workspace: 18px;
-  --psb-radius-overlay: 20px;
+  --psb-radius-lg: 10px;
+  --psb-radius-card-lg: 12px;
+  --psb-radius-workspace: 10px;
+  --psb-radius-overlay: 12px;
   --psb-radius-pill: 9999px;
   --psb-scrollbar-size: 8px;
   --psb-scrollbar-thumb: rgb(255 255 255 / 18%);
@@ -281,7 +281,7 @@
   --psb-z-lightbox: 910;
   --psb-z-toast: 950;
   --psb-z-select-popup: 1100;
-  --psb-shadow-card: inset 0 1px 0 rgb(255 255 255 / 5%), 0 4px 18px rgb(0 0 0 / 24%);
+  --psb-shadow-card: none;
   --psb-shadow-popover: 0 16px 38px rgb(0 0 0 / 48%), 0 4px 12px rgb(0 0 0 / 24%);
   --psb-shadow-overlay: 0 20px 50px rgb(0 0 0 / 54%), 0 4px 14px rgb(0 0 0 / 26%);
   --psb-backdrop: rgb(11 13 17 / 58%);
@@ -388,7 +388,7 @@
 
   --psb-scrollbar-thumb: rgb(15 23 42 / 18%);
   --psb-scrollbar-thumb-hover: rgb(15 23 42 / 32%);
-  --psb-shadow-card: 0 4px 20px rgb(15 23 42 / 6%), 0 1px 3px rgb(15 23 42 / 4%);
+  --psb-shadow-card: none;
   --psb-shadow-popover: 0 14px 34px rgb(15 23 42 / 12%), 0 2px 8px rgb(15 23 42 / 6%);
   --psb-shadow-overlay: 0 20px 48px rgb(15 23 42 / 15%), 0 4px 12px rgb(15 23 42 / 6%);
   --psb-backdrop: rgb(15 23 42 / 36%);
