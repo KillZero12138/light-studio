@@ -218,7 +218,14 @@ async function assertCleanRemoteAiUi(
     });
 
     const longCjkButtons = visibleButtons
-      .map((btn) => (btn.textContent ?? '').trim())
+      .map((btn) => {
+        const psb = btn.getAttribute('data-psb') ?? '';
+        if (psb.startsWith('ai-tier-')) {
+          const titleEl = btn.querySelector('.psb-ai-tier-title');
+          return (titleEl?.textContent ?? btn.textContent ?? '').trim();
+        }
+        return (btn.textContent ?? '').trim();
+      })
       .filter((text) => (text.match(/[\u4e00-\u9fff]/gu) ?? []).length > 8);
 
     const longActionButtons = visibleButtons

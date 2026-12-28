@@ -9,7 +9,7 @@ export async function selectUiOption(
   option: string | Readonly<{ label: string }>,
 ): Promise<void> {
   await trigger.click();
-  const popup = page.locator('.psb-select-popup').last();
+  const popup = page.locator('.psb-select-popup[data-open]').last();
   await expect(popup).toBeVisible();
   if (typeof option === 'string') {
     await popup.locator(`[data-value="${option}"]`).click();
