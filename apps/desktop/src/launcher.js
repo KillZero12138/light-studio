@@ -122,7 +122,7 @@
       restoreSubmitIdle: '开始恢复并打开站点',
       restoreSubmitBusy: '正在校验与解包恢复…',
       bridgeNotReady: '桌面通道尚未就绪',
-      canceledNote: '已取消，可继续选择',
+      canceledNote: '已取消，可以继续选择。',
       createFailedFallback: '新建站点失败',
       openFailedFallback: '打开站点失败',
       restoreFailedFallback: '从备份包恢复失败',
