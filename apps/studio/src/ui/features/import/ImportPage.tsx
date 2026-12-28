@@ -130,6 +130,9 @@ interface ImportUiCopy {
   readonly exifOnImportHint: string;
   readonly serverQuotaLeft: string;
   readonly serverQuotaRight: string;
+  readonly specFormats: string;
+  readonly specOriginals: string;
+  readonly specPrivacy: string;
   readonly serverSourcePrefix: string;
   readonly multiFolderError: string;
   readonly recursiveLabel: string;
@@ -251,11 +254,14 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     exifOnImportHint: '',
     serverQuotaLeft: '支持 JPG / PNG / WebP / TIFF / HEIC 及相机 RAW',
     serverQuotaRight: '单张上限 100 MB',
+    specFormats: 'JPG · PNG · WebP · TIFF · HEIC · RAW',
+    specOriginals: '仅复制入库，原文件保持只读',
+    specPrivacy: '导出自动去除 GPS 坐标',
     serverSourcePrefix: '本机照片 ({count} 张)',
-    multiFolderError: '请一次选择同一个文件夹里的照片。',
+    multiFolderError: '请一次选择同一个文件夹里的照片',
     recursiveLabel: '包含子文件夹',
-    dropEmptyError: '未检测到有效文件或文件夹。',
-    dropNotFoundError: '拖入的文件或文件夹不存在。',
+    dropEmptyError: '未检测到有效文件或文件夹',
+    dropNotFoundError: '拖入的文件或文件夹不存在',
     emptyFileError: '文件大小为 0，无法上传',
     chunkProgress: '{done}/{total}',
     removeItem: '移除',
@@ -311,11 +317,14 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     exifOnImportHint: '',
     serverQuotaLeft: '支援 JPG / PNG / WebP / TIFF / HEIC 及相機 RAW',
     serverQuotaRight: '單張上限 100 MB',
+    specFormats: 'JPG · PNG · WebP · TIFF · HEIC · RAW',
+    specOriginals: '僅複製入庫，原檔案維持唯讀',
+    specPrivacy: '匯出自動移除 GPS 座標',
     serverSourcePrefix: '本機照片 ({count} 張)',
-    multiFolderError: '請一次選擇同一個資料夾裡的照片。',
+    multiFolderError: '請一次選擇同一個資料夾裡的照片',
     recursiveLabel: '包含子資料夾',
-    dropEmptyError: '未偵測到有效檔案或資料夾。',
-    dropNotFoundError: '拖入的檔案或資料夾不存在。',
+    dropEmptyError: '未偵測到有效檔案或資料夾',
+    dropNotFoundError: '拖入的檔案或資料夾不存在',
     emptyFileError: '檔案大小為 0，無法上傳',
     chunkProgress: '{done}/{total}',
     removeItem: '移除',
@@ -371,11 +380,14 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     exifOnImportHint: '',
     serverQuotaLeft: 'Supports JPG / PNG / WebP / TIFF / HEIC & Camera RAW',
     serverQuotaRight: 'Max 100 MB per file',
+    specFormats: 'JPG · PNG · WebP · TIFF · HEIC · RAW',
+    specOriginals: 'Originals stay untouched on disk',
+    specPrivacy: 'GPS coordinates stripped on export',
     serverSourcePrefix: 'Local photos ({count})',
-    multiFolderError: 'Please choose photos from a single folder at a time.',
+    multiFolderError: 'Choose photos from a single folder at a time',
     recursiveLabel: 'Include subfolders',
-    dropEmptyError: 'No valid files or folders detected.',
-    dropNotFoundError: 'Dropped file or folder was not found.',
+    dropEmptyError: 'No valid files or folders detected',
+    dropNotFoundError: 'Dropped file or folder was not found',
     emptyFileError: 'File is empty and cannot be uploaded',
     chunkProgress: '{done}/{total}',
     removeItem: 'Remove',
@@ -431,11 +443,14 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     exifOnImportHint: '',
     serverQuotaLeft: 'JPG / PNG / WebP / TIFF / HEIC・カメラ RAW に対応',
     serverQuotaRight: '1 ファイル最大 100 MB',
+    specFormats: 'JPG · PNG · WebP · TIFF · HEIC · RAW',
+    specOriginals: '原版ファイルは変更せずコピー登録',
+    specPrivacy: '書き出し時に GPS 座標を自動除去',
     serverSourcePrefix: 'ローカル写真 ({count} 枚)',
-    multiFolderError: '1 回につき同じフォルダー内の写真を選択してください。',
+    multiFolderError: '1 回につき同じフォルダー内の写真を選択してください',
     recursiveLabel: 'サブフォルダーを含む',
-    dropEmptyError: '有効なファイルまたはフォルダーがありません。',
-    dropNotFoundError: 'ドロップしたファイルまたはフォルダーが見つかりません。',
+    dropEmptyError: '有効なファイルまたはフォルダーがありません',
+    dropNotFoundError: 'ドロップしたファイルまたはフォルダーが見つかりません',
     emptyFileError: 'ファイルサイズが 0 のためアップロードできません',
     chunkProgress: '{done}/{total}',
     removeItem: '削除',
@@ -1268,7 +1283,7 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
               <span aria-hidden="true" className="imp-corner imp-corner-bl" />
               <span aria-hidden="true" className="imp-corner imp-corner-br" />
               <div aria-hidden="true" className="imp-drop-emblem">
-                <ImportPhotoIcon size={36} weight="duotone" />
+                <ImportPhotoIcon size={20} />
               </div>
               <h2 className="imp-drop-heading">{ui.serverHeroTitle}</h2>
               <div className="imp-hero-actions">
@@ -1296,6 +1311,10 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
                   <FolderIcon size={14} />
                   <span>{ui.pickFolderBtn}</span>
                 </button>
+              </div>
+              <div className="imp-spec-strip">
+                <span>{ui.specOriginals}</span>
+                <span>{ui.specPrivacy}</span>
               </div>
             </div>
           </div>
@@ -1499,14 +1518,15 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
                         </div>
 
                         <div className="imp-card-exif">
-                          <span className="imp-exif-chip">{formatLabel}</span>
-                          <span className="imp-exif-chip">{formatBytes(item.bytes)}</span>
+                          <span className="imp-card-meta num">
+                            {`${formatLabel} · ${formatBytes(item.bytes)}`}
+                          </span>
                           {item.error !== undefined ? (
                             <span className="imp-exif-chip is-error" role="alert">
                               {item.error}
                             </span>
                           ) : isActive ? (
-                            <span className="imp-exif-chip">
+                            <span className="imp-card-meta num">
                               {interpolate(ui.chunkProgress, {
                                 done: item.uploadedChunks,
                                 total: item.totalChunks,
@@ -2387,7 +2407,7 @@ export function ImportView(props: ImportViewProps): ReactElement {
               <span aria-hidden="true" className="imp-corner imp-corner-bl" />
               <span aria-hidden="true" className="imp-corner imp-corner-br" />
               <div aria-hidden="true" className="imp-drop-emblem">
-                <ImportPhotoIcon size={36} weight="duotone" />
+                <ImportPhotoIcon size={20} />
               </div>
               <h2 className="imp-drop-heading">{ui.desktopHeroTitle}</h2>
               {props.scanning ? <p className="imp-drop-sub">{ui.scanningFolder}</p> : null}
@@ -2476,6 +2496,12 @@ export function ImportView(props: ImportViewProps): ReactElement {
                   {errorKindLabels[props.applyError]}
                 </p>
               ) : null}
+
+              <div className="imp-spec-strip">
+                <span className="num">{ui.specFormats}</span>
+                <span>{ui.specOriginals}</span>
+                <span>{ui.specPrivacy}</span>
+              </div>
             </div>
           </div>
         ) : (
@@ -2846,8 +2872,7 @@ function DesktopCandidateCard(props: {
       </div>
 
       <div className="imp-card-exif">
-        <span className="imp-exif-chip">{formatLabel}</span>
-        <span className="imp-exif-chip">{formatBytes(candidate.bytes)}</span>
+        <span className="imp-card-meta num">{`${formatLabel} · ${formatBytes(candidate.bytes)}`}</span>
       </div>
     </div>
   );

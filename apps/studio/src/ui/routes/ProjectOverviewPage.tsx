@@ -13,7 +13,6 @@ import {
   ChevronRightIcon,
   CloseIcon,
   ImportIcon,
-  ImportPhotoIcon,
   PanelRightIcon,
   PhotoIcon,
   PlayIcon,
@@ -66,7 +65,6 @@ interface OverviewCopy {
   readonly recentViewAll: string;
   readonly recentViewAllAria: string;
   readonly emptyTitle: string;
-  readonly emptyDesc: string;
   readonly emptyAction: string;
   readonly untitledPhoto: string;
   readonly previewPhotoPrefix: string;
@@ -101,14 +99,13 @@ const OVERVIEW_COPY_BY_LANG: Readonly<Record<Locale, OverviewCopy>> = {
     recentViewAll: '查看全部',
     recentViewAllAria: '查看全部照片',
     emptyTitle: '还没有照片',
-    emptyDesc: '把照片导入项目后，最近导入的照片会显示在这里。',
     emptyAction: '去导入照片',
     untitledPhoto: '未命名照片',
     previewPhotoPrefix: '预览 ',
     changelogHeading: '最近改动',
     changelogLoading: '正在读取最近改动…',
     changelogFailed: '暂时无法读取最近改动',
-    changelogEmpty: '还没有改动记录，保存或导入照片后会出现在这里。',
+    changelogEmpty: '还没有改动记录，保存或导入照片后会出现在这里',
     unknownCommitSummary: '更新了项目内容',
     lightboxAria: '大图预览',
     lightboxCloseAria: '关闭大图预览',
@@ -134,14 +131,13 @@ const OVERVIEW_COPY_BY_LANG: Readonly<Record<Locale, OverviewCopy>> = {
     recentViewAll: '檢視全部',
     recentViewAllAria: '檢視全部照片',
     emptyTitle: '還沒有照片',
-    emptyDesc: '把照片匯入專案後，最近匯入的照片會顯示在這裡。',
     emptyAction: '去匯入照片',
     untitledPhoto: '未命名照片',
     previewPhotoPrefix: '預覽 ',
     changelogHeading: '最近改動',
     changelogLoading: '正在讀取最近改動…',
     changelogFailed: '暫時無法讀取最近改動',
-    changelogEmpty: '還沒有改動紀錄，儲存或匯入照片後會出現在這裡。',
+    changelogEmpty: '還沒有改動紀錄，儲存或匯入照片後會出現在這裡',
     unknownCommitSummary: '更新了專案內容',
     lightboxAria: '大圖預覽',
     lightboxCloseAria: '關閉大圖預覽',
@@ -167,14 +163,13 @@ const OVERVIEW_COPY_BY_LANG: Readonly<Record<Locale, OverviewCopy>> = {
     recentViewAll: 'View all',
     recentViewAllAria: 'View all photos',
     emptyTitle: 'No photos yet',
-    emptyDesc: 'Import photos into this project to see recent shots here.',
     emptyAction: 'Import photos',
     untitledPhoto: 'Untitled photo',
     previewPhotoPrefix: 'Preview ',
     changelogHeading: 'Recent changes',
     changelogLoading: 'Loading recent changes…',
     changelogFailed: 'Unable to read recent changes',
-    changelogEmpty: 'No change records yet. Save or import photos to record history.',
+    changelogEmpty: 'No change records yet — saves and imports appear here',
     unknownCommitSummary: 'Updated project content',
     lightboxAria: 'Photo preview',
     lightboxCloseAria: 'Close preview',
@@ -200,14 +195,13 @@ const OVERVIEW_COPY_BY_LANG: Readonly<Record<Locale, OverviewCopy>> = {
     recentViewAll: 'すべて表示',
     recentViewAllAria: 'すべての写真を表示',
     emptyTitle: '写真がまだありません',
-    emptyDesc: '写真をプロジェクトへインポートすると最近の写真がここに並びます。',
     emptyAction: '写真をインポート',
     untitledPhoto: '無題の写真',
     previewPhotoPrefix: 'プレビュー ',
     changelogHeading: '最近の変更',
     changelogLoading: '変更履歴を読み込み中…',
     changelogFailed: '変更履歴を読み込めませんでした',
-    changelogEmpty: '変更履歴はまだありません。保存または写真インポート後に表示されます。',
+    changelogEmpty: '変更履歴はまだありません（保存やインポート後に表示）',
     unknownCommitSummary: 'プロジェクト内容を更新しました',
     lightboxAria: '拡大プレビュー',
     lightboxCloseAria: 'プレビューを閉じる',
@@ -238,6 +232,10 @@ export function ProjectOverviewPage(props: ProjectOverviewPageProps): ReactEleme
   const assets = props.assets ?? [];
   const recentAssets = assets.slice(0, RECENT_LIMIT);
   const siteName = project.site.name.trim().length > 0 ? project.site.name : copy.siteFallbackName;
+  const isTimelineEmpty =
+    props.timeline !== undefined &&
+    props.timeline.status === 'ready' &&
+    props.timeline.commits.length === 0;
 
   const activeLightboxIndex =
     lightboxIndex !== null && recentAssets.length > 0
@@ -287,6 +285,7 @@ export function ProjectOverviewPage(props: ProjectOverviewPageProps): ReactEleme
       className="overview-wrap"
       data-psb="overview-page"
       data-right-collapsed={changelogCollapsed ? 'true' : 'false'}
+      data-timeline-empty={isTimelineEmpty ? 'true' : 'false'}
     >
       <div className="overview-left">
         <div className="overview-head">
@@ -301,7 +300,11 @@ export function ProjectOverviewPage(props: ProjectOverviewPageProps): ReactEleme
             >
               <ImportIcon size={16} />
             </a>
-            <a className="btn btn-primary" data-psb="overview-edit" href="#/pages">
+            <a
+              className={recentAssets.length > 0 ? 'btn btn-primary' : 'btn'}
+              data-psb="overview-edit"
+              href="#/pages"
+            >
               {copy.editPages}
             </a>
             <button
@@ -353,11 +356,7 @@ export function ProjectOverviewPage(props: ProjectOverviewPageProps): ReactEleme
 
         {recentAssets.length === 0 ? (
           <div className="empty-state" data-psb="overview-empty">
-            <div aria-hidden="true" className="psb-empty-state-icon">
-              <ImportPhotoIcon size={36} weight="duotone" />
-            </div>
             <p className="empty-state-title">{copy.emptyTitle}</p>
-            <p className="empty-state-desc">{copy.emptyDesc}</p>
             <a className="btn btn-primary" data-psb="overview-empty-import" href="#/import">
               {copy.emptyAction}
             </a>

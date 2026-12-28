@@ -148,12 +148,12 @@ const EXTRA_TEXT: Readonly<Record<StudioLang, LibraryExtraText>> = {
     editSingle: '编辑单图作品',
     assignCollection: '加入合集',
     pickerTitle: '把选中的照片加入合集',
-    pickerEmpty: '还没有合集，请先前往「合集」创建一个。',
+    pickerEmpty: '还没有合集，请先前往「合集」创建',
     pickerConfirm: '加入所选合集',
     pickerAssigning: '正在加入…',
-    pickerDone: '已将 {count} 件单图作品加入「{name}」。',
+    pickerDone: '已将 {count} 件单图作品加入「{name}」',
     pickerFailed: '加入合集失败',
-    pickerHint: '会为所选 {count} 张照片自动匹配或建立单图作品并加入合集。',
+    pickerHint: '会为所选 {count} 张照片自动匹配或建立单图作品并加入合集',
     pickerCollectionCount: '{count} 件作品',
     paramsHeading: '拍摄参数',
     paramSourceExif: '相机记录',
@@ -173,7 +173,7 @@ const EXTRA_TEXT: Readonly<Record<StudioLang, LibraryExtraText>> = {
     selectPhoto: '选中这张照片',
     unselectPhoto: '取消选中',
     noMatchTitle: '没有符合筛选的照片',
-    noMatchDesc: '试试清空搜索词，或把两个筛选下拉框改回“全部”。',
+    noMatchDesc: '清空搜索词，或把筛选改回全部',
     clearFilters: '重置筛选',
   },
   'zh-TW': {
@@ -1059,7 +1059,7 @@ export function LibraryView(props: LibraryViewProps): ReactElement {
           {props.selectedIds.length > 0 ? (
             <>
               <button
-                className="btn btn-primary btn-sm"
+                className="btn btn-sm"
                 data-psb="library-create-series"
                 disabled={readOnly || props.creating}
                 onClick={props.onCreateSeries}
@@ -1695,7 +1695,11 @@ function LibraryInspectorPane(props: {
         {props.onSaveAssetMeta !== undefined ? (
           <div className="media-detail-actions">
             <button
-              className="btn btn-primary btn-sm"
+              className={
+                locationDraftOverride !== null || captionDraftOverride !== null
+                  ? 'btn btn-primary btn-sm'
+                  : 'btn btn-sm'
+              }
               disabled={props.readOnly || savingMeta}
               type="submit"
             >

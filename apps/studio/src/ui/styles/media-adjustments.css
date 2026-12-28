@@ -15,17 +15,17 @@
   gap: 4px;
 }
 
-/* 纯开放图标+文字操作控件（静默态零灰胶囊、零边框，仅悬停显轻柔晕染） */
+/* 纯开放图标+文字操作控件（克制 6px 圆角，零静默灰胶囊） */
 .psb-adj-btn,
 :root[data-theme='light'] .psb-adj-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  min-height: 34px;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  gap: 4px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--psb-radius-sm, 6px);
   border: 0;
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text, var(--text));
@@ -36,7 +36,7 @@
   cursor: pointer;
   user-select: none;
   box-shadow: none;
-  transition-property: background-color, color, box-shadow, transform;
+  transition-property: background-color, color, box-shadow;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -165,12 +165,34 @@
   gap: 10px 16px;
 }
 
-/* ===== 构图焦点（Focal Point）交互舞台 + 3 画幅舒朗实时裁切预览 ===== */
+/* ===== 构图焦点（Focal Point）无框暗房校准台 + 3 画幅实时裁切预览 ===== */
 
 .psb-focal-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
+}
+
+.psb-focal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 单图编辑器（size="large"）改为横向暗房焦点校准条：左紧凑准星取景窗 + 右三画幅实时小样，彻底避免上下堆叠两张一样大的主图 */
+.psb-focal-panel[data-size='large'] .psb-focal-body {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 20px;
+}
+
+@media (max-width: 720px) {
+  .psb-focal-panel[data-size='large'] .psb-focal-body {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 
 .psb-focal-head {
@@ -184,11 +206,11 @@
 .psb-focal-title-cluster {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .psb-focal-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: var(--psb-weight-semibold, 600);
   color: var(--psb-text, var(--text));
 }
@@ -215,35 +237,41 @@
   font-weight: var(--psb-weight-medium, 500);
 }
 
+/* 拆掉外层嵌套底框：照片取景画布直接落在检视面板上 */
 .psb-focal-well {
   display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
-  min-height: 140px;
-  padding: 14px;
+  min-height: 0;
+  padding: 0;
   border: 0;
-  border-radius: 14px;
-  background: var(--psb-canvas-stage, var(--surface-lowest));
-  overflow: hidden;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
 }
 
 :root[data-theme='light'] .psb-focal-well {
-  background: var(--psb-canvas-stage, #eef1f6);
+  background: transparent;
+}
+
+.psb-focal-panel[data-size='large'] .psb-focal-well {
+  width: auto;
+  justify-content: flex-start;
 }
 
 .psb-focal-canvas {
   position: relative;
   display: inline-block;
   max-width: 100%;
-  border-radius: 8px;
+  border-radius: var(--psb-radius-sm, 6px);
   overflow: hidden;
   cursor: crosshair;
   touch-action: none;
   user-select: none;
-  outline: 1px solid var(--psb-img-outline, oklch(1 0 0 / 0.1));
+  outline: 1px solid var(--psb-img-outline, oklch(1 0 0 / 0.12));
   outline-offset: -1px;
-  box-shadow: var(--psb-shadow-card, 0 2px 10px rgb(0 0 0 / 24%));
+  box-shadow: none;
 }
 
 .psb-focal-canvas[data-disabled='true'] {
@@ -259,7 +287,7 @@
 .psb-focal-canvas img {
   display: block;
   max-width: 100%;
-  max-height: 192px;
+  max-height: 140px;
   width: auto;
   height: auto;
   pointer-events: none;
@@ -267,21 +295,22 @@
 }
 
 .psb-focal-panel[data-size='large'] .psb-focal-canvas img {
-  max-height: 264px;
+  max-height: 128px;
+  max-width: 204px;
 }
 
 .psb-focal-canvas--placeholder {
-  height: 192px;
+  height: 140px;
   width: auto;
   max-width: 100%;
-  background: var(--psb-surface, var(--surface-low));
+  background: var(--psb-canvas-stage, var(--surface-low));
   display: grid;
   place-items: center;
   color: var(--psb-text-subtle, var(--text-dim));
 }
 
 .psb-focal-panel[data-size='large'] .psb-focal-canvas--placeholder {
-  height: 264px;
+  height: 128px;
 }
 
 /* 三分辅助细线 + 十字准星 */
@@ -364,32 +393,32 @@
   box-shadow: 0 0 0 1px rgb(15 17 22 / 90%);
 }
 
-/* 3 个典型裁切画框并排实时小预览（舒朗底部留白与无框柔和托盘） */
+/* 3 个典型裁切画框并排实时小预览（拆掉外层套盒，在 900px 屏高内完整露出） */
 .psb-focal-crops {
   display: flex;
   align-items: flex-end;
   justify-content: flex-start;
   flex-wrap: wrap;
-  gap: 14px 22px;
-  padding: 14px 16px 20px;
-  margin-bottom: 10px;
+  gap: 12px 16px;
+  padding: 4px 0 0;
+  margin-bottom: 0;
   border: 0;
-  border-radius: 14px;
-  background: var(--psb-bg-rail, var(--surface-low));
+  border-radius: 0;
+  background: transparent;
 }
 
 .psb-focal-crop-item {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
 .psb-focal-crop-frame {
   position: relative;
-  height: 58px;
-  border-radius: 8px;
+  height: 44px;
+  border-radius: var(--psb-radius-xs, 4px);
   overflow: hidden;
   outline: 1px solid var(--psb-img-outline, oklch(1 0 0 / 0.1));
   outline-offset: -1px;
@@ -397,7 +426,7 @@
 }
 
 .psb-focal-panel[data-size='large'] .psb-focal-crop-frame {
-  height: 74px;
+  height: 64px;
 }
 
 .psb-focal-crop-frame[data-aspect='16:9'] {
@@ -430,37 +459,37 @@
 }
 
 .psb-focal-crop-tag {
-  font-size: 12.5px;
-  line-height: 1.4;
-  padding-bottom: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  padding-bottom: 0;
   font-variant-numeric: tabular-nums;
   color: var(--psb-text-muted, var(--text-muted));
   white-space: nowrap;
 }
 
-/* ===== 组照成员全量无框柔垫片条、拖拽插入高亮与就地单帧封面/附注区 ===== */
+/* ===== 组照成员全量无框片条、拖拽插入高亮与就地单帧封面/附注区 ===== */
 
 .mi-series-strip {
-  padding: 8px;
+  padding: 4px 0;
   border: 0;
-  border-radius: 14px;
-  background: var(--psb-canvas-stage, var(--surface-low));
+  border-radius: 0;
+  background: transparent;
 }
 
 .mi-series-strip--scrollable {
-  max-height: 236px;
+  max-height: 220px;
   overflow-y: auto;
-  padding: 8px;
+  padding: 4px 0;
 }
 
 .mi-series-thumb {
   position: relative;
-  border-radius: 8px;
+  border-radius: var(--psb-radius-xs, 4px);
   border: 2px solid transparent;
   background: var(--psb-surface-raised, var(--surface-highest));
   outline: 1px solid var(--psb-img-outline, oklch(1 0 0 / 0.1));
   outline-offset: -1px;
-  transition-property: border-color, opacity, transform;
+  transition-property: border-color, opacity;
   transition-duration: var(--psb-motion-fast, 160ms);
   transition-timing-function: var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
@@ -527,26 +556,27 @@
 
 .mi-series-thumb-idx {
   position: absolute;
-  left: 5px;
-  top: 5px;
+  left: 4px;
+  top: 4px;
   z-index: 2;
-  padding: 2px 6px;
-  border-radius: var(--psb-radius-xs, 6px);
-  background: rgb(11 13 17 / 80%);
+  padding: 1px 6px;
+  border-radius: var(--psb-radius-xs, 4px);
+  background: rgb(11 13 17 / 62%);
   color: #f1f5f9;
   font-size: var(--psb-text-caption, 12px);
   line-height: 1.3;
   font-variant-numeric: tabular-nums;
+  opacity: 0.8;
   pointer-events: none;
 }
 
 .mi-series-thumb-cover {
   position: absolute;
-  right: 5px;
-  top: 5px;
+  right: 4px;
+  top: 4px;
   z-index: 2;
-  padding: 2px 6px;
-  border-radius: var(--psb-radius-xs, 6px);
+  padding: 1px 6px;
+  border-radius: var(--psb-radius-xs, 4px);
   background: var(--psb-accent-solid, var(--accent-solid));
   color: var(--psb-accent-ink, #ffffff);
   font-size: var(--psb-text-caption, 12px);

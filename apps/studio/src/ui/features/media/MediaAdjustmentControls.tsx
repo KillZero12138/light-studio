@@ -270,7 +270,7 @@ export function FocalPointEditor(props: FocalPointEditorProps): ReactElement {
         // 测试桩无真实 pointerId 时忽略捕获异常。
       }
     }
-    event.currentTarget.focus();
+    event.currentTarget.focus({ preventScroll: true });
     setOptimistic({ forKey: propKey, value: next });
   };
 
@@ -374,74 +374,76 @@ export function FocalPointEditor(props: FocalPointEditorProps): ReactElement {
         </button>
       </div>
 
-      <div className="psb-focal-well">
-        <div
-          aria-disabled={disabled}
-          aria-label={interpolate(copy.focalStageAria, { coords: formatted.label })}
-          className={`psb-focal-canvas${imageUrl === null ? ' psb-focal-canvas--placeholder' : ''}`}
-          data-disabled={String(disabled)}
-          data-focal-x={String(activeFocal.x)}
-          data-focal-y={String(activeFocal.y)}
-          data-psb={`${prefix}-focal-stage`}
-          onClick={handleClick}
-          onKeyDown={handleKeyDown}
-          onPointerCancel={finishPointer}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={finishPointer}
-          ref={canvasRef}
-          role="group"
-          style={imageUrl === null ? { aspectRatio: placeholderRatio } : undefined}
-          tabIndex={disabled ? -1 : 0}
-        >
-          {imageUrl !== null ? (
-            <img alt={props.alt} draggable={false} src={imageUrl} />
-          ) : (
-            <PhotoIcon size={24} />
-          )}
-          <span aria-hidden="true" className="psb-focal-grid" />
-          <span
-            aria-hidden="true"
-            className="psb-focal-reticle"
-            data-psb={`${prefix}-focal-reticle`}
-            style={{ left: formatted.cssX, top: formatted.cssY }}
+      <div className="psb-focal-body">
+        <div className="psb-focal-well">
+          <div
+            aria-disabled={disabled}
+            aria-label={interpolate(copy.focalStageAria, { coords: formatted.label })}
+            className={`psb-focal-canvas${imageUrl === null ? ' psb-focal-canvas--placeholder' : ''}`}
+            data-disabled={String(disabled)}
+            data-focal-x={String(activeFocal.x)}
+            data-focal-y={String(activeFocal.y)}
+            data-psb={`${prefix}-focal-stage`}
+            onClick={handleClick}
+            onKeyDown={handleKeyDown}
+            onPointerCancel={finishPointer}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishPointer}
+            ref={canvasRef}
+            role="group"
+            style={imageUrl === null ? { aspectRatio: placeholderRatio } : undefined}
+            tabIndex={disabled ? -1 : 0}
           >
-            <span className="psb-focal-reticle-dot" />
-          </span>
-        </div>
-      </div>
-
-      <div className="psb-focal-crops" data-psb={`${prefix}-focal-crops`}>
-        {(
-          [
-            { id: '16x9', aspect: '16:9', label: copy.crop16x9 },
-            { id: '1x1', aspect: '1:1', label: copy.crop1x1 },
-            { id: '3x4', aspect: '3:4', label: copy.crop3x4 },
-          ] as const
-        ).map((frame) => (
-          <div className="psb-focal-crop-item" key={frame.id}>
-            <div
-              className="psb-focal-crop-frame"
-              data-aspect={frame.aspect}
-              data-object-position={objectPosition}
-              data-psb={`${prefix}-focal-crop-${frame.id}`}
+            {imageUrl !== null ? (
+              <img alt={props.alt} draggable={false} src={imageUrl} />
+            ) : (
+              <PhotoIcon size={24} />
+            )}
+            <span aria-hidden="true" className="psb-focal-grid" />
+            <span
+              aria-hidden="true"
+              className="psb-focal-reticle"
+              data-psb={`${prefix}-focal-reticle`}
+              style={{ left: formatted.cssX, top: formatted.cssY }}
             >
-              {imageUrl !== null ? (
-                <img
-                  alt=""
-                  draggable={false}
-                  src={imageUrl}
-                  style={{ objectFit: 'cover', objectPosition }}
-                />
-              ) : (
-                <span aria-hidden="true" className="psb-focal-crop-placeholder">
-                  <PhotoIcon size={14} />
-                </span>
-              )}
-            </div>
-            <span className="psb-focal-crop-tag">{frame.label}</span>
+              <span className="psb-focal-reticle-dot" />
+            </span>
           </div>
-        ))}
+        </div>
+
+        <div className="psb-focal-crops" data-psb={`${prefix}-focal-crops`}>
+          {(
+            [
+              { id: '16x9', aspect: '16:9', label: copy.crop16x9 },
+              { id: '1x1', aspect: '1:1', label: copy.crop1x1 },
+              { id: '3x4', aspect: '3:4', label: copy.crop3x4 },
+            ] as const
+          ).map((frame) => (
+            <div className="psb-focal-crop-item" key={frame.id}>
+              <div
+                className="psb-focal-crop-frame"
+                data-aspect={frame.aspect}
+                data-object-position={objectPosition}
+                data-psb={`${prefix}-focal-crop-${frame.id}`}
+              >
+                {imageUrl !== null ? (
+                  <img
+                    alt=""
+                    draggable={false}
+                    src={imageUrl}
+                    style={{ objectFit: 'cover', objectPosition }}
+                  />
+                ) : (
+                  <span aria-hidden="true" className="psb-focal-crop-placeholder">
+                    <PhotoIcon size={14} />
+                  </span>
+                )}
+              </div>
+              <span className="psb-focal-crop-tag">{frame.label}</span>
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );
