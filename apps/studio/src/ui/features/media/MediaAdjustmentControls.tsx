@@ -270,7 +270,7 @@ export function FocalPointEditor(props: FocalPointEditorProps): ReactElement {
         // 测试桩无真实 pointerId 时忽略捕获异常。
       }
     }
-    event.currentTarget.focus();
+    event.currentTarget.focus({ preventScroll: true });
     setOptimistic({ forKey: propKey, value: next });
   };
 
