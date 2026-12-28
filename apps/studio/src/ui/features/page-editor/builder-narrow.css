@@ -46,14 +46,14 @@
   .psb-block-editor .editor-left {
     left: 0;
     width: min(312px, 88vw) !important;
-    border-radius: 0 var(--psb-radius-overlay, 12px) var(--psb-radius-overlay, 12px) 0;
+    border-radius: 0 var(--psb-radius-overlay, 20px) var(--psb-radius-overlay, 20px) 0;
     transform: translateX(-100%);
   }
 
   .psb-block-editor .editor-right {
     right: 0;
     width: min(336px, 90vw) !important;
-    border-radius: var(--psb-radius-overlay, 12px) 0 0 var(--psb-radius-overlay, 12px);
+    border-radius: var(--psb-radius-overlay, 20px) 0 0 var(--psb-radius-overlay, 20px);
     transform: translateX(100%);
   }
 
@@ -82,7 +82,7 @@
 
   .psb-block-editor .narrow-drawer-head {
     min-height: 48px;
-    padding: 8px 12px;
+    padding: 10px 14px;
     border-bottom: 1px solid var(--psb-line-soft);
     background: transparent;
   }
@@ -101,7 +101,7 @@
   }
 
   .psb-editor-top-center .ed-mode-tabs {
-    gap: 8px;
+    gap: 10px;
   }
 
   .psb-builder-switcher-wrap,
@@ -121,7 +121,7 @@
 
   .preview-route-bar {
     flex-wrap: wrap;
-    row-gap: 8px;
+    row-gap: 6px;
   }
 }
 

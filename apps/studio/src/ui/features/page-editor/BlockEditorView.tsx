@@ -538,6 +538,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
   const baseSourceLocale = props.sourceLocale ?? props.options.locale;
   const [localEditLocale, setLocalEditLocale] = useState<string>(props.options.locale);
   const [syncPreviewOnEditLocale, setSyncPreviewOnEditLocale] = useState<boolean>(true);
+  const [activeIntroLocale, setActiveIntroLocale] = useState<string>(props.options.locale);
   const [addressDrafts, setAddressDrafts] = useState<Readonly<Record<string, string>>>({});
   const [settingsBusy, setSettingsBusy] = useState<boolean>(false);
   const [settingsNote, setSettingsNote] = useState<string | null>(null);
@@ -1032,7 +1033,11 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
   const editLocale = localeCandidates.includes(requestedEditLocale)
     ? requestedEditLocale
     : baseSourceLocale;
-  const introLocale = editLocale;
+  const introLocale = localeCandidates.includes(editLocale)
+    ? editLocale
+    : localeCandidates.includes(activeIntroLocale)
+      ? activeIntroLocale
+      : baseSourceLocale;
   const leftRailLayoutKey = `${lang}:${leftCollapsed ? '1' : '0'}:${previewMode ? '1' : '0'}:${narrowViewport && structureOpen ? '1' : '0'}`;
   const rightRailLayoutKey = `${lang}:${rightCollapsed ? '1' : '0'}:${previewMode ? '1' : '0'}:${narrowViewport && inspectorOpen ? '1' : '0'}`;
   const modeTabsFluid = useFluidTabIndicator({
@@ -1070,6 +1075,11 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
     activeKey: editLocale,
     layoutKey: `${rightRailLayoutKey}:${rightTab}:${localeCandidates.join(',')}`,
   });
+  const introLocaleFluid = useFluidTabIndicator({
+    mode: 'ink-drop',
+    activeKey: introLocale,
+    layoutKey: `${rightRailLayoutKey}:${rightTab}:${localeCandidates.join(',')}`,
+  });
   const pageHeadingFluid = useFluidTabIndicator({
     mode: 'ink-drop',
     activeKey: layout?.pageHeading ?? 'auto',
@@ -1077,6 +1087,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
   });
   const handleEditLocaleChange = (nextLocale: string): void => {
     setLocalEditLocale(nextLocale);
+    setActiveIntroLocale(nextLocale);
     props.onEditLocaleChange?.(nextLocale);
     if (syncPreviewOnEditLocale) {
       props.onPreviewLocaleChange?.(nextLocale);
@@ -1647,7 +1658,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
       <div className="ed-pages-head">
         {props.client !== undefined ? (
           <button
-            className="btn btn-sm btn-with-icon"
+            className="btn btn-primary btn-sm btn-with-icon"
             data-psb="builder-create-page"
             disabled={readOnly}
             onClick={openNewPageModal}
@@ -2086,7 +2097,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
       layout.blocks.some((item) => item.instanceId === removed.block.instanceId) ? null : (
         <div className="psb-ed-undo-strip">
           <button
-            className="btn btn-sm"
+            className="btn btn-primary btn-sm"
             disabled={readOnly}
             id="block-undo-delete"
             onClick={() => {
@@ -2110,7 +2121,11 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
 
       {!isDetailPreset ? (
         <div className="outline-add-foot">
-          <button className="btn btn-sm" onClick={() => setLeftTab('blocks')} type="button">
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={() => setLeftTab('blocks')}
+            type="button"
+          >
             {ui.outlineGoAdd}
           </button>
         </div>
@@ -2366,18 +2381,14 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                       <span className="tpl-card-name" title={name}>
                         {name}
                       </span>
-                      {effectiveFineCategory === 'all' || variantCount > 1 ? (
-                        <div className="psb-tpl-sub-row">
-                          {effectiveFineCategory === 'all' ? (
-                            <span className="psb-tpl-fine-meta">{fineLabel}</span>
-                          ) : null}
-                          {variantCount > 1 ? (
-                            <span className="psb-tpl-variant-badge" data-psb="block-variant-count">
-                              {interpolate(ui.variantCountBadge, { count: variantCount })}
-                            </span>
-                          ) : null}
-                        </div>
-                      ) : null}
+                      <div className="psb-tpl-sub-row">
+                        <span className="tpl-sub-tag">{fineLabel}</span>
+                        {variantCount > 1 ? (
+                          <span className="psb-tpl-variant-badge" data-psb="block-variant-count">
+                            {interpolate(ui.variantCountBadge, { count: variantCount })}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                     <div className="tpl-card-actions">
                       <button
@@ -2602,6 +2613,33 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
               </span>
             ) : null}
           </div>
+          {locales.length > 1 ? (
+            <div {...introLocaleFluid.railProps} className="psb-builder-locale-pills">
+              {introLocaleFluid.indicator}
+              {locales.map((loc) => (
+                <button
+                  aria-pressed={introLocale === loc}
+                  className={`psb-locale-pill${introLocale === loc ? ' is-active' : ''}`}
+                  key={loc}
+                  onClick={() => handleEditLocaleChange(loc)}
+                  type="button"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`psb-locale-dot${
+                      (loc === baseSourceLocale
+                        ? draft.intro
+                        : (draft.introLocales[loc] ?? '')
+                      ).trim().length > 0
+                        ? ' is-filled'
+                        : ''
+                    }`}
+                  />
+                  <span>{loc}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
           <textarea
             className="field-textarea"
             disabled={readOnly}
@@ -2706,145 +2744,53 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
         </div>
 
         <div className="insp-row">
-          <span className="insp-label" id="builder-chrome-nav-label">
+          <label className="insp-label" htmlFor="builder-chrome-nav">
             {ui.chromeNavLabel}
-          </span>
-          <div
-            aria-labelledby="builder-chrome-nav-label"
-            className="psb-chrome-seg"
+          </label>
+          <Select
+            disabled={readOnly}
             id="builder-chrome-nav"
-            role="group"
-          >
-            {(
-              [
-                { value: 'auto', label: ui.chromeAuto },
-                { value: 'neutral', label: ui.chromeNeutral },
-              ] as const
-            ).map((opt) => {
-              const active = layout.chrome.navigation === opt.value;
-              return (
-                <button
-                  aria-pressed={active}
-                  className={`psb-chrome-seg-btn${active ? ' is-active' : ''}`}
-                  disabled={readOnly}
-                  key={opt.value}
-                  onClick={() => {
-                    if (!readOnly) {
-                      update({
-                        ...layout,
-                        chrome: {
-                          ...layout.chrome,
-                          navigation: opt.value,
-                        },
-                      });
-                    }
-                  }}
-                  type="button"
-                >
-                  <svg
-                    aria-hidden="true"
-                    className="psb-chrome-seg-icon"
-                    viewBox="0 0 18 14"
-                    width="18"
-                    height="14"
-                  >
-                    <rect
-                      x="0.75"
-                      y="0.75"
-                      width="16.5"
-                      height="12.5"
-                      rx="2"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeOpacity="0.4"
-                      strokeWidth="1.2"
-                    />
-                    <rect
-                      x="2.2"
-                      y="2.2"
-                      width="13.6"
-                      height="3"
-                      rx="0.8"
-                      fill="currentColor"
-                      fillOpacity={opt.value === 'auto' ? '0.85' : '0.32'}
-                    />
-                  </svg>
-                  <span>{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
+            onValueChange={(nextValue) =>
+              update({
+                ...layout,
+                chrome: {
+                  ...layout.chrome,
+                  navigation: nextValue as 'auto' | 'neutral',
+                },
+              })
+            }
+            options={[
+              { value: 'auto', label: ui.chromeAuto },
+              { value: 'neutral', label: ui.chromeNeutral },
+            ]}
+            size="sm"
+            value={layout.chrome.navigation}
+          />
         </div>
 
         <div className="insp-row">
-          <span className="insp-label" id="builder-chrome-footer-label">
+          <label className="insp-label" htmlFor="builder-chrome-footer">
             {ui.chromeFooterLabel}
-          </span>
-          <div
-            aria-labelledby="builder-chrome-footer-label"
-            className="psb-chrome-seg"
+          </label>
+          <Select
+            disabled={readOnly}
             id="builder-chrome-footer"
-            role="group"
-          >
-            {(
-              [
-                { value: 'auto', label: ui.chromeAuto },
-                { value: 'neutral', label: ui.chromeNeutral },
-              ] as const
-            ).map((opt) => {
-              const active = layout.chrome.footer === opt.value;
-              return (
-                <button
-                  aria-pressed={active}
-                  className={`psb-chrome-seg-btn${active ? ' is-active' : ''}`}
-                  disabled={readOnly}
-                  key={opt.value}
-                  onClick={() => {
-                    if (!readOnly) {
-                      update({
-                        ...layout,
-                        chrome: {
-                          ...layout.chrome,
-                          footer: opt.value,
-                        },
-                      });
-                    }
-                  }}
-                  type="button"
-                >
-                  <svg
-                    aria-hidden="true"
-                    className="psb-chrome-seg-icon"
-                    viewBox="0 0 18 14"
-                    width="18"
-                    height="14"
-                  >
-                    <rect
-                      x="0.75"
-                      y="0.75"
-                      width="16.5"
-                      height="12.5"
-                      rx="2"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeOpacity="0.4"
-                      strokeWidth="1.2"
-                    />
-                    <rect
-                      x="2.2"
-                      y="8.8"
-                      width="13.6"
-                      height="3"
-                      rx="0.8"
-                      fill="currentColor"
-                      fillOpacity={opt.value === 'auto' ? '0.85' : '0.32'}
-                    />
-                  </svg>
-                  <span>{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
+            onValueChange={(nextValue) =>
+              update({
+                ...layout,
+                chrome: {
+                  ...layout.chrome,
+                  footer: nextValue as 'auto' | 'neutral',
+                },
+              })
+            }
+            options={[
+              { value: 'auto', label: ui.chromeAuto },
+              { value: 'neutral', label: ui.chromeNeutral },
+            ]}
+            size="sm"
+            value={layout.chrome.footer}
+          />
         </div>
       </div>
 
@@ -3133,7 +3079,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
           <p>{selected === undefined ? ui.selectBlockHint : text.legacy}</p>
           <div className="psb-inline-row">
             <button
-              className="btn btn-sm"
+              className="btn btn-primary btn-sm"
               onClick={() => {
                 setLeftTab('blocks');
                 setLeftCollapsed(false);
@@ -3160,8 +3106,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
           </div>
           {props.styleFamily !== undefined ? (
             <p className="psb-ed-family-tag num">
-              {tlCopy.families[props.styleFamily.id]?.name ?? props.styleFamily.id} · v
-              {props.styleFamily.version}
+              {props.styleFamily.id} · v{props.styleFamily.version}
             </p>
           ) : null}
           {props.client !== undefined ? (

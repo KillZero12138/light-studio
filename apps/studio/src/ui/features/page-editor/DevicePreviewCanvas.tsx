@@ -696,7 +696,7 @@ export function DevicePreviewCanvas(props: DevicePreviewCanvasProps): ReactEleme
               {quickJumpPages.slice(0, 5).map((p) => (
                 <button
                   aria-current={p.id === props.pageId ? 'page' : undefined}
-                  className={`btn btn-sm${p.id === props.pageId ? ' is-active' : ''}`}
+                  className={`btn btn-sm${p.id === props.pageId ? ' btn-primary' : ''}`}
                   key={p.id}
                   onClick={() => navigateWithHistory(p.id)}
                   type="button"
@@ -717,7 +717,7 @@ export function DevicePreviewCanvas(props: DevicePreviewCanvasProps): ReactEleme
               {props.locales.map((loc) => (
                 <button
                   aria-pressed={props.previewLocale === loc}
-                  className={`btn btn-sm${props.previewLocale === loc ? ' is-active' : ''}`}
+                  className={`btn btn-sm${props.previewLocale === loc ? ' btn-primary' : ''}`}
                   key={loc}
                   onClick={() => props.onPreviewLocaleChange?.(loc)}
                   type="button"
