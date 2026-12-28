@@ -54,13 +54,13 @@
 }
 
 .psb-proposals-pane-head {
-  min-height: 54px;
+  min-height: 52px;
   flex-shrink: 0;
-  padding: 0 18px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   border-bottom: 0;
 }
 
@@ -68,7 +68,7 @@
   margin: 0;
   font-size: 15px;
   font-weight: var(--psb-weight-semibold, 600);
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   color: var(--psb-text);
 }
 
@@ -77,7 +77,7 @@
   flex: 1 1 auto;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 6px 8px 16px;
+  padding: 4px 8px 16px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -86,24 +86,23 @@
 .psb-proposals-item-btn {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
-  padding: 11px 10px;
-  border-radius: 12px;
+  padding: 12px 12px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 0;
   background: transparent;
   box-shadow: none;
   color: var(--psb-text-muted);
   font-family: inherit;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: var(--psb-weight-medium, 500);
   cursor: pointer;
   text-align: left;
   transition:
     background-color var(--psb-motion-fast, 160ms)
       var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform var(--psb-motion-press, 100ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -194,7 +193,7 @@
 .psb-proposals-bar-group {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 16px;
 }
 
 /* 开放式 Apple 文字页签（卷帘  并排  清单 / 桌面  手机）：移除灰色胶囊分段轨 */
@@ -205,7 +204,7 @@
   border-radius: 0;
   background: transparent;
   border: 0;
-  gap: 18px;
+  gap: 16px;
 }
 
 .psb-proposals-seg-btn {
@@ -273,11 +272,11 @@
 
 .psb-wipe-frame {
   position: relative;
-  border-radius: 18px;
+  border-radius: var(--psb-radius-lg, 10px);
   overflow: hidden;
-  border: 0;
+  border: 1px solid var(--psb-line-card, var(--psb-line-soft));
   background: var(--psb-bg-lowest);
-  box-shadow: var(--psb-shadow-card);
+  box-shadow: none;
   min-height: 540px;
 }
 
@@ -363,10 +362,10 @@
 .psb-proposal-iframe {
   width: 100%;
   height: 540px;
-  border: 0;
-  border-radius: 18px;
+  border: 1px solid var(--psb-line-card, var(--psb-line-soft));
+  border-radius: var(--psb-radius-lg, 10px);
   background: var(--psb-bg-lowest);
-  box-shadow: var(--psb-shadow-card);
+  box-shadow: none;
   display: block;
 }
 
@@ -440,7 +439,7 @@
   gap: 10px;
 }
 
-/* 显式次要操作（刷新 / 关闭 / 放弃）克制细边 + 极轻底色，主操作保持实心苹果蓝胶囊 */
+/* 次要操作（刷新 / 关闭 / 放弃）克制细边 + 6–8px 圆角，主操作唯一实心强调 */
 .psb-proposals-btn {
   display: inline-flex;
   align-items: center;
@@ -448,14 +447,15 @@
   gap: 6px;
   min-height: 36px;
   height: auto;
-  padding: 0 14px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 0 12px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
-  background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
-  color: var(--psb-accent);
+  background: var(--psb-btn-outline-bg, rgb(255 255 255 / 3.5%));
+  color: var(--psb-text);
   font-family: inherit;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: var(--psb-weight-medium, 500);
+  text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -463,16 +463,15 @@
       var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
     border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
     color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform var(--psb-motion-press, 100ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    box-shadow var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 :root[data-theme='light']
   .psb-proposals-btn:not(.psb-proposals-btn--primary):not(.psb-proposals-btn--warn),
 .psb-theme[data-theme='light']
   .psb-proposals-btn:not(.psb-proposals-btn--primary):not(.psb-proposals-btn--warn) {
-  border-color: var(--psb-btn-outline-border, rgb(15 23 42 / 13%));
-  background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2.5%));
+  border-color: var(--psb-btn-outline-border, rgb(15 23 42 / 14%));
+  background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2%));
 }
 
 .psb-proposals-foot .psb-proposals-btn--primary {
@@ -483,9 +482,9 @@
   .psb-proposals-btn:not(.psb-proposals-btn--primary):not(.psb-proposals-btn--warn):hover:not(
       :disabled
     ) {
-    background: var(--psb-btn-outline-hover-bg, rgb(255 255 255 / 9%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(255 255 255 / 20%));
-    color: var(--psb-accent-hover, var(--psb-accent));
+    background: var(--psb-btn-outline-hover-bg, rgb(255 255 255 / 8%));
+    border-color: var(--psb-btn-outline-hover-border, rgb(255 255 255 / 22%));
+    color: var(--psb-text);
   }
 
   :root[data-theme='light']
@@ -496,14 +495,14 @@
     .psb-proposals-btn:not(.psb-proposals-btn--primary):not(.psb-proposals-btn--warn):hover:not(
       :disabled
     ) {
-    background: var(--psb-btn-outline-hover-bg, rgb(15 23 42 / 6%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(15 23 42 / 22%));
-    color: var(--psb-accent-hover, var(--psb-accent));
+    background: var(--psb-btn-outline-hover-bg, rgb(15 23 42 / 5%));
+    border-color: var(--psb-btn-outline-hover-border, rgb(15 23 42 / 24%));
+    color: var(--psb-text);
   }
 }
 
 .psb-proposals-btn:active:not(:disabled) {
-  transform: scale(0.97);
+  opacity: 0.92;
 }
 
 .psb-proposals-btn:disabled:not(.psb-proposals-btn--primary),
@@ -517,10 +516,10 @@
 }
 
 .psb-proposals-btn--primary {
-  min-height: 38px;
-  padding: 0 18px;
+  min-height: 36px;
+  padding: 0 16px;
   background: var(--psb-accent-solid);
-  border: 0;
+  border: 1px solid transparent;
   color: var(--psb-accent-ink, #ffffff);
 }
 
@@ -528,7 +527,7 @@
   .psb-proposals-btn--primary:hover:not(:disabled) {
     background: var(--psb-accent-solid-hover);
     color: var(--psb-accent-ink, #ffffff);
-    box-shadow: 0 4px 14px color-mix(in srgb, var(--psb-accent-solid) 32%, transparent);
+    box-shadow: none;
   }
 }
 
@@ -557,7 +556,7 @@
 .psb-proposals-btn--sm {
   min-height: 32px;
   padding: 0 12px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   font-size: 13px;
 }
 
@@ -568,7 +567,7 @@
   min-width: 20px;
   height: 20px;
   padding: 0 6px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-xs, 4px);
   background: rgb(255 255 255 / 22%);
   font-size: 12px;
   font-weight: var(--psb-weight-semibold, 600);
@@ -580,20 +579,42 @@
   color: inherit;
 }
 
-/* 温暖宽敞的无框空态 */
+/* 暗房上下文空态：清晰说明来源 + 一步前往 AI 助手 */
 .psb-proposals-empty {
   margin: auto;
-  max-width: 460px;
-  padding: 44px 32px;
+  max-width: 420px;
+  padding: 40px 24px;
   border-radius: 0;
   border: 0;
   background: transparent;
   box-shadow: none;
   text-align: center;
   color: var(--psb-text-muted);
-  font-size: 14.5px;
-  line-height: 1.65;
+  font-size: 14px;
+  line-height: 1.6;
   text-wrap: pretty;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.psb-proposals-empty-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: var(--psb-weight-semibold, 600);
+  color: var(--psb-text);
+}
+
+.psb-proposals-empty-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--psb-text-muted);
+}
+
+.psb-proposals-empty-actions {
+  margin-top: 8px;
 }
 
 .psb-proposals-nav-btn {
@@ -613,7 +634,7 @@
   min-width: 20px;
   height: 20px;
   padding: 0 6px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: var(--psb-accent-solid);
   color: var(--psb-accent-ink, #ffffff);
   font-size: 12px;
@@ -694,10 +715,10 @@
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-  padding: 0 0 22px;
+  padding: 0 0 24px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .psb-detail-card:last-child {
@@ -709,7 +730,7 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
 }
 
 .psb-detail-title {
@@ -727,19 +748,27 @@
   gap: 12px;
 }
 
+.psb-detail-meta-text {
+  font-size: 12.5px;
+  font-weight: var(--psb-weight-medium, 500);
+  color: var(--psb-text-subtle);
+  white-space: nowrap;
+}
+
 .psb-detail-risk {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
-  border-radius: var(--psb-radius-pill, 9999px);
-  font-size: 12.5px;
+  padding: 2px 8px;
+  border-radius: var(--psb-radius-xs, 4px);
+  font-size: 12px;
   font-weight: var(--psb-weight-medium, 500);
   border: 0;
 }
 
 .psb-detail-risk.is-low {
-  background: var(--psb-success-dim);
-  color: var(--psb-success);
+  background: transparent;
+  color: var(--psb-text-subtle);
+  padding: 0;
 }
 
 .psb-detail-risk.is-medium {
@@ -756,7 +785,7 @@
   margin: 0;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px 14px;
+  gap: 0 24px;
 }
 
 .psb-detail-row {
@@ -764,16 +793,17 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-  padding: 10px 14px;
-  border-radius: 12px;
-  background: var(--psb-surface);
+  padding: 8px 0;
+  border-radius: 0;
+  background: transparent;
   border: 0;
+  border-bottom: 1px solid var(--psb-line-soft);
 }
 
 .psb-detail-sublist {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
 }
 
 .psb-detail-subrow {
@@ -781,17 +811,22 @@
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 6px 12px;
-  padding: 10px 14px;
-  border-radius: 12px;
-  background: var(--psb-surface);
+  padding: 8px 0;
+  border-radius: 0;
+  background: transparent;
   border: 0;
+  border-bottom: 1px solid var(--psb-line-soft);
+}
+
+.psb-detail-subrow:last-child {
+  border-bottom: 0;
 }
 
 :root[data-theme='light'] .psb-detail-row,
 :root[data-theme='light'] .psb-detail-subrow,
 .psb-theme[data-theme='light'] .psb-detail-row,
 .psb-theme[data-theme='light'] .psb-detail-subrow {
-  background: #f7f9fc;
+  background: transparent;
 }
 
 .psb-detail-label {

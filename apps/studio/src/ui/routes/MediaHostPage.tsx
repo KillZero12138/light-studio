@@ -1895,7 +1895,11 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
           </button>
 
           <a
-            className="btn btn-primary btn-with-icon"
+            className={
+              validCheckedKeys.length > 0 || allItems.length === 0
+                ? 'btn btn-with-icon'
+                : 'btn btn-primary btn-with-icon'
+            }
             data-psb="media-import-link"
             href={routeToHash('import')}
           >

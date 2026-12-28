@@ -134,7 +134,7 @@ const PUBLISH_STEP_TEXT: Readonly<Record<Locale, PublishStepCopy>> = {
     rollbackPickLabel: '切回此版本',
     rollbackTargetLabel: '目标版本',
     rollbackCurrentTag: '当前线上',
-    precheckIdle: '尚未运行发布前检查，点击下方按钮核对全站链接与页面入口。',
+    precheckIdle: '尚未运行发布前检查',
     readonlyNotice: '当前项目处于只读保护状态，构建、发布、导出与版本切换已禁用。',
     backupHintServer:
       '静态包仅含成品网页与图片（dist/）；完整备份（.tar.gz）请前往「设置 → 目录与备份」。',
@@ -159,7 +159,7 @@ const PUBLISH_STEP_TEXT: Readonly<Record<Locale, PublishStepCopy>> = {
     rollbackPickLabel: '切回此版本',
     rollbackTargetLabel: '目標版本',
     rollbackCurrentTag: '目前線上',
-    precheckIdle: '尚未執行發布前檢查，點擊下方按鈕核對全站連結與頁面入口。',
+    precheckIdle: '尚未執行發布前檢查',
     readonlyNotice: '目前專案處於唯讀保護狀態，建置、發布、匯出與版本切換已停用。',
     backupHintServer:
       '靜態包僅含成品網頁與圖片（dist/）；完整備份（.tar.gz）請前往「設定 → 目錄與備份」。',
@@ -184,7 +184,7 @@ const PUBLISH_STEP_TEXT: Readonly<Record<Locale, PublishStepCopy>> = {
     rollbackPickLabel: 'Switch to this version',
     rollbackTargetLabel: 'Target release',
     rollbackCurrentTag: 'Live',
-    precheckIdle: 'Pre-publish check has not run yet. Click below to verify links and pages.',
+    precheckIdle: 'Pre-publish check has not run yet',
     readonlyNotice:
       'Read-only lock active: building, publishing, exporting, and rollback are disabled.',
     backupHintServer:
@@ -210,8 +210,7 @@ const PUBLISH_STEP_TEXT: Readonly<Record<Locale, PublishStepCopy>> = {
     rollbackPickLabel: 'このバージョンへ戻す',
     rollbackTargetLabel: '対象バージョン',
     rollbackCurrentTag: '公開中',
-    precheckIdle:
-      '公開前チェックはまだ実行されていません。下のボタンでサイト全体のリンクとページ入口を確認できます。',
+    precheckIdle: '公開前チェックはまだ実行されていません',
     readonlyNotice:
       '現在読み取り専用保護中のため、ビルド・公開・エクスポート・バージョン切り替えは無効です。',
     backupHintServer:
@@ -903,7 +902,7 @@ export function PublishPanelView(props: PublishPanelViewProps): ReactElement {
                   </span>
                 </button>
                 <button
-                  className="btn btn-sm btn-with-icon pub-export-btn pub-export-btn-primary"
+                  className="btn btn-sm btn-with-icon pub-export-btn"
                   data-psb="export-zip"
                   data-testid="export-zip"
                   disabled={readOnly || running || props.exportState.status === 'running'}
