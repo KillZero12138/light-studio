@@ -24,9 +24,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 14px;
-  border-radius: 14px;
-  border: 0;
+  padding: 12px;
+  border-radius: var(--psb-radius-lg, 10px);
+  border: 1px solid var(--psb-line-card);
   background: var(--psb-surface);
 }
 
@@ -58,14 +58,14 @@
 .psb-locales-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
 .psb-locales-add-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .psb-locales-add-row .field-select,
@@ -94,7 +94,7 @@
 .psb-locale-pills {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -117,8 +117,8 @@
   flex-shrink: 0;
   gap: 4px;
   height: 30px;
-  padding: 0 2px;
-  border-radius: var(--psb-radius-xs, 6px) var(--psb-radius-xs, 6px) 0 0;
+  padding: 0 4px;
+  border-radius: var(--psb-radius-xs, 4px) var(--psb-radius-xs, 4px) 0 0;
   border: 0;
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text-muted);
@@ -196,7 +196,7 @@
 .psb-footer-editor {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
 }
 
@@ -204,10 +204,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   height: 34px;
-  padding: 0 10px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 0 8px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 0;
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text);
@@ -271,23 +271,23 @@
 .psb-footer-links-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .psb-footer-link-row {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px;
-  border-radius: 14px;
-  border: 0;
+  padding: 12px;
+  border-radius: var(--psb-radius-lg, 10px);
+  border: 1px solid var(--psb-line-card);
   background: var(--psb-surface);
 }
 
 .psb-footer-link-fields {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  gap: 10px;
+  gap: 8px;
 }
 
 @media (max-width: 720px) {

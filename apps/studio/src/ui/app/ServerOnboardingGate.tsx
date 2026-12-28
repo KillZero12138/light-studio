@@ -210,7 +210,6 @@ export function ServerOnboardingGate(props: ServerOnboardingGateProps): ReactEle
         <div className="psb-onboarding-top">
           <div className="psb-onb-top-left">
             <BrandMark size={24} />
-            <span className="psb-onb-pill">{messages.topbar.serverBadge}</span>
           </div>
           <div className="psb-onb-top-right">
             <LanguageSwitcher className="psb-lang-trigger--gate" variant="menu" />

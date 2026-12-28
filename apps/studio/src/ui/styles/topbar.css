@@ -34,7 +34,7 @@
 .psb-topbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
 }
 
@@ -75,7 +75,7 @@
   color: var(--psb-text);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   font-family: inherit;
   cursor: pointer;
   transition:
@@ -132,15 +132,15 @@
 .psb-topbar-site-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   max-width: 240px;
   min-width: 0;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 8px;
   color: var(--psb-text);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   font-family: inherit;
   font-size: var(--psb-text-control, 14px);
   font-weight: var(--psb-weight-medium, 500);
@@ -183,21 +183,21 @@
   gap: 8px;
   min-width: 0;
   margin-left: 4px;
-  padding-left: 10px;
+  padding-left: 12px;
   border-left: 1px solid var(--psb-line-soft);
 }
 
 .psb-topbar-back {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 8px;
   color: var(--psb-text);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   font-family: inherit;
   font-size: var(--psb-text-control, 14px);
   font-weight: var(--psb-weight-medium, 500);
@@ -244,7 +244,7 @@
 .psb-topbar-mode-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   padding: 0;
   min-width: 0;
   background-color: transparent;
@@ -257,11 +257,11 @@
   align-items: center;
   justify-content: center;
   height: 34px;
-  padding: 0 6px;
+  padding: 0 8px;
   color: var(--psb-text-muted);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-xs, 6px);
+  border-radius: var(--psb-radius-xs, 4px);
   font-family: inherit;
   font-size: 13.5px;
   font-weight: var(--psb-weight-medium, 500);
@@ -294,7 +294,7 @@
 .psb-topbar-mode-tab[aria-selected='true'] {
   color: var(--psb-accent);
   background-color: transparent;
-  border-radius: var(--psb-radius-xs, 6px) var(--psb-radius-xs, 6px) 0 0;
+  border-radius: var(--psb-radius-xs, 4px) var(--psb-radius-xs, 4px) 0 0;
   box-shadow: inset 0 -2px 0 var(--psb-tab-indicator, var(--psb-accent));
   font-weight: var(--psb-weight-semibold, 600);
 }
@@ -309,13 +309,13 @@
 .psb-topbar-check-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 8px;
   color: var(--psb-text);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   font-family: inherit;
   font-size: 13.5px;
   font-weight: var(--psb-weight-medium, 500);
@@ -416,16 +416,16 @@
 }
 
 .psb-topbar-menu-heading {
-  padding: 6px 12px 4px;
+  padding: 8px 12px 4px;
   color: var(--psb-text-subtle);
   font-size: var(--psb-text-eyebrow, 12px);
   font-weight: var(--psb-weight-medium, 500);
-  letter-spacing: 0.03em;
+  letter-spacing: 0;
 }
 
 .psb-topbar-menu-sep {
   height: 1px;
-  margin: 5px 8px;
+  margin: 4px 8px;
   background-color: var(--psb-line-soft);
 }
 
@@ -461,7 +461,7 @@
   color: var(--psb-text);
   background-color: transparent;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-xs, 4px);
   font-size: var(--psb-text-control, 14px);
   font-weight: var(--psb-weight-medium, 500);
 }
@@ -472,9 +472,10 @@
   color: var(--psb-success);
   background-color: transparent;
   border: 0;
-  border-radius: var(--psb-radius-xs, 6px);
+  border-radius: var(--psb-radius-xs, 4px);
   font-size: 12.5px;
   font-weight: var(--psb-weight-medium, 500);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 照片与作品宿主页去描边开放式文字页签栏 */
@@ -487,8 +488,8 @@
 .psb-host-tabs {
   display: flex;
   align-items: center;
-  gap: 18px;
-  margin-bottom: 18px;
+  gap: 16px;
+  margin-bottom: 16px;
   border-bottom: 1px solid var(--psb-line-soft);
 }
 
@@ -502,7 +503,7 @@
   background-color: var(--psb-action-bg, transparent);
   border: 0;
   border-bottom: 2px solid transparent;
-  border-radius: var(--psb-radius-xs, 6px) var(--psb-radius-xs, 6px) 0 0;
+  border-radius: var(--psb-radius-xs, 4px) var(--psb-radius-xs, 4px) 0 0;
   font-family: inherit;
   font-size: var(--psb-text-control, 14px);
   font-weight: var(--psb-weight-medium, 500);
@@ -536,7 +537,7 @@
   .psb-topbar-left,
   .psb-topbar-center,
   .psb-topbar-slot {
-    gap: 5px;
+    gap: 4px;
   }
 
   .psb-topbar-right {
@@ -555,13 +556,13 @@
   .psb-topbar-site-label {
     height: 32px;
     max-width: 156px;
-    padding: 0 10px;
+    padding: 0 8px;
     font-size: 13px;
   }
 
   .psb-topbar-back {
     height: 32px;
-    padding: 0 10px;
+    padding: 0 8px;
     font-size: 13px;
   }
 
@@ -579,7 +580,7 @@
   .psb-topbar-check-pill {
     height: 32px;
     max-width: 136px;
-    padding: 0 10px;
+    padding: 0 8px;
     font-size: 12.5px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -595,12 +596,12 @@
   }
 }
 
-/* 自托管登录/初始化门（Soft-Arc 20px 无框基础布局） */
+/* 自托管登录/初始化门 */
 .psb-auth-gate {
   display: grid;
   place-items: center;
   min-height: 100vh;
-  padding: 28px;
+  padding: 24px;
   background-color: var(--psb-bg);
   color: var(--psb-text);
 }
@@ -621,13 +622,13 @@
 .psb-auth-two-cols {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  gap: 12px;
 }
 
 .psb-auth-mode-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 18px;
+  gap: 16px;
   padding: 0;
   border: 0;
   border-bottom: 1px solid var(--psb-line-soft);
@@ -640,7 +641,7 @@
   min-height: 36px;
   padding: 0 4px;
   border: 0;
-  border-radius: var(--psb-radius-xs, 6px) var(--psb-radius-xs, 6px) 0 0;
+  border-radius: var(--psb-radius-xs, 4px) var(--psb-radius-xs, 4px) 0 0;
   background-color: transparent;
   color: var(--psb-text-muted);
 }
@@ -659,12 +660,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 
 .psb-onboarding-body {
   display: grid;
-  gap: 18px;
+  gap: 16px;
 }
 
 .psb-starter-grid {
@@ -677,25 +678,24 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: 14px;
+  padding: 8px;
   color: inherit;
   background-color: var(--psb-surface);
-  border: 1.5px solid transparent;
-  border-radius: 20px;
+  border: 1px solid var(--psb-line-card);
+  border-radius: var(--psb-radius-lg, 10px);
   box-shadow: none;
   text-align: left;
   cursor: pointer;
   transition:
     background-color var(--psb-motion-fast, 160ms)
       var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 @media (hover: hover) and (pointer: fine) {
   .psb-starter-card:hover:not(:disabled) {
     background-color: var(--psb-action-hover-bg, var(--psb-hover-subtle));
-    transform: translateY(-2px);
+    border-color: var(--psb-line-strong);
   }
 }
 
@@ -712,11 +712,11 @@
 .psb-starter-art {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   height: 68px;
   padding: 8px;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--psb-radius-xs, 4px);
   background-color: var(--psb-bg-rail);
   outline: 1px solid var(--psb-img-outline);
   outline-offset: -1px;
@@ -738,7 +738,7 @@
 .psb-art-cols {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 5px;
+  gap: 4px;
   flex: 1;
 }
 
@@ -759,7 +759,7 @@
 .psb-art-sw-cols {
   display: grid;
   grid-template-columns: 1.25fr 1fr;
-  gap: 5px;
+  gap: 4px;
   flex: 1;
 }
 
@@ -794,7 +794,7 @@
 .psb-art-sm-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
+  gap: 4px;
   flex: 1;
 }
 
@@ -857,12 +857,12 @@
 .psb-art-mo-spread {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 5px;
+  gap: 4px;
   flex: 1;
 }
 
 .psb-art-mo-spread span {
-  border-radius: 5px;
+  border-radius: 4px;
   border: 1px solid rgb(43 41 38 / 22%);
   background-color: #e9e4da;
 }
@@ -878,13 +878,13 @@
   width: 36px;
   height: 36px;
   border: 1px dashed var(--psb-line-strong);
-  border-radius: var(--psb-radius-sm, 10px);
+  border-radius: var(--psb-radius-sm, 6px);
   color: var(--psb-text-subtle);
   font-size: 16px;
 }
 
 .psb-starter-meta {
-  padding-top: 10px;
+  padding-top: 8px;
   min-width: 0;
 }
 
@@ -892,7 +892,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
 .psb-starter-meta__name {
@@ -905,7 +905,7 @@
   flex-shrink: 0;
   padding: 2px 4px;
   border: 0;
-  border-radius: var(--psb-radius-xs, 6px);
+  border-radius: var(--psb-radius-xs, 4px);
   background-color: transparent;
   color: var(--psb-accent);
   font-size: 12.5px;
@@ -914,7 +914,7 @@
 }
 
 .psb-starter-meta__desc {
-  margin: 5px 0 0;
+  margin: 4px 0 0;
   color: var(--psb-text-muted);
   font-size: var(--psb-text-note, 13px);
   line-height: 1.48;

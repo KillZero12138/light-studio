@@ -29,10 +29,10 @@
 .psb-app-shell[data-topbar='true'] .psb-drawer {
   grid-row: 2;
   width: auto;
-  margin: 0 10px 10px 0;
-  border: 0;
-  border-radius: var(--psb-radius-workspace, 18px);
-  box-shadow: var(--psb-shadow-card);
+  margin: 0 8px 8px 0;
+  border: 1px solid var(--psb-line-pane);
+  border-radius: var(--psb-radius-workspace, 10px);
+  box-shadow: none;
 }
 
 .psb-app-shell[data-drawer='open'] .psb-drawer {
@@ -46,7 +46,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   min-height: 54px;
   padding: 0 16px 0 20px;
   border-bottom: 1px solid var(--psb-line-soft);
@@ -71,7 +71,7 @@
   color: var(--psb-text);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   font-family: inherit;
   font-size: 18px;
   line-height: 1;
@@ -113,7 +113,7 @@
 
 .psb-drawer-panel {
   display: grid;
-  gap: 14px;
+  gap: 12px;
   align-content: start;
 }
 
@@ -126,11 +126,11 @@
 
 .psb-drawer-error {
   margin: 0 0 12px;
-  padding: 10px 14px;
+  padding: 8px 12px;
   color: var(--psb-danger);
   background-color: var(--psb-danger-dim);
   border: 0;
-  border-radius: var(--psb-radius-md, 12px);
+  border-radius: var(--psb-radius-md, 8px);
   font-size: var(--psb-text-note, 13px);
 }
 
@@ -166,12 +166,12 @@
 
 .psb-app-shell[data-overlay-drawer='true'][data-topbar='true'] .psb-drawer {
   top: var(--psb-topbar-height, 50px);
-  right: 10px;
-  bottom: 10px;
+  right: 8px;
+  bottom: 8px;
   width: 332px;
   margin: 0;
   border: 0;
-  border-radius: var(--psb-radius-overlay, 20px);
+  border-radius: var(--psb-radius-overlay, 12px);
 }
 
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -234,12 +234,12 @@
 
   .psb-app-shell[data-topbar='true'] .psb-drawer {
     top: var(--psb-topbar-height, 50px);
-    right: 10px;
-    bottom: 10px;
+    right: 8px;
+    bottom: 8px;
     width: var(--psb-drawer-width);
     margin: 0;
     border: 0;
-    border-radius: var(--psb-radius-overlay, 20px);
+    border-radius: var(--psb-radius-overlay, 12px);
   }
 
   @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -274,9 +274,9 @@
 
   .psb-app-shell[data-topbar='true'] .psb-drawer-backdrop {
     top: var(--psb-topbar-height, 50px);
-    right: 10px;
-    bottom: 10px;
-    border-radius: var(--psb-radius-workspace, 18px);
+    right: 8px;
+    bottom: 8px;
+    border-radius: var(--psb-radius-workspace, 10px);
   }
 
   .psb-app-shell[data-drawer='open'] .psb-drawer-backdrop {
@@ -312,7 +312,7 @@
   color: var(--psb-text);
   background-color: var(--psb-glass-fallback-bg, var(--psb-surface-raised));
   border: 0;
-  border-radius: var(--psb-radius-overlay, 20px);
+  border-radius: var(--psb-radius-overlay, 12px);
   box-shadow:
     var(--psb-glass-shadow, var(--psb-shadow-overlay)),
     var(--psb-glass-rim, var(--psb-glass-highlight));
@@ -347,7 +347,7 @@
 
 .psb-dialog-actions {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   justify-content: flex-end;
 }
 
@@ -381,7 +381,7 @@
   color: var(--psb-lb-text, #f1f5f9);
   background-color: var(--psb-lb-fallback-bg, #12151c);
   border: 0;
-  border-radius: var(--psb-radius-overlay, 20px);
+  border-radius: var(--psb-radius-overlay, 12px);
   outline: none;
   box-shadow: var(--psb-glass-shadow, var(--psb-shadow-overlay));
 }
@@ -526,7 +526,7 @@
 
 .psb-lightbox-caption {
   margin: 0;
-  padding: 0 20px 18px;
+  padding: 0 20px 16px;
   color: var(--psb-lb-text-muted, rgb(226 232 240 / 78%));
   font-size: var(--psb-text-note, 13px);
   text-align: center;
@@ -536,7 +536,7 @@
 
 .psb-toast {
   position: fixed;
-  bottom: 30px;
+  bottom: 24px;
   left: 50%;
   z-index: var(--psb-z-toast);
   display: inline-flex;
@@ -548,7 +548,7 @@
   color: var(--psb-text);
   background-color: var(--psb-glass-fallback-bg, var(--psb-surface-raised));
   border: 0;
-  border-radius: var(--psb-radius-overlay, 20px);
+  border-radius: var(--psb-radius-overlay, 12px);
   box-shadow:
     var(--psb-glass-shadow, var(--psb-shadow-overlay)),
     var(--psb-glass-rim, var(--psb-glass-highlight));
@@ -627,7 +627,7 @@
   color: var(--psb-text);
   background-color: var(--psb-glass-fallback-bg, var(--psb-surface));
   border: 0;
-  border-radius: var(--psb-radius-overlay, 20px) 0 0 var(--psb-radius-overlay, 20px);
+  border-radius: var(--psb-radius-overlay, 12px) 0 0 var(--psb-radius-overlay, 12px);
   box-shadow:
     var(--psb-glass-shadow, var(--psb-shadow-overlay)),
     var(--psb-glass-rim, var(--psb-glass-highlight));
@@ -718,7 +718,7 @@
   display: flex;
   flex: none;
   justify-content: flex-end;
-  gap: 10px;
+  gap: 8px;
   padding: 16px 24px;
   border-top: 1px solid var(--psb-line-soft);
 }
@@ -739,13 +739,13 @@
   justify-content: center;
   min-width: 34px;
   min-height: 34px;
-  padding: 0 10px;
+  padding: 0 8px;
   font-family: inherit;
   font-size: var(--psb-text-control, 14px);
   color: var(--psb-text);
   background-color: var(--psb-action-bg, transparent);
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   cursor: pointer;
   user-select: none;
   transition:
@@ -784,7 +784,7 @@
   display: flex;
   min-width: 192px;
   max-height: min(70vh, 440px);
-  padding: 6px;
+  padding: 4px;
   overflow-y: auto;
   overscroll-behavior: contain;
   background-color: var(
@@ -792,7 +792,7 @@
     var(--psb-surface-popover, var(--psb-surface-raised))
   );
   border: 0;
-  border-radius: var(--psb-radius-overlay, 20px);
+  border-radius: var(--psb-radius-overlay, 12px);
   box-shadow:
     var(--psb-glass-shadow, var(--psb-shadow-popover)),
     var(--psb-glass-rim, var(--psb-glass-highlight));
@@ -822,17 +822,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
   min-height: 36px;
-  padding: 7px 12px;
+  padding: 8px 12px;
   font-family: inherit;
   font-size: var(--psb-text-control, 14px);
   text-align: left;
   color: var(--psb-text);
   background-color: transparent;
   border: 0;
-  border-radius: var(--psb-radius-sm, 10px);
+  border-radius: var(--psb-radius-md, 8px);
   cursor: pointer;
   text-decoration: none;
   transition:
@@ -878,7 +878,7 @@
     var(--psb-surface-popover, var(--psb-surface-raised))
   );
   border: 0;
-  border-radius: var(--psb-radius-md, 12px);
+  border-radius: var(--psb-radius-md, 8px);
   box-shadow:
     var(--psb-glass-shadow, var(--psb-shadow-popover)),
     var(--psb-glass-rim, var(--psb-glass-highlight));
@@ -912,7 +912,7 @@
   color: var(--psb-text);
   background-color: var(--psb-surface-popover, var(--psb-surface-raised));
   border: 0;
-  border-radius: var(--psb-radius-md, 12px);
+  border-radius: var(--psb-radius-md, 8px);
   box-shadow: var(--psb-shadow-popover);
   font-family: var(--psb-font-mono);
   font-size: var(--psb-text-note, 13px);

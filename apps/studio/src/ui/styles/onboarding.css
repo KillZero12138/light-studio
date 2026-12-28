@@ -33,7 +33,7 @@
   --onb-danger-line: rgb(229 111 106 / 42%);
   --onb-warn: #e0a944;
   --onb-warn-dim: rgb(224 169 68 / 14%);
-  --onb-shadow: 0 24px 58px rgb(0 0 0 / 50%), inset 0 1px 0 rgb(255 255 255 / 6%);
+  --onb-shadow: none;
 
   position: fixed;
   inset: 0;
@@ -44,9 +44,7 @@
   align-items: center;
   justify-content: flex-start;
   padding: 36px 24px 56px;
-  background:
-    radial-gradient(960px 480px at 50% -120px, var(--onb-accent-dim), transparent 65%),
-    var(--onb-bg);
+  background: var(--onb-bg);
   color: var(--onb-text);
   font-family: var(--psb-font-sans);
   font-size: 15px;
@@ -81,7 +79,7 @@
   --onb-danger-line: rgb(220 38 38 / 36%);
   --onb-warn: #b45309;
   --onb-warn-dim: rgb(180 83 9 / 11%);
-  --onb-shadow: 0 22px 54px rgb(15 23 42 / 11%), 0 2px 8px rgb(15 23 42 / 5%);
+  --onb-shadow: none;
 }
 
 .psb-auth-gate.psb-onb-gate > .psb-auth-card {
@@ -96,15 +94,15 @@
 
 .psb-onb-gate .psb-card,
 .psb-onb-gate .psb-surface-card {
-  padding: 32px;
+  padding: 24px;
   background-color: var(--onb-surface);
-  border: 0;
-  border-radius: 20px;
-  box-shadow: var(--onb-shadow);
+  border: 1px solid var(--onb-line-card);
+  border-radius: var(--psb-radius-card-lg, 12px);
+  box-shadow: none;
 }
 
 .psb-onb-gate .psb-surface-card-header {
-  margin-bottom: 22px;
+  margin-bottom: 20px;
 }
 
 .psb-onb-gate .psb-surface-card-title {
@@ -158,7 +156,7 @@
   height: 36px;
   padding: 0 12px;
   border: 0;
-  border-radius: 9999px;
+  border-radius: var(--psb-radius-md, 8px);
   background: transparent;
   color: var(--onb-text);
   font-family: inherit;
@@ -204,7 +202,7 @@
   min-height: 38px;
   padding: 0 4px;
   border: 0;
-  border-radius: 6px 6px 0 0;
+  border-radius: var(--psb-radius-xs, 4px) var(--psb-radius-xs, 4px) 0 0;
   background: transparent;
   color: var(--onb-muted);
   font-size: 14px;
@@ -229,8 +227,8 @@
 
 .psb-onb-gate .psb-input {
   min-height: 42px;
-  padding: 0 14px;
-  border-radius: 12px;
+  padding: 0 12px;
+  border-radius: var(--psb-radius-md, 8px);
   background: var(--onb-surface-2);
   border: 1px solid transparent;
   color: var(--onb-text);
@@ -245,14 +243,14 @@
 
 .psb-onb-gate .psb-input:focus {
   border-color: var(--onb-accent-solid);
-  box-shadow: 0 0 0 3px var(--onb-accent-dim);
+  box-shadow: var(--psb-focus);
 }
 
 .psb-onb-gate .psb-button--primary {
   min-height: 42px;
-  padding: 0 22px;
+  padding: 0 20px;
   border: 1px solid transparent;
-  border-radius: 9999px;
+  border-radius: var(--psb-radius-md, 8px);
   background: var(--onb-accent-solid);
   color: #ffffff;
   font-size: 14.5px;
@@ -262,18 +260,19 @@
 @media (hover: hover) and (pointer: fine) {
   .psb-onb-gate .psb-button--primary:hover:not(:disabled) {
     background: var(--onb-accent-solid-hover);
-    box-shadow: 0 4px 14px rgb(47 111 235 / 28%);
   }
 }
 
 .psb-onb-security-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
+  gap: 8px;
+  padding: 12px 0;
   border: 0;
-  border-radius: 14px;
-  background: var(--onb-surface-2);
+  border-top: 1px solid var(--onb-line);
+  border-bottom: 1px solid var(--onb-line);
+  border-radius: 0;
+  background: transparent;
   color: var(--onb-muted);
   font-size: 13.5px;
   line-height: 1.5;
@@ -294,7 +293,7 @@
 }
 
 .psb-onb-inline-err {
-  margin: 6px 0 0;
+  margin: 4px 0 0;
   font-size: 13px;
   color: var(--onb-danger);
 }
@@ -304,20 +303,21 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
-  padding: 12px 16px;
+  gap: 8px;
+  padding: 12px 0;
   border: 0;
-  border-radius: 14px;
-  background: var(--onb-surface-2);
+  border-top: 1px solid var(--onb-line);
+  border-radius: 0;
+  background: transparent;
   font-size: 13.5px;
 }
 
 .psb-onb-lang-pill {
   display: inline-flex;
   align-items: center;
-  height: 26px;
-  padding: 0 11px;
-  border-radius: 9999px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--psb-radius-xs, 4px);
   background: var(--onb-accent-dim);
   color: var(--onb-accent);
   font-size: 13px;
@@ -329,11 +329,11 @@
   color: var(--onb-muted);
 }
 
-/* 起步搭配选卡（20px 无框 Soft-Arc 卡片 + 详情面板） */
+/* 起步搭配选卡（同心克制圆角卡片 + 开放式详情面板） */
 .psb-starter-wrapper {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .psb-onb-gate .psb-starter-grid {
@@ -345,10 +345,10 @@
 .psb-onb-gate .psb-starter-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-  border-radius: 20px;
-  border: 1.5px solid transparent;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--psb-radius-md, 8px);
+  border: 1px solid var(--onb-line);
   background: var(--onb-surface-2);
   box-shadow: none;
   color: var(--onb-text);
@@ -358,14 +358,13 @@
   transition:
     background-color var(--psb-motion-fast, 160ms)
       var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    border-color var(--psb-motion-fast, 160ms) var(--psb-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 @media (hover: hover) and (pointer: fine) {
   .psb-onb-gate .psb-starter-card:hover:not(:disabled) {
     background: var(--onb-popover);
-    transform: translateY(-2px);
+    border-color: var(--onb-line-strong);
   }
 }
 
@@ -381,20 +380,21 @@
 
 .psb-onb-gate .psb-starter-art {
   height: 56px;
-  border-radius: 12px;
+  border-radius: var(--psb-radius-xs, 4px);
   border: 0;
   outline: 1px solid var(--onb-line);
   outline-offset: -1px;
 }
 
 .psb-starter-detail-box {
-  border-radius: 18px;
+  border-radius: 0;
   border: 0;
-  background: var(--onb-surface-2);
-  padding: 16px 18px;
+  border-top: 1px solid var(--onb-line);
+  background: transparent;
+  padding: 12px 0 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .psb-starter-detail-head {
@@ -412,8 +412,8 @@
 
 .psb-starter-detail-toggle {
   height: 32px;
-  padding: 0 10px;
-  border-radius: 9999px;
+  padding: 0 8px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 0;
   background: transparent;
   color: var(--onb-accent);
@@ -446,8 +446,8 @@
 .psb-starter-detail-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-top: 10px;
+  gap: 8px;
+  padding-top: 8px;
   border-top: 1px solid var(--onb-line);
 }
 
@@ -455,7 +455,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .psb-starter-detail-label {
@@ -469,7 +469,7 @@
   align-items: center;
   height: 24px;
   padding: 0 4px;
-  border-radius: 6px;
+  border-radius: var(--psb-radius-xs, 4px);
   border: 0;
   background: transparent;
   color: var(--onb-text);
@@ -486,10 +486,10 @@
 
 /* 自托管 .tar.gz 拖拽恢复区 */
 .psb-onb-dropzone {
-  padding: 24px 20px;
-  border-radius: 20px;
-  border: 1.5px dashed var(--onb-line-strong);
-  background: var(--onb-surface-2);
+  padding: 20px;
+  border-radius: var(--psb-radius-lg, 10px);
+  border: 1px dashed var(--onb-line-strong);
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 12px;
