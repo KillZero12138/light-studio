@@ -281,11 +281,11 @@ const zhCN: TemplateLibraryCopy = {
   families: {
     'swiss-editorial': {
       name: '瑞士杂志风',
-      summary: '干净的网格、清晰留白与印刷杂志般的文字比例',
+      summary: '锐利网格与杂志式标题比例，适合纪实、建筑与街头作品集',
     },
     'soft-minimal': {
       name: '柔和极简风',
-      summary: '温润舒展的节奏、轻柔过渡与宽裕呼吸感',
+      summary: '大留白、轻柔弧度与舒缓节奏，适合人像、静物与日常系列',
     },
   },
   majors: {
@@ -413,18 +413,17 @@ const zhCN: TemplateLibraryCopy = {
     toneLight: '浅色纸面',
     toneDark: '深色暗房',
     starterLabel: '选择整站模板',
-    tier3Warning:
-      '原有页面会被安全归档并保留，你的照片、作品和合集不受影响；切换后可随时一键恢复。',
+    tier3Warning: '原有页面会被安全归档并保留，你的照片、作品和合集不受影响，切换后可随时恢复',
     applyThemeBtn: '确定',
     applyRemapBtn: '切换风格',
     applyStarterBtn: '套用整站',
     applying: '正在切换…',
     cancel: '取消',
     close: '关闭',
-    doneTheme: '已应用新的配色与字体方案。',
-    doneRemap: '已切换全站板块风格，共替换 {remapped} 个板块。',
-    keptBlocksHint: '其中 {count} 个自定义或特殊板块已为你保留原样。',
-    doneStarter: '已套用整站模板，共生成 {created} 个新页面。',
+    doneTheme: '已应用新的配色与字体方案',
+    doneRemap: '已切换全站板块风格，共替换 {remapped} 个板块',
+    keptBlocksHint: '其中 {count} 个自定义或特殊板块已保留原样',
+    doneStarter: '已套用整站模板，共生成 {created} 个新页面',
   },
 };
 
@@ -518,11 +517,11 @@ const zhTW: TemplateLibraryCopy = {
   families: {
     'swiss-editorial': {
       name: '瑞士雜誌風',
-      summary: '俐落的網格、清晰留白與印刷雜誌般的文字比例',
+      summary: '俐落網格與雜誌式標題比例，適合紀實、建築與街頭作品集',
     },
     'soft-minimal': {
       name: '柔和極簡風',
-      summary: '溫潤舒展的節奏、輕柔過渡與寬裕呼吸感',
+      summary: '大留白、輕柔弧度與舒緩節奏，適合人像、靜物與日常系列',
     },
   },
   majors: {
@@ -650,18 +649,17 @@ const zhTW: TemplateLibraryCopy = {
     toneLight: '淺色紙面',
     toneDark: '深色暗房',
     starterLabel: '選擇整站範本',
-    tier3Warning:
-      '原有頁面會被安全歸檔並保留，你的照片、作品和合集不受影響；切換後可隨時一鍵還原。',
+    tier3Warning: '原有頁面會被安全歸檔並保留，你的照片、作品和合集不受影響，切換後可隨時還原',
     applyThemeBtn: '確定',
     applyRemapBtn: '切換風格',
     applyStarterBtn: '套用整站',
     applying: '正在切換…',
     cancel: '取消',
     close: '關閉',
-    doneTheme: '已套用新的配色與字體方案。',
-    doneRemap: '已切換全站板塊風格，共替換 {remapped} 個板塊。',
-    keptBlocksHint: '其中 {count} 個自訂或特殊板塊已為你保留原樣。',
-    doneStarter: '已套用整站範本，共生成 {created} 個新頁面。',
+    doneTheme: '已套用新的配色與字體方案',
+    doneRemap: '已切換全站板塊風格，共替換 {remapped} 個板塊',
+    keptBlocksHint: '其中 {count} 個自訂或特殊板塊已保留原樣',
+    doneStarter: '已套用整站範本，共生成 {created} 個新頁面',
   },
 };
 
@@ -759,11 +757,12 @@ const en: TemplateLibraryCopy = {
   families: {
     'swiss-editorial': {
       name: 'Swiss Editorial',
-      summary: 'Crisp grids, generous margins, and print-inspired typographic rhythm',
+      summary:
+        'Sharp grids and editorial type proportions for documentary, architecture, and street series',
     },
     'soft-minimal': {
       name: 'Soft Minimal',
-      summary: 'Gentle pacing, airy whitespace, and understated visual transitions',
+      summary: 'Generous whitespace and gentle framing for portraits, still life, and quiet series',
     },
   },
   majors: {
@@ -903,10 +902,10 @@ const en: TemplateLibraryCopy = {
     applying: 'Applying...',
     cancel: 'Cancel',
     close: 'Close',
-    doneTheme: 'Updated colors and typography.',
-    doneRemap: 'Switched style family across {remapped} blocks.',
-    keptBlocksHint: '{count} custom or special blocks were kept as-is.',
-    doneStarter: 'Applied starter template and created {created} pages.',
+    doneTheme: 'Updated colors and typography',
+    doneRemap: 'Switched style family across {remapped} blocks',
+    keptBlocksHint: '{count} custom or special blocks were kept as-is',
+    doneStarter: 'Applied starter template and created {created} pages',
   },
 };
 
@@ -1002,11 +1001,11 @@ const ja: TemplateLibraryCopy = {
   families: {
     'swiss-editorial': {
       name: 'スイス・エディトリアル',
-      summary: '整然としたグリッドと余白、写真集のような文字組み',
+      summary: '端正なグリッドと雑誌風の文字組。建築・ストリート・記録写真向け',
     },
     'soft-minimal': {
       name: 'ソフト・ミニマル',
-      summary: '穏やかなリズムと余白、柔らかなトランジション',
+      summary: '豊かな余白と穏やかな構成。ポートレート・静物・日常シリーズ向け',
     },
   },
   majors: {
@@ -1143,10 +1142,10 @@ const ja: TemplateLibraryCopy = {
     applying: '適用中…',
     cancel: 'キャンセル',
     close: '閉じる',
-    doneTheme: '配色とフォントを更新しました。',
-    doneRemap: '{remapped} 個のブロックを新しいスタイルに切り替えました。',
-    keptBlocksHint: 'うち {count} 個のカスタムまたは特殊ブロックはそのまま維持しました。',
-    doneStarter: 'サイト一式を適用し、{created} ページを作成しました。',
+    doneTheme: '配色とフォントを更新しました',
+    doneRemap: '{remapped} 個のブロックを新しいスタイルに切り替えました',
+    keptBlocksHint: 'うち {count} 個のカスタムまたは特殊ブロックはそのまま維持しました',
+    doneStarter: 'サイト一式を適用し、{created} ページを作成しました',
   },
 };
 

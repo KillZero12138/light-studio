@@ -310,6 +310,293 @@ function clampZoom(value: number): number {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(value * 100) / 100));
 }
 
+/**
+ * 计算顶部导航 Hub 到各导航页卡片的非穿透路径：
+ * - 无遮挡卡片（第一排）：由 Hub 底边垂直柔顺直达卡片顶边中点；
+ * - 被上方卡片遮挡的二排/任意位置卡片：寻找距离目标最近的无遮挡纵向走廊（卡片间隙或画布左右外廊），
+ *   经正交圆角折线沿行间空白走廊绕行，彻底杜绝虚线穿刺首页或其他卡片。
+ */
+function computeHubConnectorPath(
+  targetId: string,
+  targetRect: BoardCardRect,
+  allRects: Readonly<Record<string, BoardCardRect>>,
+  canvasWidth: number,
+  hubIndex: number,
+): string {
+  const y1 = 72;
+  const x2 = Math.round(targetRect.x + targetRect.width * 0.5);
+  const y2 = Math.round(targetRect.y);
+  const clampHubX = (x: number): number =>
+    Math.round(Math.min(Math.max(x, 40), Math.max(80, canvasWidth - 40)));
+
+  const otherRects = Object.entries(allRects)
+    .filter(([id]) => id !== targetId)
+    .map(([, rect]) => rect);
+
+  const isVerticalBlocked = (x: number, topY: number, bottomY: number): boolean => {
+    const minY = Math.min(topY, bottomY);
+    const maxY = Math.max(topY, bottomY);
+    return otherRects.some(
+      (r) =>
+        r.y < maxY - 4 && r.y + r.height > minY + 4 && x >= r.x - 14 && x <= r.x + r.width + 14,
+    );
+  };
+
+  const isHorizontalBlocked = (y: number, leftX: number, rightX: number): boolean => {
+    const minX = Math.min(leftX, rightX);
+    const maxX = Math.max(leftX, rightX);
+    return otherRects.some(
+      (r) =>
+        r.x < maxX + 8 && r.x + r.width > minX - 8 && y >= r.y - 10 && y <= r.y + r.height + 10,
+    );
+  };
+
+  const isPointInsideOther = (px: number, py: number): boolean =>
+    otherRects.some(
+      (r) => px >= r.x - 4 && px <= r.x + r.width + 4 && py >= r.y - 4 && py <= r.y + r.height + 4,
+    );
+
+  // 1) 直达快路径：无遮挡第一排卡片由 Hub 底边垂直柔顺落至卡片顶边中点
+  if (!isVerticalBlocked(x2, y1, y2) && !isPointInsideOther(x2, y2)) {
+    const x1 = clampHubX(x2);
+    if (Math.abs(x1 - x2) <= 2) {
+      return `M ${x1} ${y1} L ${x2} ${y2}`;
+    }
+    const midY = Math.round(y1 + (y2 - y1) * 0.5);
+    return `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+  }
+
+  // 2) 合并上方阻塞卡片的水平区间，精准提取卡间居中纵向走廊与画布左右外廊
+  const sortedUpper = [...otherRects]
+    .filter((r) => r.y < y2 + targetRect.height && r.y + r.height > y1 + 6)
+    .sort((a, b) => a.x - b.x);
+  const mergedXIntervals: Array<{ readonly left: number; right: number }> = [];
+  for (const rect of sortedUpper) {
+    const last = mergedXIntervals.at(-1);
+    if (last === undefined || rect.x > last.right + 12) {
+      mergedXIntervals.push({ left: rect.x, right: rect.x + rect.width });
+    } else {
+      last.right = Math.max(last.right, rect.x + rect.width);
+    }
+  }
+
+  const laneShift = ((hubIndex % 3) - 1) * 6;
+  const candidates: number[] = [12, Math.max(80, canvasWidth - 16)];
+  for (let i = 0; i < mergedXIntervals.length; i += 1) {
+    const cur = mergedXIntervals[i]!;
+    const next = mergedXIntervals[i + 1];
+    if (i === 0 && cur.left >= 20) {
+      candidates.push(Math.max(10, Math.round(cur.left * 0.5)));
+    }
+    if (next !== undefined && next.left - cur.right >= 24) {
+      candidates.push(Math.round((cur.right + next.left) * 0.5) + laneShift);
+    }
+    if (next === undefined) {
+      candidates.push(Math.min(canvasWidth - 12, Math.round(cur.right + 22)));
+    }
+  }
+  const uniqueCandidates = [...new Set(candidates.map((c) => Math.round(c)))];
+
+  // 辅助：在目标顶边上方寻找既不穿卡又远离上下卡片边缘的水平走廊
+  const findClearCorridorAbove = (laneX: number, destX: number, destY: number): number | null => {
+    const minX = Math.min(laneX, destX);
+    const maxX = Math.max(laneX, destX);
+    const spanRects = otherRects.filter(
+      (r) => r.x < maxX + 8 && r.x + r.width > minX - 8 && r.y < destY && r.y + r.height > y1 + 6,
+    );
+    // 若水平跨度内仍有卡片底部伸入或紧贴目标顶边（如手动拖拽过近/局部重叠），顶边上方无安全走廊
+    if (spanRects.some((r) => r.y + r.height > destY - 8)) {
+      return null;
+    }
+    const blockingBottom = spanRects.reduce((maxB, r) => Math.max(maxB, r.y + r.height), y1 + 24);
+    if (destY - blockingBottom < 20) {
+      return null;
+    }
+    const preferred =
+      destY - blockingBottom >= 28
+        ? Math.round((blockingBottom + destY) * 0.5) + ((hubIndex % 2) * 8 - 4)
+        : Math.round((blockingBottom + destY) * 0.5);
+    const corridorY = Math.min(destY - 12, Math.max(blockingBottom + 10, preferred));
+    if (
+      !isVerticalBlocked(laneX, y1, corridorY) &&
+      !isHorizontalBlocked(corridorY, laneX, destX) &&
+      !isVerticalBlocked(destX, corridorY, destY)
+    ) {
+      return corridorY;
+    }
+    return null;
+  };
+
+  // 3) 优先走顶边进入（先中点、次偏置顶边锚点），并优先直落 Hub 下方的居中卡间走廊
+  const topAnchors = [
+    x2,
+    Math.round(targetRect.x + Math.min(36, targetRect.width * 0.25)),
+    Math.round(targetRect.x + Math.max(targetRect.width - 36, targetRect.width * 0.75)),
+  ].filter((ax) => !isPointInsideOther(ax, y2));
+
+  let chosenTopRoute: {
+    readonly laneX: number;
+    readonly corridorY: number;
+    readonly destX: number;
+  } | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const destX of topAnchors) {
+    for (const laneX of uniqueCandidates) {
+      const corridorY = findClearCorridorAbove(laneX, destX, y2);
+      if (corridorY === null) continue;
+      const outerHubPenalty = Math.abs(clampHubX(laneX) - laneX) > 2 ? 120 : 0;
+      const score = Math.abs(laneX - destX) + Math.abs(destX - x2) * 2 + outerHubPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        chosenTopRoute = { laneX, corridorY, destX };
+      }
+    }
+  }
+
+  if (chosenTopRoute !== null) {
+    const { laneX, corridorY, destX } = chosenTopRoute;
+    const x1 = clampHubX(laneX);
+    const r = 10;
+    const dirToTarget = destX >= laneX ? 1 : -1;
+    const horizDist = Math.abs(destX - laneX);
+    const cornerR = Math.min(r, Math.floor(horizDist / 2), Math.floor((y2 - corridorY) / 2));
+
+    if (Math.abs(x1 - laneX) <= 2) {
+      if (cornerR < 3) {
+        return `M ${laneX} ${y1} L ${laneX} ${corridorY} L ${destX} ${corridorY} L ${destX} ${y2}`;
+      }
+      return [
+        `M ${laneX} ${y1}`,
+        `L ${laneX} ${corridorY - cornerR}`,
+        `Q ${laneX} ${corridorY}, ${laneX + dirToTarget * cornerR} ${corridorY}`,
+        `L ${destX - dirToTarget * cornerR} ${corridorY}`,
+        `Q ${destX} ${corridorY}, ${destX} ${corridorY + cornerR}`,
+        `L ${destX} ${y2}`,
+      ].join(' ');
+    }
+
+    // 若走廊在 Hub 左/右外侧（如 x=12），先从 Hub 下方短折至外侧走廊再向下绕行
+    const topDropY = y1 + 14;
+    const dirToLane = laneX >= x1 ? 1 : -1;
+    const topR = Math.min(8, Math.floor(Math.abs(laneX - x1) / 2));
+    return [
+      `M ${x1} ${y1}`,
+      `L ${x1} ${topDropY - topR}`,
+      `Q ${x1} ${topDropY}, ${x1 + dirToLane * topR} ${topDropY}`,
+      `L ${laneX - dirToLane * topR} ${topDropY}`,
+      `Q ${laneX} ${topDropY}, ${laneX} ${topDropY + topR}`,
+      `L ${laneX} ${corridorY - cornerR}`,
+      `Q ${laneX} ${corridorY}, ${laneX + dirToTarget * cornerR} ${corridorY}`,
+      `L ${destX - dirToTarget * cornerR} ${corridorY}`,
+      `Q ${destX} ${corridorY}, ${destX} ${corridorY + cornerR}`,
+      `L ${destX} ${y2}`,
+    ].join(' ');
+  }
+
+  // 4) 兜底（手动拖拽贴近/重叠导致顶边被遮挡）：绕至未遮挡侧边进入，绝不把箭头落在他卡内部
+  const overlappingCards = otherRects.filter(
+    (r) =>
+      r.x < targetRect.x + targetRect.width &&
+      r.x + r.width > targetRect.x &&
+      r.y < targetRect.y + targetRect.height &&
+      r.y + r.height > targetRect.y - 8,
+  );
+  const lowestBlockerBottom = overlappingCards.reduce(
+    (maxB, r) => Math.max(maxB, r.y + r.height),
+    targetRect.y,
+  );
+  const candidateSideYs = [
+    Math.round(
+      Math.min(
+        targetRect.y + targetRect.height - 20,
+        Math.max(targetRect.y + 24, lowestBlockerBottom + 18),
+      ),
+    ),
+    Math.round(targetRect.y + targetRect.height - 20),
+    Math.round(targetRect.y + 24),
+  ];
+
+  const sideEntries: Array<{
+    readonly destX: number;
+    readonly destY: number;
+    readonly side: 'left' | 'right';
+  }> = [];
+  for (const sy of candidateSideYs) {
+    const leftEdgeX = Math.round(targetRect.x);
+    const rightEdgeX = Math.round(targetRect.x + targetRect.width);
+    if (!isPointInsideOther(leftEdgeX, sy)) {
+      sideEntries.push({ destX: leftEdgeX, destY: sy, side: 'left' });
+    }
+    if (!isPointInsideOther(rightEdgeX, sy)) {
+      sideEntries.push({ destX: rightEdgeX, destY: sy, side: 'right' });
+    }
+  }
+
+  let bestSideRoute: {
+    readonly laneX: number;
+    readonly destX: number;
+    readonly destY: number;
+  } | null = null;
+  let bestSideScore = Number.POSITIVE_INFINITY;
+  for (const entry of sideEntries) {
+    for (const laneX of uniqueCandidates) {
+      if (entry.side === 'left' && laneX > entry.destX - 14) continue;
+      if (entry.side === 'right' && laneX < entry.destX + 14) continue;
+      if (isVerticalBlocked(laneX, y1, entry.destY)) continue;
+      if (isHorizontalBlocked(entry.destY, laneX, entry.destX)) continue;
+      const outerHubPenalty = Math.abs(clampHubX(laneX) - laneX) > 2 ? 120 : 0;
+      const score = Math.abs(laneX - entry.destX) + outerHubPenalty;
+      if (score < bestSideScore) {
+        bestSideScore = score;
+        bestSideRoute = { laneX, destX: entry.destX, destY: entry.destY };
+      }
+    }
+  }
+
+  if (bestSideRoute !== null) {
+    const { laneX, destX, destY } = bestSideRoute;
+    const x1 = clampHubX(laneX);
+    const dirToTarget = destX >= laneX ? 1 : -1;
+    const cornerR = Math.min(
+      10,
+      Math.floor(Math.abs(destX - laneX) / 2),
+      Math.floor(Math.max(0, destY - y1) / 2),
+    );
+    if (Math.abs(x1 - laneX) <= 2) {
+      if (cornerR < 3) {
+        return `M ${laneX} ${y1} L ${laneX} ${destY} L ${destX} ${destY}`;
+      }
+      return [
+        `M ${laneX} ${y1}`,
+        `L ${laneX} ${destY - cornerR}`,
+        `Q ${laneX} ${destY}, ${laneX + dirToTarget * cornerR} ${destY}`,
+        `L ${destX} ${destY}`,
+      ].join(' ');
+    }
+    const topDropY = y1 + 14;
+    const dirToLane = laneX >= x1 ? 1 : -1;
+    const topR = Math.min(8, Math.floor(Math.abs(laneX - x1) / 2));
+    return [
+      `M ${x1} ${y1}`,
+      `L ${x1} ${topDropY - topR}`,
+      `Q ${x1} ${topDropY}, ${x1 + dirToLane * topR} ${topDropY}`,
+      `L ${laneX - dirToLane * topR} ${topDropY}`,
+      `Q ${laneX} ${topDropY}, ${laneX} ${topDropY + topR}`,
+      `L ${laneX} ${destY - cornerR}`,
+      `Q ${laneX} ${destY}, ${laneX + dirToTarget * cornerR} ${destY}`,
+      `L ${destX} ${destY}`,
+    ].join(' ');
+  }
+
+  // 5) 极端全重叠保底：沿画布外廊绕至卡片下方安全点接入
+  const outerLane = 12;
+  const x1 = clampHubX(outerLane);
+  const topDropY = y1 + 14;
+  const fallbackY = Math.max(y2 + 20, lowestBlockerBottom + 20);
+  return `M ${x1} ${y1} L ${x1} ${topDropY} L ${outerLane} ${topDropY} L ${outerLane} ${fallbackY} L ${Math.round(targetRect.x)} ${fallbackY}`;
+}
+
 function isEdgeBetweenBoardCards(
   fromPageId: string,
   link: PageOutgoingLink,
@@ -554,25 +841,25 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
     return out;
   }, [boardCards, boardPositions, defaultPositions]);
 
-  // ResizeObserver 监听白板卡片实际高度，确保连线始终锚定卡片真实边缘
+  // ResizeObserver 监听白板卡片实际高度，确保连线与自动排布始终锚定卡片真实边缘
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') {
       return;
     }
     const measureAll = (): void => {
-      const next: Record<string, { readonly width: number; readonly height: number }> = {};
-      let changed = false;
-      for (const [id, el] of cardElMap.current.entries()) {
-        const w = el.offsetWidth || DEFAULT_CARD_WIDTH;
-        const h = el.offsetHeight || DEFAULT_CARD_HEIGHT;
-        next[id] = { width: w, height: h };
-        if (cardSizes[id]?.width !== w || cardSizes[id]?.height !== h) {
-          changed = true;
+      setCardSizes((prev) => {
+        const next: Record<string, { readonly width: number; readonly height: number }> = {};
+        let changed = Object.keys(prev).length !== cardElMap.current.size;
+        for (const [id, el] of cardElMap.current.entries()) {
+          const w = el.offsetWidth || DEFAULT_CARD_WIDTH;
+          const h = el.offsetHeight || DEFAULT_CARD_HEIGHT;
+          next[id] = { width: w, height: h };
+          if (prev[id]?.width !== w || prev[id]?.height !== h) {
+            changed = true;
+          }
         }
-      }
-      if (changed) {
-        setCardSizes(next);
-      }
+        return changed ? next : prev;
+      });
     };
     const observer = new ResizeObserver(() => {
       measureAll();
@@ -587,7 +874,7 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
     return () => {
       observer.disconnect();
     };
-  }, [boardCards.length, outgoingByPageId, cardSizes]);
+  }, [boardCards.length, outgoingByPageId]);
 
   const cardRects = useMemo<Readonly<Record<string, BoardCardRect>>>(() => {
     const out: Record<string, BoardCardRect> = {};
@@ -910,14 +1197,12 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
 
   const handleTidyBoard = useCallback(() => {
     clearBoardPositions(siteStorageKey);
-    const tidy = computeDefaultBoardPositions(navPages, innerPages, cardSizes);
-    setBoardPositions(tidy);
-    writeBoardPositions(siteStorageKey, tidy);
+    setBoardPositions(null);
     setStatusNotice({
       tone: 'info',
       message: ft.boardTidied,
     });
-  }, [siteStorageKey, navPages, innerPages, cardSizes, ft.boardTidied, setBoardPositions]);
+  }, [siteStorageKey, ft.boardTidied, setBoardPositions]);
 
   const handleFitViewport = useCallback(() => {
     const vp = viewportRef.current;
@@ -1452,21 +1737,20 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
                   </marker>
                 </defs>
 
-                {hubPages.map((page) => {
+                {hubPages.map((page, hubIdx) => {
                   const rect = cardRects[page.id];
                   if (rect === undefined) return null;
-                  const x1 = Math.min(
-                    Math.max(rect.x + rect.width * 0.5, 80),
-                    canvasBounds.width - 80,
+                  const d = computeHubConnectorPath(
+                    page.id,
+                    rect,
+                    cardRects,
+                    canvasBounds.width,
+                    hubIdx,
                   );
-                  const y1 = 72;
-                  const x2 = rect.x + rect.width * 0.5;
-                  const y2 = rect.y;
-                  const midY = y1 + (y2 - y1) * 0.5;
                   return (
                     <path
                       className="psb-board-hub-edge"
-                      d={`M ${Math.round(x1)} ${y1} C ${Math.round(x1)} ${Math.round(midY)}, ${Math.round(x2)} ${Math.round(midY)}, ${Math.round(x2)} ${Math.round(y2)}`}
+                      d={d}
                       fill="none"
                       key={`hub-${page.id}`}
                       markerEnd="url(#psb-board-arrow-muted)"

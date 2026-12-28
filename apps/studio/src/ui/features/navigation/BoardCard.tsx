@@ -124,13 +124,16 @@ export function BoardCard({
   const canDelete = canOfferDeletePage(page);
 
   const slugText = page.kind === 'home' ? '/' : address !== '' ? `/${address}` : '—';
-  const statusTagText = isOrphan
-    ? bt.boardOrphanBadge
-    : isHome
-      ? bt.homeTag
-      : inNav
-        ? text.inNavigation
-        : bt.sectionInnerPages;
+  const isRoutineNavCard = inNav && !isHome && !isOrphan && !page.withdrawn;
+  const statusTagText = page.withdrawn
+    ? text.withdrawn
+    : isOrphan
+      ? bt.boardOrphanBadge
+      : isHome
+        ? bt.homeTag
+        : inNav
+          ? text.inNavigation
+          : bt.sectionInnerPages;
   const flowSummary = interpolate(ct.flowSummary, {
     incoming: incomingCount,
     outgoing: outgoing.length,
@@ -267,21 +270,24 @@ export function BoardCard({
       <div className="board-card-meta">
         <span className="board-card-slug" title={slugText}>
           {slugText}
-          {page.withdrawn ? ` · ${text.withdrawn}` : ''}
         </span>
-        <span
-          className={
-            isOrphan
-              ? 'board-orphan-note'
-              : isHome
-                ? 'board-meta-tag is-home'
-                : inNav
-                  ? 'board-meta-tag is-nav'
-                  : 'board-meta-tag'
-          }
-        >
-          {statusTagText}
-        </span>
+        {isRoutineNavCard ? (
+          <span className="psb-sr-only">{statusTagText}</span>
+        ) : (
+          <span
+            className={
+              page.withdrawn
+                ? 'board-meta-tag is-withdrawn'
+                : isOrphan
+                  ? 'board-orphan-note'
+                  : isHome
+                    ? 'board-meta-tag is-home'
+                    : 'board-meta-tag'
+            }
+          >
+            {statusTagText}
+          </span>
+        )}
       </div>
 
       <div className="board-card-body">

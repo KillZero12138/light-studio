@@ -34,6 +34,16 @@ export interface StyleSwapDialogProps {
   readonly onSwapped: () => void;
 }
 
+function formatSwapFamilyName(familyId: string, copy: TemplateLibraryCopy): string {
+  const known = copy.families[familyId]?.name;
+  if (known !== undefined && known.trim() !== '') return known;
+  return familyId
+    .split('-')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
 function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement {
   const {
     initialTier = 'theme-only',
@@ -244,7 +254,7 @@ function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement 
                       />
                       <span className="tl-family-pick-body">
                         <strong>
-                          {famCopy?.name ?? familyId}
+                          {formatSwapFamilyName(familyId, copy)}
                           {isCurrent ? ` · ${copy.sitesTab.currentStyleBadge}` : ''}
                         </strong>
                         {famCopy?.summary ? <span>{famCopy.summary}</span> : null}
@@ -289,7 +299,7 @@ function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement 
                 const desc = pickLocalizedText(starter.description, uiLang, {
                   sourceLocale: 'zh-CN',
                 });
-                const famName = copy.families[starter.styleFamilyId]?.name ?? starter.styleFamilyId;
+                const famName = formatSwapFamilyName(starter.styleFamilyId, copy);
                 return (
                   <div
                     key={starter.id}

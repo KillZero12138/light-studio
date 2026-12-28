@@ -4,11 +4,25 @@ import { pickText, useUiLanguage, type Locale } from '../../app/messages.js';
 import type { SiteView } from '../../data/types.js';
 import { blockText } from '../page-editor/block-editor-messages.js';
 
-const BLACK_GOLD_STYLE_LABEL: Readonly<Record<Locale, string>> = {
-  'zh-CN': '黑金',
-  'zh-TW': '黑金',
-  en: 'Black & Gold',
-  ja: 'ブラック＆ゴールド',
+const STYLE_FAMILY_LABELS: Readonly<Record<string, Readonly<Record<Locale, string>>>> = {
+  'swiss-editorial': {
+    'zh-CN': '瑞士杂志风',
+    'zh-TW': '瑞士雜誌風',
+    en: 'Swiss Editorial',
+    ja: 'スイス・エディトリアル',
+  },
+  'soft-minimal': {
+    'zh-CN': '柔和极简风',
+    'zh-TW': '柔和極簡風',
+    en: 'Soft Minimal',
+    ja: 'ソフト・ミニマル',
+  },
+  'black-gold': {
+    'zh-CN': '黑金',
+    'zh-TW': '黑金',
+    en: 'Black & Gold',
+    ja: 'ブラック＆ゴールド',
+  },
 };
 
 export function BlocksStyleCard(props: {
@@ -23,15 +37,18 @@ export function BlocksStyleCard(props: {
       ? props.schemaVersion === 1
       : props.site.styleFamily == null && props.site.preset !== undefined;
 
+  const familyId = props.site.styleFamily?.id;
+  const familyLabelMap = familyId !== undefined ? STYLE_FAMILY_LABELS[familyId] : undefined;
+  const displayStyleName =
+    familyLabelMap !== undefined
+      ? pickText(familyLabelMap, lang)
+      : (familyId ??
+        (isLegacyV1 ? (props.site.preset ?? text.unknown) : text.noDefaultStyleFamily));
+
   const body = (
     <>
       <div className="psb-style-family-card">
-        <p className="psb-style-family-value">
-          {props.site.styleFamily?.id === 'black-gold'
-            ? pickText(BLACK_GOLD_STYLE_LABEL, lang)
-            : (props.site.styleFamily?.id ??
-              (isLegacyV1 ? (props.site.preset ?? text.unknown) : text.noDefaultStyleFamily))}
-        </p>
+        <p className="psb-style-family-value">{displayStyleName}</p>
         <div className="psb-style-family-actions">
           <a className="psb-button psb-button--secondary psb-button--sm" href="#/pages">
             {text.openPages}

@@ -28,10 +28,10 @@
 :is(.topbar, .psb-topbar)
   .psb-board-top-left
   .btn.btn-sm.psb-board-exit-link[data-psb='board-exit-editor'] {
-  min-block-size: 34px;
-  height: 34px;
-  padding: 0 11px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  min-block-size: 32px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
   background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
   color: var(--psb-text);
@@ -106,8 +106,8 @@
   display: inline-flex;
   align-items: center;
   min-height: 28px;
-  padding: 0 12px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  padding: 0 10px;
+  border-radius: var(--psb-radius-xs, 4px);
   background: var(--psb-accent-dim);
   color: var(--psb-accent);
   font-size: var(--psb-text-note, 13px);
@@ -221,19 +221,19 @@
 
 :is(.psb-navigation-page, .ed-board-view) .board-toolbar {
   min-height: 52px;
-  padding: 8px 18px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--psb-line-soft);
   background: var(--psb-surface);
-  gap: 10px;
+  gap: 8px;
 }
 
 :is(.psb-navigation-page, .ed-board-view)
   .board-toolbar
   .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost),
 :is(.psb-navigation-page, .ed-board-view) .board-toolbar .btn-with-icon:not(.btn-primary) {
-  min-block-size: 34px;
+  min-block-size: 32px;
   padding: 0 12px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
   background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
   color: var(--psb-text);
@@ -289,28 +289,29 @@
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-toolbar .btn-primary {
-  min-block-size: 34px;
+  min-block-size: 32px;
   padding: 0 16px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
   font-size: 13.5px;
   font-weight: 500;
   gap: 6px;
+  box-shadow: none;
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-toolbar .tb-sep {
   background: var(--psb-line-soft);
-  block-size: 18px;
+  block-size: 16px;
 }
 
 .board-orphan-summary {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-height: 32px;
-  padding: 0 13px;
+  padding: 0 12px;
   border: 1px solid transparent;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: transparent;
   color: var(--psb-text-muted);
   font-family: inherit;
@@ -378,9 +379,9 @@ button.board-orphan-summary.is-warn:focus-visible {
 
 .board-toolbar .board-zoom-group .icon-btn,
 .board-zoom-group .icon-btn {
-  min-inline-size: 30px;
-  min-block-size: 30px;
-  border-radius: var(--psb-radius-pill, 9999px);
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  border-radius: var(--psb-radius-sm, 6px);
   border: 0;
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text-muted);
@@ -399,10 +400,10 @@ button.board-orphan-summary.is-warn:focus-visible {
 .board-zoom-group .board-zoom-readout,
 .board-zoom-readout {
   min-width: 48px;
-  height: 30px;
+  height: 28px;
   padding: 0 8px;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text);
   box-shadow: none;
@@ -478,22 +479,21 @@ button.board-orphan-summary.is-warn:focus-visible {
   margin: 0;
 }
 
-/* ---------------- 顶部导航 Hub（18px 无框柔弧浮岛） ---------------- */
+/* ---------------- 顶部导航 Hub（10px 克制发丝线面板，零静态投影） ---------------- */
 
 :is(.psb-navigation-page, .ed-board-view) .board-nav-hub {
-  height: 58px;
-  border: 0;
-  border-radius: 18px;
+  height: 56px;
+  border: 1px solid var(--psb-line-card);
+  border-radius: var(--psb-radius-lg, 10px);
   background: var(--psb-surface);
-  box-shadow: var(--psb-shadow-card);
-  padding: 0 18px;
+  box-shadow: none;
+  padding: 0 16px;
 }
 
 :root[data-theme='light'] :is(.psb-navigation-page, .ed-board-view) .board-nav-hub {
   background: var(--psb-bg, #ffffff);
-  box-shadow:
-    0 6px 24px rgb(15 23 42 / 7%),
-    0 1px 3px rgb(15 23 42 / 5%);
+  border-color: var(--psb-line-card);
+  box-shadow: none;
 }
 
 .board-nav-hub-title {
@@ -507,11 +507,11 @@ button.board-orphan-summary.is-warn:focus-visible {
 :is(.psb-navigation-page, .ed-board-view) .board-nav-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 32px;
-  padding: 0 9px;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 8px;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text);
   font-size: 13.5px;
@@ -526,7 +526,7 @@ button.board-orphan-summary.is-warn:focus-visible {
 @media (hover: hover) and (pointer: fine) {
   :is(.psb-navigation-page, .ed-board-view) .board-nav-chip:hover {
     background: var(--psb-action-hover-bg, var(--psb-hover-subtle));
-    color: var(--psb-accent);
+    color: var(--psb-text);
   }
 }
 
@@ -539,12 +539,12 @@ button.board-orphan-summary.is-warn:focus-visible {
   .board-nav-hub
   .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
   min-block-size: 32px;
-  padding: 0 11px;
-  border-radius: var(--psb-radius-pill, 9999px);
-  border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
-  background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
-  color: var(--psb-accent);
-  font-size: 13.5px;
+  padding: 0 12px;
+  border-radius: var(--psb-radius-sm, 6px);
+  border: 1px solid var(--psb-btn-outline-border, var(--psb-line-strong));
+  background: var(--psb-btn-outline-bg, transparent);
+  color: var(--psb-text-muted);
+  font-size: 13px;
   font-weight: 500;
   box-shadow: none;
   transition:
@@ -557,9 +557,9 @@ button.board-orphan-summary.is-warn:focus-visible {
   :is(.psb-navigation-page, .ed-board-view)
   .board-nav-hub
   .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
-  border: 1px solid var(--psb-btn-outline-border, rgb(15 23 42 / 13%));
-  background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2.5%));
-  color: var(--psb-accent);
+  border: 1px solid var(--psb-btn-outline-border, rgb(15 23 42 / 14%));
+  background: var(--psb-btn-outline-bg, transparent);
+  color: var(--psb-text-muted);
   box-shadow: none;
 }
 
@@ -567,57 +567,52 @@ button.board-orphan-summary.is-warn:focus-visible {
   :is(.psb-navigation-page, .ed-board-view)
     .board-nav-hub
     .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost):hover:not(:disabled) {
-    background: var(--psb-btn-outline-hover-bg, rgb(255 255 255 / 9%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(255 255 255 / 20%));
-    color: var(--psb-accent-hover);
+    background: var(--psb-btn-outline-hover-bg, var(--psb-hover-subtle));
+    border-color: var(--psb-btn-outline-hover-border, var(--psb-line-strong));
+    color: var(--psb-text);
   }
 
   :root[data-theme='light']
     :is(.psb-navigation-page, .ed-board-view)
     .board-nav-hub
     .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost):hover:not(:disabled) {
-    background: var(--psb-btn-outline-hover-bg, rgb(15 23 42 / 6%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(15 23 42 / 22%));
-    color: var(--psb-accent-hover);
+    background: var(--psb-btn-outline-hover-bg, rgb(15 23 42 / 5%));
+    border-color: var(--psb-btn-outline-hover-border, rgb(15 23 42 / 24%));
+    color: var(--psb-text);
   }
 }
 
 .board-home-glyph {
-  color: var(--psb-accent);
+  color: var(--psb-text-muted);
   font-size: 12px;
   line-height: 1;
 }
 
-/* ---------------- 动线白板节点卡片（border: 0，18px 柔弧圆角，环境阴影，15px 标题） ---------------- */
+/* ---------------- 动线白板节点卡片（10px 克制发丝线分层，零静态阴影与光晕） ---------------- */
 
 :is(.psb-navigation-page, .ed-board-view) .board-card {
-  border: 0;
-  border-radius: 18px;
+  border: 1px solid var(--psb-line-card);
+  border-radius: var(--psb-radius-lg, 10px);
   background: var(--psb-surface);
-  box-shadow:
-    var(--psb-shadow-card),
-    inset 0 1px 0 rgb(255 255 255 / 5%);
+  box-shadow: none;
   transition:
-    box-shadow var(--psb-motion-fast) var(--psb-ease-out, var(--psb-ease)),
-    transform var(--psb-motion-fast) var(--psb-ease-out, var(--psb-ease));
+    border-color var(--psb-motion-fast) var(--psb-ease-out, var(--psb-ease)),
+    background-color var(--psb-motion-fast) var(--psb-ease-out, var(--psb-ease));
 }
 
 :root[data-theme='light'] :is(.psb-navigation-page, .ed-board-view) .board-card {
   background: var(--psb-bg, #ffffff);
-  box-shadow:
-    0 6px 24px rgb(15 23 42 / 8%),
-    0 1px 3px rgb(15 23 42 / 5%);
+  border-color: var(--psb-line-card);
+  box-shadow: none;
 }
 
-/* 首页卡片顶部 2px 工具蓝强调条 */
 :is(.psb-navigation-page, .ed-board-view) .board-card.is-home {
-  border-top: 2px solid var(--psb-accent);
+  border-color: var(--psb-line-strong);
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-card.is-orphan {
-  box-shadow:
-    0 0 0 1.5px var(--psb-warning),
-    var(--psb-shadow-card);
+  border-color: var(--psb-warning);
+  box-shadow: none;
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-card.is-withdrawn {
@@ -626,37 +621,33 @@ button.board-orphan-summary.is-warn:focus-visible {
 
 :is(.psb-navigation-page, .ed-board-view) .board-card.is-connect-source,
 :is(.psb-navigation-page, .ed-board-view) .board-card.is-link-target {
-  box-shadow:
-    0 0 0 2px var(--psb-accent),
-    0 0 0 6px var(--psb-accent-dim),
-    var(--psb-shadow-card);
+  border: 2px solid var(--psb-accent);
+  box-shadow: none;
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-card.is-orphan-focus {
-  box-shadow:
-    0 0 0 2px var(--psb-warning),
-    0 0 0 6px var(--psb-warning-dim),
-    var(--psb-shadow-card);
+  border: 2px solid var(--psb-warning);
+  box-shadow: none;
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-card-head {
-  padding: 14px 14px 6px;
+  padding: 12px 12px 4px;
   background: transparent;
   border-bottom: 0;
-  border-radius: 18px 18px 0 0;
+  border-radius: var(--psb-radius-lg, 10px) var(--psb-radius-lg, 10px) 0 0;
 }
 
 .board-card-head-left {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
 }
 
 .board-home-icon {
   display: inline-flex;
   align-items: center;
-  color: var(--psb-accent);
+  color: var(--psb-text-muted);
   flex-shrink: 0;
 }
 
@@ -664,16 +655,16 @@ button.board-orphan-summary.is-warn:focus-visible {
   font-size: 15px;
   font-weight: 600;
   color: var(--psb-text);
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
 }
 
 .board-card-more-btn,
 :is(.psb-navigation-page, .ed-board-view) .board-card-more-btn {
   flex-shrink: 0;
-  min-inline-size: 30px;
-  min-block-size: 30px;
+  min-inline-size: 28px;
+  min-block-size: 28px;
   border: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
+  border-radius: var(--psb-radius-sm, 6px);
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text-muted);
   box-shadow: none;
@@ -692,7 +683,7 @@ button.board-orphan-summary.is-warn:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 14px 6px;
+  padding: 2px 12px 8px;
   font-size: var(--psb-text-note, 13px);
 }
 
@@ -709,40 +700,49 @@ button.board-orphan-summary.is-warn:focus-visible {
 .board-meta-tag {
   flex-shrink: 0;
   color: var(--psb-text-subtle);
-  font-size: var(--psb-text-note, 13px);
+  font-size: 12px;
 }
 
-.board-meta-tag.is-home,
-.board-meta-tag.is-nav {
-  color: var(--psb-accent);
+.board-meta-tag.is-home {
+  color: var(--psb-text-muted);
+  font-weight: 500;
+}
+
+.board-meta-tag.is-withdrawn {
+  color: var(--psb-warning);
   font-weight: 500;
 }
 
 .board-orphan-note {
   flex-shrink: 0;
   color: var(--psb-warning);
-  font-size: var(--psb-text-note, 13px);
+  font-size: 12px;
   font-weight: 600;
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-card-body {
-  padding: 6px 14px 10px;
-  gap: 7px;
+  padding: 4px 12px 8px;
+  gap: 0;
 }
 
 .board-card-empty {
   margin: 0;
-  padding: 4px 2px;
+  padding: 4px 0;
   font-size: var(--psb-text-note, 13px);
   color: var(--psb-text-subtle);
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-blk-row {
-  padding: 7px 10px;
+  padding: 8px 0;
   border: 0;
-  border-radius: 10px;
-  background: var(--psb-bg-rail);
+  border-top: 1px solid var(--psb-line-soft);
+  border-radius: 0;
+  background: transparent;
   font-size: var(--psb-text-note, 13px);
+}
+
+:is(.psb-navigation-page, .ed-board-view) .board-blk-row:first-child {
+  border-top: 0;
 }
 
 .board-blk-source {
@@ -755,8 +755,9 @@ button.board-orphan-summary.is-warn:focus-visible {
 
 :is(.psb-navigation-page, .ed-board-view) .board-blk-row.is-non-page {
   justify-content: flex-start;
-  background: var(--psb-bg-rail);
+  background: transparent;
   border: 0;
+  border-top: 1px solid var(--psb-line-soft);
 }
 
 .board-add-dot-row {
@@ -764,7 +765,8 @@ button.board-orphan-summary.is-warn:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 6px;
+  padding: 8px 0 4px;
+  border-top: 1px solid var(--psb-line-soft);
   font-size: var(--psb-text-note, 13px);
   color: var(--psb-text-subtle);
 }
@@ -774,7 +776,7 @@ button.board-orphan-summary.is-warn:focus-visible {
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-card-foot {
-  padding: 10px 14px 13px;
+  padding: 8px 12px 12px;
   border-top: 1px solid var(--psb-line-soft);
   gap: 8px;
 }
@@ -789,15 +791,15 @@ button.board-orphan-summary.is-warn:focus-visible {
 :is(.psb-navigation-page, .ed-board-view)
   .board-card-foot
   .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
-  min-block-size: 32px;
-  padding: 0 11px;
-  border-radius: var(--psb-radius-pill, 9999px);
-  border: 1px solid var(--psb-btn-outline-border, rgb(255 255 255 / 12%));
-  background: var(--psb-btn-outline-bg, rgb(255 255 255 / 4.5%));
-  color: var(--psb-accent);
-  font-size: 13.5px;
+  min-block-size: 28px;
+  padding: 0 8px;
+  border-radius: var(--psb-radius-sm, 6px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--psb-text-muted);
+  font-size: 13px;
   font-weight: 500;
-  gap: 5px;
+  gap: 4px;
   text-decoration: none;
   margin-left: auto;
   box-shadow: none;
@@ -813,14 +815,16 @@ button.board-orphan-summary.is-warn:focus-visible {
   :is(.psb-navigation-page, .ed-board-view)
   .board-card-foot
   .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost) {
-  border: 1px solid var(--psb-btn-outline-border, rgb(15 23 42 / 13%));
-  background: var(--psb-btn-outline-bg, rgb(15 23 42 / 2.5%));
-  color: var(--psb-accent);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--psb-text-muted);
   box-shadow: none;
 }
 
 :is(.psb-navigation-page, .ed-board-view) .board-card-foot [data-psb='board-put-in-nav'] {
   margin-left: 0;
+  border-color: var(--psb-line-strong);
+  color: var(--psb-text);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -828,9 +832,9 @@ button.board-orphan-summary.is-warn:focus-visible {
   :is(.psb-navigation-page, .ed-board-view)
     .board-card-foot
     .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost):hover:not(:disabled) {
-    background: var(--psb-btn-outline-hover-bg, rgb(255 255 255 / 9%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(255 255 255 / 20%));
-    color: var(--psb-accent-hover);
+    background: var(--psb-action-hover-bg, var(--psb-hover-subtle));
+    border-color: transparent;
+    color: var(--psb-accent);
   }
 
   :root[data-theme='light'] :is(.psb-navigation-page, .ed-board-view) .board-card-edit-btn:hover,
@@ -838,9 +842,9 @@ button.board-orphan-summary.is-warn:focus-visible {
     :is(.psb-navigation-page, .ed-board-view)
     .board-card-foot
     .btn:not(.btn-primary):not(.btn-danger):not(.btn-ghost):hover:not(:disabled) {
-    background: var(--psb-btn-outline-hover-bg, rgb(15 23 42 / 6%));
-    border-color: var(--psb-btn-outline-hover-border, rgb(15 23 42 / 22%));
-    color: var(--psb-accent-hover);
+    background: var(--psb-action-hover-bg, var(--psb-hover-subtle));
+    border-color: transparent;
+    color: var(--psb-accent);
   }
 }
 
@@ -863,8 +867,8 @@ button.board-orphan-summary.is-warn:focus-visible {
   width: 22px;
   height: 22px;
   padding: 0;
-  border-radius: var(--psb-radius-pill, 9999px);
-  border: 1.5px solid var(--psb-accent);
+  border-radius: var(--psb-radius-sm, 6px);
+  border: 1px solid var(--psb-accent);
   background: var(--psb-surface-raised);
   color: var(--psb-accent);
   font-size: 13px;
@@ -903,11 +907,11 @@ button.board-orphan-summary.is-warn:focus-visible {
 /* ---------------- 空态与 Liquid Glass 导航菜单抽屉项 ---------------- */
 
 .psb-board-empty {
-  margin: 28px;
-  padding: 44px 24px;
+  margin: 24px;
+  padding: 40px 24px;
   text-align: center;
-  border: 0;
-  border-radius: 18px;
+  border: 1px solid var(--psb-line-soft);
+  border-radius: var(--psb-radius-lg, 10px);
   background: var(--psb-surface);
   color: var(--psb-text-muted);
   font-size: var(--psb-text-body, 15px);
@@ -923,33 +927,30 @@ button.board-orphan-summary.is-warn:focus-visible {
 .psb-board-nav-drawer-list {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-/* Liquid Glass .psb-side-dialog 内的菜单条：border: 0，14px 圆角，柔和通透色阶带（显式压过 prototype-theme.css 同名规则） */
 .psb-board-nav-drawer-item,
 .psb-side-dialog .psb-board-nav-drawer-item {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 16px;
-  border: 0;
-  border-radius: 14px;
-  background: rgb(255 255 255 / 7%);
+  gap: 8px;
+  padding: 12px 16px;
+  border: 1px solid var(--psb-line-soft);
+  border-radius: var(--psb-radius-md, 8px);
+  background: rgb(255 255 255 / 5%);
 }
 
 :root[data-theme='light'] .psb-board-nav-drawer-item,
 :root[data-theme='light'] .psb-side-dialog .psb-board-nav-drawer-item,
 .psb-dialog-portal[data-theme='light'] .psb-board-nav-drawer-item,
 .psb-dialog-portal[data-theme='light'] .psb-side-dialog .psb-board-nav-drawer-item {
-  background: rgb(255 255 255 / 88%);
-  border: 0;
-  box-shadow:
-    0 2px 10px rgb(15 23 42 / 5%),
-    0 1px 2px rgb(15 23 42 / 3%);
+  background: var(--psb-bg, #ffffff);
+  border: 1px solid var(--psb-line-card);
+  box-shadow: none;
 }
 
 .psb-board-nav-drawer-head {
@@ -978,8 +979,8 @@ button.board-orphan-summary.is-warn:focus-visible {
 .psb-dialog-portal[data-theme='light'] .psb-side-dialog .psb-board-nav-drawer-head .psb-button {
   min-height: 28px;
   height: 28px;
-  padding: 0 7px;
-  border-radius: 6px;
+  padding: 0 8px;
+  border-radius: var(--psb-radius-sm, 6px);
   border: 0;
   background: var(--psb-action-bg, transparent);
   color: var(--psb-text-muted);
@@ -1064,10 +1065,10 @@ button.board-orphan-summary.is-warn:focus-visible {
 .psb-dialog-portal[data-theme='light'] .psb-side-dialog .psb-board-nav-drawer-item .psb-input,
 .psb-dialog-portal[data-theme='light'] .psb-side-dialog .psb-board-dialog-body .psb-input,
 .psb-dialog-portal[data-theme='light'] .psb-side-dialog .psb-board-dialog-body .psb-select {
-  min-height: 38px;
-  height: 38px;
-  padding: 0 14px;
-  border-radius: var(--psb-radius-md, 12px);
+  min-height: 36px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--psb-radius-md, 8px);
   border: 1px solid transparent;
   background-color: var(--psb-input-bg, #1e232d);
   color: var(--psb-text);
