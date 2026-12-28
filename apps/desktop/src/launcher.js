@@ -30,18 +30,18 @@
       openSiteDir: '打开站点目录',
       restoreFromBackup: '从备份包恢复 (.tar.gz)',
       licenseNote: 'Light Studio（光影工坊） · GNU AGPL-3.0 开源软件',
-      step1Badge: '第 1 步',
+      step1Badge: '01',
       step1Heading: '选择网站起步搭配',
-      step1Hint: '6 套官方版式随时可在工作台切换，已有照片和文字不会丢失',
+      step1Hint: '随时可在工作台切换，不丢照片与文字',
       starterSelectAria: '起步搭配',
       recommendedSuffix: '（默认推荐）',
       recommendedBadge: '推荐',
       previewLink: '结构与风格预览',
-      step2Badge: '第 2 步',
+      step2Badge: '02',
       step2Heading: '站点信息与本地目录',
-      step2Hint: '所有照片与页面都只保存在你电脑选定的文件夹里',
+      step2Hint: '文件仅保存在本机目录',
       siteNameLabel: '网站名称',
-      requiredTag: '必填',
+      requiredTag: '*',
       siteNameDefault: '光影纪事',
       siteNamePlaceholder: '例如：光影纪事、林晚摄影作品集',
       siteNameEmptyErr: '请填写网站名称，不能留空（不会直接用文件夹名替代）。',
@@ -52,7 +52,7 @@
       bilingualLabel: '+ English',
       bilingualTitle: '同时启用英文版本',
       dirLabel: '项目存放位置',
-      dirPlaceholder: '尚未选择存放文件夹（可现在选好，或点击下方「新建站点并打开」时再选）',
+      dirPlaceholder: '尚未选择文件夹（创建时也可再选）',
       clearDir: '清除重选',
       pickDir: '选择空文件夹',
       openExistingDir: '打开该已有站点',
@@ -108,24 +108,24 @@
       previewApply: '改用这套搭配',
       previewApplied: '当前已选用',
       restoreDialogTitle: '从备份包恢复站点',
-      restoreDialogSub: '把之前导出的 .tar.gz / .tgz 备份包解包到空文件夹并自动补齐历史记录',
+      restoreDialogSub: '将 .tar.gz / .tgz 备份解包到空文件夹并还原历史',
       closeRestoreAria: '关闭恢复对话框',
       restoreStep1Label: '1. 选择备份包文件',
       restoreArchivePlaceholder: '尚未选择 .tar.gz 或 .tgz 备份包',
       restorePickArchive: '选择备份包',
       restoreStep2Label: '2. 恢复到哪个空文件夹',
-      restoreDirPlaceholder: '尚未选择目标空文件夹（点右侧先选好，或开始恢复时挑选）',
+      restoreDirPlaceholder: '尚未选择空文件夹',
       restoreDirMissingOk: '目标文件夹尚未创建，恢复时会自动新建并解包站点。',
       restoreDirEmptyOk: '目标文件夹为空，可以安全解包恢复。',
       restoreDirExistingWarn: '该文件夹里已经有摄影站点，请另选空文件夹以免覆盖。',
       restoreDirNonEmptyDanger: '所选目标不是空文件夹，请换一个空文件夹。',
       restoreSubmitIdle: '开始恢复并打开站点',
       restoreSubmitBusy: '正在校验与解包恢复…',
-      bridgeNotReady: '桌面通道尚未就绪。',
+      bridgeNotReady: '桌面通道尚未就绪',
       canceledNote: '已取消，可以继续选择。',
-      createFailedFallback: '新建站点失败。',
-      openFailedFallback: '打开站点失败。',
-      restoreFailedFallback: '从备份包恢复失败。',
+      createFailedFallback: '新建站点失败',
+      openFailedFallback: '打开站点失败',
+      restoreFailedFallback: '从备份包恢复失败',
       listSep: '、',
       templates: {
         'swiss-editorial-portfolio': {
@@ -195,18 +195,18 @@
       openSiteDir: '開啟網站資料夾',
       restoreFromBackup: '從備份包還原 (.tar.gz)',
       licenseNote: 'Light Studio（光影工坊） · GNU AGPL-3.0 開源軟體',
-      step1Badge: '第 1 步',
+      step1Badge: '01',
       step1Heading: '選擇網站起步搭配',
-      step1Hint: '6 套官方版式隨時可在工作台切換，已有照片與文字不會遺失',
+      step1Hint: '隨時可在工作台切換，不遺失照片與文字',
       starterSelectAria: '起步搭配',
       recommendedSuffix: '（預設推薦）',
       recommendedBadge: '推薦',
       previewLink: '結構與風格預覽',
-      step2Badge: '第 2 步',
+      step2Badge: '02',
       step2Heading: '網站資訊與本機資料夾',
-      step2Hint: '所有照片與頁面都只儲存在你電腦選定的資料夾裡',
+      step2Hint: '檔案僅儲存在本機資料夾',
       siteNameLabel: '網站名稱',
-      requiredTag: '必填',
+      requiredTag: '*',
       siteNameDefault: '光影紀事',
       siteNamePlaceholder: '例如：光影紀事、林晚攝影作品集',
       siteNameEmptyErr: '請填寫網站名稱，不能留空（不會直接用資料夾名稱替代）。',
@@ -217,7 +217,7 @@
       bilingualLabel: '+ English',
       bilingualTitle: '同時啟用英文版本',
       dirLabel: '專案存放位置',
-      dirPlaceholder: '尚未選擇存放資料夾（可現在選好，或點擊下方「新建網站並開啟」時再選）',
+      dirPlaceholder: '尚未選擇資料夾（建立時也可再選）',
       clearDir: '清除重選',
       pickDir: '選擇空資料夾',
       openExistingDir: '開啟該已有網站',
@@ -273,24 +273,24 @@
       previewApply: '改用這套搭配',
       previewApplied: '目前已選用',
       restoreDialogTitle: '從備份包還原網站',
-      restoreDialogSub: '把先前匯出的 .tar.gz / .tgz 備份包解壓縮到空資料夾並自動補齊歷史紀錄',
+      restoreDialogSub: '將 .tar.gz / .tgz 備份解壓至空資料夾並還原歷史',
       closeRestoreAria: '關閉還原對話框',
       restoreStep1Label: '1. 選擇備份包檔案',
       restoreArchivePlaceholder: '尚未選擇 .tar.gz 或 .tgz 備份包',
       restorePickArchive: '選擇備份包',
       restoreStep2Label: '2. 還原到哪個空資料夾',
-      restoreDirPlaceholder: '尚未選擇目標空資料夾（點右側先選好，或開始還原時挑選）',
+      restoreDirPlaceholder: '尚未選擇空資料夾',
       restoreDirMissingOk: '目標資料夾尚未建立，還原時會自動新增並解包網站。',
       restoreDirEmptyOk: '目標資料夾為空，可以安全解包還原。',
       restoreDirExistingWarn: '該資料夾裡已經有攝影網站，請另選空資料夾以免覆蓋。',
       restoreDirNonEmptyDanger: '所選目標不是空資料夾，請換一個空資料夾。',
       restoreSubmitIdle: '開始還原並開啟網站',
       restoreSubmitBusy: '正在校驗與解包還原…',
-      bridgeNotReady: '桌面通道尚未就緒。',
-      canceledNote: '已取消，可以繼續選擇。',
-      createFailedFallback: '新建網站失敗。',
-      openFailedFallback: '開啟網站失敗。',
-      restoreFailedFallback: '從備份包還原失敗。',
+      bridgeNotReady: '桌面通道尚未就緒',
+      canceledNote: '已取消，可繼續選擇',
+      createFailedFallback: '新建網站失敗',
+      openFailedFallback: '開啟網站失敗',
+      restoreFailedFallback: '從備份包還原失敗',
       listSep: '、',
       templates: {
         'swiss-editorial-portfolio': {
@@ -360,18 +360,18 @@
       openSiteDir: 'Open Site Folder',
       restoreFromBackup: 'Restore from Backup (.tar.gz)',
       licenseNote: 'Light Studio · GNU AGPL-3.0 Open Source',
-      step1Badge: 'Step 1',
+      step1Badge: '01',
       step1Heading: 'Choose a Starter Kit',
-      step1Hint: 'Switch among all 6 official kits anytime in Studio without losing photos or copy',
+      step1Hint: 'Switch kits anytime without losing photos or copy',
       starterSelectAria: 'Starter kit',
       recommendedSuffix: ' (Recommended)',
       recommendedBadge: 'Recommended',
       previewLink: 'Structure & Style Preview',
-      step2Badge: 'Step 2',
+      step2Badge: '02',
       step2Heading: 'Site Details & Local Folder',
-      step2Hint: 'All photos and pages stay strictly inside the local folder you choose',
+      step2Hint: 'Stored locally on your computer',
       siteNameLabel: 'Site name',
-      requiredTag: 'Required',
+      requiredTag: '*',
       siteNameDefault: 'Light & Frame',
       siteNamePlaceholder: 'e.g. Light & Frame, Alex Lin Portfolio',
       siteNameEmptyErr: 'Please enter a site name (it will not fall back to the folder name).',
@@ -383,8 +383,7 @@
       bilingualLabel: '+ English',
       bilingualTitle: 'Also enable an English version of the site',
       dirLabel: 'Project folder',
-      dirPlaceholder:
-        'No folder selected yet (pick one now, or pick when clicking Create & Open below)',
+      dirPlaceholder: 'No folder selected (or choose on create)',
       clearDir: 'Clear',
       pickDir: 'Choose Empty Folder',
       openExistingDir: 'Open Existing Site',
@@ -443,25 +442,24 @@
       previewApply: 'Use This Kit',
       previewApplied: 'Currently Selected',
       restoreDialogTitle: 'Restore Site from Backup',
-      restoreDialogSub:
-        'Extract a .tar.gz / .tgz backup archive into an empty folder and restore version history',
+      restoreDialogSub: 'Extract a .tar.gz / .tgz backup into an empty folder',
       closeRestoreAria: 'Close restore dialog',
       restoreStep1Label: '1. Choose backup archive',
       restoreArchivePlaceholder: 'No .tar.gz or .tgz backup archive selected',
       restorePickArchive: 'Choose Archive',
       restoreStep2Label: '2. Target empty folder',
-      restoreDirPlaceholder: 'No target folder selected (pick one now or on restore)',
+      restoreDirPlaceholder: 'No empty folder selected',
       restoreDirMissingOk: 'Target folder does not exist yet; it will be created during restore.',
       restoreDirEmptyOk: 'Target folder is empty and ready for safe restore.',
       restoreDirExistingWarn: 'This folder already contains a site. Choose another empty folder.',
       restoreDirNonEmptyDanger: 'Target folder is not empty. Choose an empty folder.',
       restoreSubmitIdle: 'Restore & Open Site',
       restoreSubmitBusy: 'Validating & extracting backup…',
-      bridgeNotReady: 'Desktop bridge is not ready yet.',
-      canceledNote: 'Canceled. You can keep editing or choose another folder.',
-      createFailedFallback: 'Failed to create site.',
-      openFailedFallback: 'Failed to open site.',
-      restoreFailedFallback: 'Failed to restore from backup archive.',
+      bridgeNotReady: 'Desktop bridge is not ready yet',
+      canceledNote: 'Canceled — keep editing or pick another folder',
+      createFailedFallback: 'Failed to create site',
+      openFailedFallback: 'Failed to open site',
+      restoreFailedFallback: 'Failed to restore from backup archive',
       listSep: ', ',
       templates: {
         'swiss-editorial-portfolio': {
@@ -531,18 +529,18 @@
       openSiteDir: 'サイトフォルダーを開く',
       restoreFromBackup: 'バックアップから復元 (.tar.gz)',
       licenseNote: 'Light Studio · GNU AGPL-3.0 オープンソース',
-      step1Badge: 'ステップ 1',
+      step1Badge: '01',
       step1Heading: 'スターターテンプレートを選択',
-      step1Hint: '6 つの公式デザインは作業中でも写真や文章を保ったまま切り替えられます',
+      step1Hint: '作業中でも写真や文章を保ったまま切替可能',
       starterSelectAria: 'スターターテンプレート',
       recommendedSuffix: '（おすすめ）',
       recommendedBadge: 'おすすめ',
       previewLink: '構成とスタイルを見る',
-      step2Badge: 'ステップ 2',
+      step2Badge: '02',
       step2Heading: 'サイト情報と保存フォルダー',
-      step2Hint: 'すべての写真とページは選択したローカルフォルダー内に保存されます',
+      step2Hint: 'ローカルフォルダーのみに保存',
       siteNameLabel: 'サイト名',
-      requiredTag: '必須',
+      requiredTag: '*',
       siteNameDefault: '光と影のノート',
       siteNamePlaceholder: '例：光と影のノート、林蓮写真集',
       siteNameEmptyErr: 'サイト名を入力してください（フォルダー名で自動代用されません）。',
@@ -553,8 +551,7 @@
       bilingualLabel: '+ English',
       bilingualTitle: '英語版も同時に有効化する',
       dirLabel: 'プロジェクト保存先',
-      dirPlaceholder:
-        '保存先フォルダーが未選択です（今選ぶか、下の「サイトを作成して開く」時に選択できます）',
+      dirPlaceholder: '未選択（作成時に選択も可）',
       clearDir: 'クリア',
       pickDir: '空のフォルダーを選択',
       openExistingDir: 'この既存サイトを開く',
@@ -612,13 +609,13 @@
       previewApply: 'このテンプレートを使う',
       previewApplied: '現在選択中',
       restoreDialogTitle: 'バックアップからサイトを復元',
-      restoreDialogSub: '.tar.gz / .tgz バックアップを空フォルダーに展開し、履歴を自動復元します',
+      restoreDialogSub: '.tar.gz / .tgz バックアップを空フォルダーへ復元',
       closeRestoreAria: '復元ダイアログを閉じる',
       restoreStep1Label: '1. バックアップファイルを選択',
       restoreArchivePlaceholder: '.tar.gz または .tgz バックアップが未選択です',
       restorePickArchive: 'バックアップを選択',
       restoreStep2Label: '2. 復元先の空フォルダー',
-      restoreDirPlaceholder: '復元先フォルダーが未選択です（右のボタンから選択してください）',
+      restoreDirPlaceholder: '復元先フォルダー未選択',
       restoreDirMissingOk: 'フォルダーはまだありません。復元時に自動作成して展開します。',
       restoreDirEmptyOk: '空のフォルダーです。安全に復元できます。',
       restoreDirExistingWarn:
@@ -627,11 +624,11 @@
         '選択したフォルダーは空ではありません。空のフォルダーを選択してください。',
       restoreSubmitIdle: '復元してサイトを開く',
       restoreSubmitBusy: '検証と展開を実行中…',
-      bridgeNotReady: 'デスクトップブリッジがまだ準備できていません。',
-      canceledNote: 'キャンセルしました。引き続き選択できます。',
-      createFailedFallback: 'サイトの作成に失敗しました。',
-      openFailedFallback: 'サイトを開けませんでした。',
-      restoreFailedFallback: 'バックアップからの復元に失敗しました。',
+      bridgeNotReady: 'デスクトップブリッジの準備ができていません',
+      canceledNote: 'キャンセルしました。引き続き選択できます',
+      createFailedFallback: 'サイトの作成に失敗しました',
+      openFailedFallback: 'サイトを開けませんでした',
+      restoreFailedFallback: 'バックアップからの復元に失敗しました',
       listSep: '、',
       templates: {
         'swiss-editorial-portfolio': {
@@ -813,6 +810,9 @@
   var siteAuthorInput = document.getElementById('site-author');
   var localeLabel = document.getElementById('locale-label');
   var siteSourceLocaleSelect = document.getElementById('site-source-locale');
+  var siteLocaleButtons = Array.prototype.slice.call(
+    document.querySelectorAll('[data-site-locale]'),
+  );
   var siteBilingualBtn = document.getElementById('site-bilingual-btn');
 
   var dirLabel = document.getElementById('dir-label');
@@ -1181,6 +1181,13 @@
     if (siteSourceLocaleSelect && siteSourceLocaleSelect.value !== normalized) {
       siteSourceLocaleSelect.value = normalized;
     }
+    for (var i = 0; i < siteLocaleButtons.length; i += 1) {
+      var btn = siteLocaleButtons[i];
+      var isMatch = btn.getAttribute('data-site-locale') === normalized;
+      btn.setAttribute('aria-checked', isMatch ? 'true' : 'false');
+      btn.setAttribute('tabindex', busy ? '-1' : isMatch ? '0' : '-1');
+      btn.disabled = busy;
+    }
     if (siteBilingualBtn) {
       var allowBilingual = normalized !== 'en';
       siteBilingualBtn.disabled = busy || !allowBilingual;
@@ -1190,6 +1197,15 @@
       );
     }
     syncFooterSummary();
+  }
+
+  function selectSiteSourceLocale(nextLocale) {
+    siteLocaleTouched = true;
+    selectedSourceLocale = negotiateLocale(nextLocale) || DEFAULT_LOCALE;
+    if (selectedSourceLocale === 'en') {
+      bilingualEnglish = false;
+    }
+    syncSiteLocaleControls();
   }
 
   function renderDirInspection() {
@@ -1668,7 +1684,10 @@
       setText(card.querySelector('.np-tpl-name'), tplMeta.name);
       setText(card.querySelector('.np-tpl-badge'), m.recommendedBadge);
       setText(card.querySelector('.np-tpl-desc'), tplMeta.cardDesc);
-      setText(card.querySelector('.np-tpl-preview-link'), m.previewLink);
+      setText(
+        card.querySelector('.np-tpl-preview-label') || card.querySelector('.np-tpl-preview-link'),
+        m.previewLink,
+      );
     }
 
     setText(step2Badge, m.step2Badge);
@@ -1868,13 +1887,47 @@
 
   if (siteSourceLocaleSelect) {
     siteSourceLocaleSelect.addEventListener('change', function () {
-      siteLocaleTouched = true;
-      selectedSourceLocale = negotiateLocale(siteSourceLocaleSelect.value) || DEFAULT_LOCALE;
-      if (selectedSourceLocale === 'en') {
-        bilingualEnglish = false;
+      if (busy) {
+        return;
       }
-      syncSiteLocaleControls();
+      selectSiteSourceLocale(siteSourceLocaleSelect.value);
     });
+  }
+
+  for (var k = 0; k < siteLocaleButtons.length; k += 1) {
+    (function (btn) {
+      btn.addEventListener('click', function () {
+        if (busy) {
+          return;
+        }
+        selectSiteSourceLocale(btn.getAttribute('data-site-locale'));
+      });
+      btn.addEventListener('keydown', function (event) {
+        if (busy) {
+          return;
+        }
+        var idx = siteLocaleButtons.indexOf(btn);
+        if (idx < 0) {
+          return;
+        }
+        var nextIdx = -1;
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+          nextIdx = (idx + 1) % siteLocaleButtons.length;
+        } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+          nextIdx = (idx - 1 + siteLocaleButtons.length) % siteLocaleButtons.length;
+        } else if (event.key === 'Home') {
+          nextIdx = 0;
+        } else if (event.key === 'End') {
+          nextIdx = siteLocaleButtons.length - 1;
+        }
+        if (nextIdx >= 0) {
+          event.preventDefault();
+          var targetBtn = siteLocaleButtons[nextIdx];
+          selectSiteSourceLocale(targetBtn.getAttribute('data-site-locale'));
+          targetBtn.focus();
+        }
+      });
+    })(siteLocaleButtons[k]);
   }
 
   if (siteBilingualBtn) {
