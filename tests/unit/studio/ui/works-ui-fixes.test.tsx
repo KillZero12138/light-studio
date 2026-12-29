@@ -431,6 +431,12 @@ describe('W-34：页面引用探测、安全删除顺序、合集弹窗报错与
                   { label: { 'zh-CN': '旧链' }, target: { type: 'work', workId: 'W_LINK_LEGACY' } },
                 ],
               },
+              workMeta: {
+                type: 'entity-field',
+                entity: 'work',
+                id: 'W_ENTITY_FIELD',
+                field: 'title',
+              },
             },
           },
           {
@@ -445,6 +451,7 @@ describe('W-34：页面引用探测、安全删除顺序、合集弹窗报错与
     expect(refs.has('W_BLOCKLINK')).toBe(true);
     expect(refs.has('W_LINK')).toBe(true);
     expect(refs.has('W_LINK_LEGACY')).toBe(true);
+    expect(refs.has('W_ENTITY_FIELD')).toBe(true);
     expect(refs.has('W_LEGACY_SYS')).toBe(true);
     expect(refs.has('W_LEGACY_LIST')).toBe(true);
     expect(refs.has('W_V1_MOD')).toBe(true);

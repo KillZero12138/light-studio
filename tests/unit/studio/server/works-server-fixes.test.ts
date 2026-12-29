@@ -738,6 +738,71 @@ describe('Works Management Wave 2 服务端全量回归（W-05..W-52）', () => 
       ).json(),
     ).toMatchObject({ ok: true });
 
+    // W-18 回归：合集内已存在已撤下作品时，仍允许重排、修改活动成员与移除活动作品，但禁止新增其他已撤下/不存在作品
+    expect(
+      (
+        await api(server, 'POST', '/api/save', {
+          body: {
+            kind: 'collection',
+            id: C_ACTIVE,
+            patch: { workIds: [W_WITHDRAWN_SINGLE, W_SINGLE] },
+          },
+        })
+      ).json(),
+    ).toMatchObject({ ok: true });
+    expect(
+      (
+        await api(server, 'POST', '/api/save', {
+          body: {
+            kind: 'collection',
+            id: C_ACTIVE,
+            patch: { workIds: [W_WITHDRAWN_SINGLE, W_SERIES] },
+          },
+        })
+      ).json(),
+    ).toMatchObject({ ok: true });
+    expect(
+      (
+        await api(server, 'POST', '/api/save', {
+          body: {
+            kind: 'collection',
+            id: C_ACTIVE,
+            patch: { workIds: [W_WITHDRAWN_SINGLE] },
+          },
+        })
+      ).json(),
+    ).toMatchObject({ ok: true });
+    expect(
+      (
+        await api(server, 'POST', '/api/save', {
+          body: {
+            kind: 'collection',
+            id: C_ACTIVE,
+            patch: { workIds: [W_WITHDRAWN_SINGLE, W_WITHDRAWN_SERIES] },
+          },
+        })
+      ).json(),
+    ).toMatchObject({
+      ok: false,
+      errorKind: 'precondition',
+      precondition: { reason: 'not-found', path: 'content/works' },
+    });
+    expect(
+      (
+        await api(server, 'POST', '/api/save', {
+          body: {
+            kind: 'collection',
+            id: C_ACTIVE,
+            patch: { workIds: [W_WITHDRAWN_SINGLE, W_MISSING] },
+          },
+        })
+      ).json(),
+    ).toMatchObject({
+      ok: false,
+      errorKind: 'precondition',
+      precondition: { reason: 'not-found', path: 'content/works' },
+    });
+
     // 移除剩余全部坏项成功
     expect(
       (

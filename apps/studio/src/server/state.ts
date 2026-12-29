@@ -1601,7 +1601,7 @@ export class StudioService {
     const sourceLocale = checked.project.site.sourceLocale;
     const existingRecord = entry as Record<string, unknown>;
     const merged: Record<string, unknown> = { ...existingRecord, ...patch };
-    // W-18：workIds 去重并校验新增/保留的作品均存在且未撤下（允许移出已悬空或已撤下的旧成员以修复合集）。
+    // W-18：workIds 去重并禁止新增不存在或已撤下的作品；保留盘上已有的旧成员，允许排序、调整活动作品或移除坏项修复合集。
     if (
       'workIds' in patch &&
       Array.isArray(patch['workIds']) &&
@@ -1618,12 +1618,10 @@ export class StudioService {
         ? existingRecord['workIds'].filter((item): item is string => typeof item === 'string')
         : [];
       const existingSet = new Set(existingWorkIds);
-      const existingInvalidCount = existingWorkIds.filter(
-        (wid) => !activeWorks.ids.has(wid),
-      ).length;
-      const nextInvalid = dedupedWorkIds.filter((wid) => !activeWorks.ids.has(wid));
-      const addedInvalid = nextInvalid.some((wid) => !existingSet.has(wid));
-      if (nextInvalid.length > 0 && (addedInvalid || nextInvalid.length >= existingInvalidCount)) {
+      const addedInvalid = dedupedWorkIds.some(
+        (wid) => !activeWorks.ids.has(wid) && !existingSet.has(wid),
+      );
+      if (addedInvalid) {
         return failureOf({
           errorKind: 'precondition',
           precondition: { reason: 'not-found', path: 'content/works' },

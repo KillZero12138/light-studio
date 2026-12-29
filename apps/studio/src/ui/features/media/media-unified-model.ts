@@ -311,6 +311,12 @@ export function collectPageReferencedWorks(
             }
           } else if (b['type'] === 'collection') {
             addCollectionWorks(b['collectionId']);
+          } else if (
+            b['type'] === 'entity-field' &&
+            b['entity'] === 'work' &&
+            typeof b['id'] === 'string'
+          ) {
+            referenced.add(b['id']);
           } else if (b['type'] === 'links') {
             const linkList = Array.isArray(b['entries'])
               ? b['entries']
