@@ -1,10 +1,11 @@
 import path from 'node:path';
 
-import sharp, { type Metadata } from 'sharp';
+import type { Metadata } from 'sharp';
 
 import { MEDIA_ERROR_CODES, MediaError } from './errors.js';
 import { inspectIsobmffBrand } from './heic.js';
 import type { Orientation, RawImageFormat } from './meta.js';
+import { openSharp } from './sharp-config.js';
 
 export interface RawPreviewResult {
   readonly jpeg: Buffer;
@@ -54,9 +55,14 @@ const MAX_ISOBMFF_DEPTH = 8;
 const MAX_ISOBMFF_TOTAL_BOXES = 4096;
 const MAX_TRAK_SAMPLES = 32;
 const MAX_SCANNED_JPEGS = 16;
-const MAX_JPEG_SOI_PROBES = 256;
+const MAX_JPEG_SOI_PROBES = 4096;
 const MAX_RAW_EXIF_COPY_BYTES = 4 * 1024 * 1024;
-const DIRECT_PREVIEW_SUFFICIENT_PIXELS = 640 * 480;
+const DIRECT_PREVIEW_SUFFICIENT_PIXELS = 1600 * 1200;
+
+const LOSSLESS_JPEG_SOF_MARKERS: ReadonlySet<number> = new Set([0xc3, 0xc7, 0xcb, 0xcf]);
+const ALL_JPEG_SOF_MARKERS: ReadonlySet<number> = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
+]);
 
 const JPEG_SOI_PREFIX = Buffer.from([0xff, 0xd8, 0xff]);
 const CANON_META_UUIDS: ReadonlySet<string> = new Set([
@@ -376,11 +382,22 @@ function isJpegPrefix(buf: Buffer): boolean {
   return buf.byteLength >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
 }
 
+interface JpegStreamScanResult {
+  readonly end: number;
+  readonly decodable8Bit: boolean;
+}
+
 /**
- * 跳过 JPEG 段长度（包括 APP1 内嵌 EXIF 缩略图），找到真正匹配的 EOI (`FF D9`) 结束位置。
+ * 跳过 JPEG 段长度（包括 APP1 内嵌 EXIF 缩略图），识别 SOF 帧头并找到匹配的 EOI (`FF D9`)。
+ * 显式识别并拒收无损 JPEG (`SOF3/7/11/15`) 或非 8-bit 采样精度（例如 12/14/16-bit RAW 传感器流）。
  */
-function findJpegEnd(bytes: Buffer, start: number): number | null {
-  if (start < 0 || start + 4 > bytes.byteLength) {
+function inspectJpegStream(
+  bytes: Buffer,
+  start: number,
+  maxEnd = bytes.byteLength,
+): JpegStreamScanResult | null {
+  const limit = Math.min(maxEnd, bytes.byteLength);
+  if (start < 0 || start + 4 > limit) {
     return null;
   }
   if (bytes[start] !== 0xff || bytes[start + 1] !== 0xd8 || bytes[start + 2] !== 0xff) {
@@ -393,12 +410,15 @@ function findJpegEnd(bytes: Buffer, start: number): number | null {
 
   let pos = start + 2;
   let segments = 0;
-  while (pos + 2 <= bytes.byteLength && segments < 2048) {
+  let sawSupportedSof = false;
+  let sawUnsupportedSof = false;
+
+  while (pos + 2 <= limit && segments < 2048) {
     segments += 1;
-    while (pos < bytes.byteLength && bytes[pos] === 0xff) {
+    while (pos < limit && bytes[pos] === 0xff) {
       pos += 1;
     }
-    if (pos >= bytes.byteLength) {
+    if (pos >= limit) {
       return null;
     }
     const marker = bytes[pos];
@@ -407,25 +427,47 @@ function findJpegEnd(bytes: Buffer, start: number): number | null {
       return null;
     }
     if (marker === 0xd9) {
-      return pos;
+      return { end: pos, decodable8Bit: sawSupportedSof && !sawUnsupportedSof };
     }
     if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
       continue;
     }
-    if (pos + 2 > bytes.byteLength) {
+    if (pos + 2 > limit) {
       return null;
     }
     const segLen = bytes.readUInt16BE(pos);
-    if (segLen < 2 || pos + segLen > bytes.byteLength) {
+    if (segLen < 2 || pos + segLen > limit) {
       return null;
     }
+
+    if (ALL_JPEG_SOF_MARKERS.has(marker)) {
+      if (LOSSLESS_JPEG_SOF_MARKERS.has(marker) || segLen < 8) {
+        sawUnsupportedSof = true;
+      } else {
+        const precision = bytes[pos + 2];
+        const height = bytes.readUInt16BE(pos + 3);
+        const width = bytes.readUInt16BE(pos + 5);
+        const components = bytes[pos + 7];
+        if (
+          precision !== 8 ||
+          width === 0 ||
+          height === 0 ||
+          (components !== 1 && components !== 3 && components !== 4)
+        ) {
+          sawUnsupportedSof = true;
+        } else {
+          sawSupportedSof = true;
+        }
+      }
+    }
+
     pos += segLen;
 
     if (marker === 0xda) {
       // 熵编码扫描：跳过 FF 00（填充）与 FF D0..D7（重启），直到真标记。
-      while (pos < bytes.byteLength) {
+      while (pos < limit) {
         const ff = bytes.indexOf(0xff, pos);
-        if (ff < 0 || ff + 1 >= bytes.byteLength) {
+        if (ff < 0 || ff + 1 >= limit) {
           return null;
         }
         const nextByte = bytes[ff + 1];
@@ -441,7 +483,7 @@ function findJpegEnd(bytes: Buffer, start: number): number | null {
           continue;
         }
         if (nextByte === 0xd9) {
-          return ff + 2;
+          return { end: ff + 2, decodable8Bit: sawSupportedSof && !sawUnsupportedSof };
         }
         pos = ff;
         break;
@@ -449,6 +491,81 @@ function findJpegEnd(bytes: Buffer, start: number): number | null {
     }
   }
   return null;
+}
+
+function findJpegEnd(bytes: Buffer, start: number): number | null {
+  const scanned = inspectJpegStream(bytes, start);
+  return scanned !== null && scanned.decodable8Bit ? scanned.end : null;
+}
+
+/**
+ * 检查 JPEG 候选字节流头部的 SOF 标记：拒绝无损 JPEG (`SOF3/7/11/15`)、非 8-bit 精度或缺失合法 8-bit SOF 的传感器流。
+ */
+function isStandard8BitJpeg(buf: Buffer): boolean {
+  if (!isJpegPrefix(buf)) {
+    return false;
+  }
+  const fourth = buf[3];
+  if (fourth === undefined || fourth < 0xc0 || fourth === 0xff) {
+    return false;
+  }
+  let pos = 2;
+  let segments = 0;
+  let sawSupportedSof = false;
+
+  while (pos + 2 <= buf.byteLength && segments < 2048) {
+    segments += 1;
+    while (pos < buf.byteLength && buf[pos] === 0xff) {
+      pos += 1;
+    }
+    if (pos >= buf.byteLength) {
+      return false;
+    }
+    const marker = buf[pos];
+    pos += 1;
+    if (marker === undefined) {
+      return false;
+    }
+    if (marker === 0xd9) {
+      return sawSupportedSof;
+    }
+    if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+      continue;
+    }
+    if (pos + 2 > buf.byteLength) {
+      return false;
+    }
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.byteLength) {
+      return false;
+    }
+
+    if (ALL_JPEG_SOF_MARKERS.has(marker)) {
+      if (LOSSLESS_JPEG_SOF_MARKERS.has(marker) || segLen < 8) {
+        return false;
+      }
+      const precision = buf[pos + 2];
+      const height = buf.readUInt16BE(pos + 3);
+      const width = buf.readUInt16BE(pos + 5);
+      const components = buf[pos + 7];
+      if (
+        precision !== 8 ||
+        width === 0 ||
+        height === 0 ||
+        (components !== 1 && components !== 3 && components !== 4)
+      ) {
+        return false;
+      }
+      sawSupportedSof = true;
+    }
+
+    if (marker === 0xda) {
+      return sawSupportedSof;
+    }
+
+    pos += segLen;
+  }
+  return sawSupportedSof;
 }
 
 function scanEmbeddedJpegs(bytes: Buffer, maxSegments: number): readonly Buffer[] {
@@ -466,10 +583,13 @@ function scanEmbeddedJpegs(bytes: Buffer, maxSegments: number): readonly Buffer[
       break;
     }
     probes += 1;
-    const end = findJpegEnd(bytes, start);
-    if (end !== null && end > start + 4) {
-      results.push(bytes.subarray(start, end));
-      cursor = end;
+    const scanned = inspectJpegStream(bytes, start);
+    if (scanned !== null && scanned.end > start + 4) {
+      // 无损/非 8-bit 瓦片直接跨过其完整字节区间，不挤占 maxSegments 名额。
+      if (scanned.decodable8Bit) {
+        results.push(bytes.subarray(start, scanned.end));
+      }
+      cursor = scanned.end;
     } else {
       cursor = start + 3;
     }
@@ -478,7 +598,7 @@ function scanEmbeddedJpegs(bytes: Buffer, maxSegments: number): readonly Buffer[
 }
 
 function pushCandidate(candidates: Buffer[], seenKeys: Set<string>, slice: Buffer): void {
-  if (!isJpegPrefix(slice)) {
+  if (!isStandard8BitJpeg(slice)) {
     return;
   }
   const key = `${slice.byteOffset}:${slice.byteLength}`;
@@ -895,9 +1015,12 @@ function collectTiffDirectInfo(
     let jpegLength: number | undefined;
     let stripOffset: number | undefined;
     let stripLength: number | undefined;
+    let photometric: number | undefined;
 
     for (const entry of entries) {
-      if (entry.tag === 0x0112) {
+      if (entry.tag === 0x0106) {
+        photometric = readUintTagValues(bytes, entry, started.littleEndian, 1)[0];
+      } else if (entry.tag === 0x0112) {
         const vals = readUintTagValues(bytes, entry, started.littleEndian, 1);
         const ori = parseOptionalOrientation(vals[0]);
         if (ori !== undefined) {
@@ -951,7 +1074,11 @@ function collectTiffDirectInfo(
     ) {
       pushCandidate(candidates, seenKeys, bytes.subarray(jpegOffset, jpegOffset + jpegLength));
     }
+
+    // 跳过 CFA (32803) / LinearRaw (34892) 传感器 IFD 的 strip，防止 12/14-bit 无损传感器流被误认作预览图。
+    const isRawSensorIfd = photometric === 32803 || photometric === 34892;
     if (
+      !isRawSensorIfd &&
       stripOffset !== undefined &&
       stripLength !== undefined &&
       stripOffset >= 8 &&
@@ -983,17 +1110,17 @@ interface EvaluatedPreview {
 async function evaluateCandidates(
   candidates: readonly Buffer[],
 ): Promise<EvaluatedPreview | undefined> {
-  let best: EvaluatedPreview | undefined;
+  const parsed: EvaluatedPreview[] = [];
   const limit = Math.min(candidates.length, 32);
 
   for (let i = 0; i < limit; i += 1) {
     const candidate = candidates[i];
-    if (candidate === undefined) {
+    if (candidate === undefined || !isStandard8BitJpeg(candidate)) {
       continue;
     }
     let metadata: Metadata;
     try {
-      metadata = await sharp(candidate).metadata();
+      metadata = await openSharp(candidate).metadata();
     } catch {
       continue;
     }
@@ -1011,27 +1138,36 @@ async function evaluateCandidates(
 
     const explicitPreviewOrientation = parseOptionalOrientation(metadata.orientation);
     const previewOrientation = explicitPreviewOrientation ?? 1;
-    const area = metadata.width * metadata.height;
-    const bestArea = best === undefined ? -1 : best.previewWidth * best.previewHeight;
+    parsed.push({
+      jpeg: candidate,
+      previewWidth: metadata.width,
+      previewHeight: metadata.height,
+      previewOrientation,
+      previewOrientationExplicit: explicitPreviewOrientation !== undefined,
+      hasExif: metadata.exif !== undefined,
+      space: metadata.space,
+    });
+  }
 
-    if (
-      best === undefined ||
-      area > bestArea ||
-      (area === bestArea && candidate.byteLength > best.jpeg.byteLength)
-    ) {
-      best = {
-        jpeg: candidate,
-        previewWidth: metadata.width,
-        previewHeight: metadata.height,
-        previewOrientation,
-        previewOrientationExplicit: explicitPreviewOrientation !== undefined,
-        hasExif: metadata.exif !== undefined,
-        space: metadata.space,
-      };
+  parsed.sort((a, b) => {
+    const areaDiff = b.previewWidth * b.previewHeight - a.previewWidth * a.previewHeight;
+    return areaDiff !== 0 ? areaDiff : b.jpeg.byteLength - a.jpeg.byteLength;
+  });
+
+  // 按分辨率降序进行轻量像素解码探针，确保不会选中仅文件头合法但像素流损坏/不可解的大候选图。
+  for (const item of parsed) {
+    try {
+      await openSharp(item.jpeg)
+        .resize({ width: 16, height: 16, fit: 'inside', withoutEnlargement: true })
+        .raw()
+        .toBuffer();
+      return item;
+    } catch {
+      continue;
     }
   }
 
-  return best;
+  return undefined;
 }
 
 /**
@@ -1102,8 +1238,12 @@ export async function extractRawPreview(
     );
   }
 
+  // 独立分配非池化缓冲并拷贝预览 JPEG，彻底释放对整份 50–100 MB RAW ArrayBuffer 的引用。
+  const copiedJpeg = Buffer.allocUnsafeSlow(best.jpeg.byteLength);
+  best.jpeg.copy(copiedJpeg);
+
   return {
-    jpeg: best.jpeg,
+    jpeg: copiedJpeg,
     previewWidth: best.previewWidth,
     previewHeight: best.previewHeight,
     previewOrientation: best.previewOrientation,

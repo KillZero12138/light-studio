@@ -2,18 +2,54 @@ import { availableParallelism } from 'node:os';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { MEDIA_ERROR_CODES } from '../../../packages/media/src/errors.js';
+import { MEDIA_ERROR_CODES, MediaError } from '../../../packages/media/src/errors.js';
 import { createWorkerPool, defaultConcurrency } from '../../../packages/media/src/pool.js';
+import { sharp } from './helpers/scratch.js';
 
 describe('createWorkerPool', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
   });
 
-  it('拒绝非正整数并发', () => {
+  it('拒绝非正整数并发与非法队列上限并抛出 MediaError(MEDIA_INVALID_INPUT)', () => {
     for (const concurrency of [0, -1, 1.5, Number.NaN]) {
-      expect(() => createWorkerPool({ concurrency })).toThrow(TypeError);
+      expect(() => createWorkerPool({ concurrency })).toThrow(MediaError);
+      try {
+        createWorkerPool({ concurrency });
+      } catch (error) {
+        expect((error as MediaError).code).toBe(MEDIA_ERROR_CODES.invalidInput);
+      }
     }
+    for (const maxQueueSize of [0, -5, 1.5, Number.NaN]) {
+      expect(() => createWorkerPool({ concurrency: 1, maxQueueSize })).toThrow(MediaError);
+    }
+  });
+
+  it('SemaphorePool 等待队列超过 maxQueueSize 时拒绝新任务并释放资源（P3-07）', async () => {
+    const pool = createWorkerPool({ concurrency: 1, maxQueueSize: 1 });
+    let releaseFirst!: () => void;
+    const first = pool.run(
+      () =>
+        new Promise<number>((resolve) => {
+          releaseFirst = () => resolve(1);
+        }),
+    );
+    const second = pool.run(() => Promise.resolve(2));
+    // 第 3 个任务超过 maxQueueSize=1 的等待队列上限
+    await expect(pool.run(() => Promise.resolve(3))).rejects.toMatchObject({
+      code: MEDIA_ERROR_CODES.ioFailed,
+    });
+    releaseFirst();
+    await expect(first).resolves.toBe(1);
+    await expect(second).resolves.toBe(2);
+    await pool.drain();
+  });
+
+  it('初始化并发池后将 sharp.concurrency() 限制在安全有界区间 [1, 4]（V-15）', () => {
+    createWorkerPool({ concurrency: 2 });
+    const current = (sharp as unknown as { concurrency(): number }).concurrency();
+    expect(current).toBeGreaterThanOrEqual(1);
+    expect(current).toBeLessThanOrEqual(4);
   });
 
   it('默认并发在 1..4 之间，且 PSB_MEDIA_CONCURRENCY 严格整数钳位至 [1, 8]', () => {

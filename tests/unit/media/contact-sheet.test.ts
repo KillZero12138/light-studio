@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   DEFAULT_CONTACT_SHEET_MAX_FRAMES,
+  MEDIA_ERROR_CODES,
   MediaError,
   RECOMMENDED_CONTACT_SHEET_FRAMES,
   generateContactSheet,
@@ -288,5 +289,65 @@ describe('contact-sheet 纯内存合成与原片隔离', () => {
     const preservedMeta = await sharp(preserved).metadata();
     expect(preservedMeta.format).toBe('webp');
     expect(preservedMeta.width).toBe(320);
+  });
+
+  it('normalizePreviewWebp 不原样放行动图 WebP 或含 EXIF 的 WebP，且异常统一封装为 MediaError（P2-22 / P3-07）', async () => {
+    // 1. 动图 WebP（<= 640px）不得走快路径透传，必须转为静态单帧 WebP
+    const f1 = Buffer.alloc(32 * 32 * 4);
+    for (let i = 0; i < f1.length; i += 4) {
+      f1[i] = 255;
+      f1[i + 3] = 255;
+    }
+    const f2 = Buffer.alloc(32 * 32 * 4);
+    for (let i = 0; i < f2.length; i += 4) {
+      f2[i + 2] = 255;
+      f2[i + 3] = 255;
+    }
+    const animWebp = await (
+      sharp as unknown as (
+        input: Buffer,
+        opts: Record<string, unknown>,
+      ) => {
+        webp(opts: Record<string, unknown>): { toBuffer(): Promise<Buffer> };
+      }
+    )(Buffer.concat([f1, f2]), {
+      raw: { width: 32, height: 64, channels: 4, pageHeight: 32 },
+    })
+      .webp({ delay: [100, 100], loop: 0 })
+      .toBuffer();
+
+    const normalizedAnim = await normalizePreviewWebp(animWebp, 640);
+    const animOutMeta = (await sharp(normalizedAnim).metadata()) as {
+      format?: string;
+      pages?: number;
+    };
+    expect(animOutMeta.format).toBe('webp');
+    expect(animOutMeta.pages ?? 1).toBe(1);
+
+    // 2. 带 EXIF 的小 WebP 不得走快路径透传，必须剥离 EXIF
+    const exifWebp = await (
+      sharp as unknown as (input: unknown) => {
+        withExif(exif: Record<string, unknown>): { webp(): { toBuffer(): Promise<Buffer> } };
+      }
+    )({
+      create: { width: 120, height: 80, channels: 3, background: { r: 50, g: 60, b: 70 } },
+    })
+      .withExif({ IFD0: { Make: 'Canon', Model: 'EOS R5' } })
+      .webp()
+      .toBuffer();
+    expect(((await sharp(exifWebp).metadata()) as { exif?: Buffer }).exif).toBeDefined();
+
+    const strippedWebp = await normalizePreviewWebp(exifWebp, 640);
+    expect(((await sharp(strippedWebp).metadata()) as { exif?: Buffer }).exif).toBeUndefined();
+
+    // 3. 空缓冲或损坏数据抛出 MediaError(MEDIA_DECODE_FAILED)
+    await expect(normalizePreviewWebp(Buffer.alloc(0))).rejects.toMatchObject({
+      name: 'MediaError',
+      code: MEDIA_ERROR_CODES.decodeFailed,
+    });
+    await expect(normalizePreviewWebp(Buffer.from('not-an-image'))).rejects.toMatchObject({
+      name: 'MediaError',
+      code: MEDIA_ERROR_CODES.decodeFailed,
+    });
   });
 });

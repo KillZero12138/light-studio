@@ -56,6 +56,7 @@ export type { MediaWorkerPool } from './pool.js';
 
 // 见 docs/adr/0102 D-303（派生图无损水印与相机参数底框配置）
 export type {
+  ApplyProtectionOptions,
   VariantExifFrameConfig,
   VariantExifFrameFields,
   VariantExifFrameMeta,
@@ -136,8 +137,13 @@ export { planVariants } from './variants.js';
 // 见 docs/architecture/packages.md §5.3（进程内并发池）
 export { createWorkerPool, defaultConcurrency } from './pool.js';
 
-// 见 docs/architecture/packages.md §5.3、docs/specs/build-output.md §7、docs/adr/0104 D-305（派生图渲染、缓存判断与双色氛围采样）
-export { extractAmbientColors, inspectVariant, renderVariants } from './render.js';
+// 见 docs/architecture/packages.md §5.3、docs/specs/build-output.md §7、docs/adr/0104 D-305（派生图渲染、缓存判断、目录摘要读取与双色氛围采样）
+export {
+  extractAmbientColors,
+  inspectVariant,
+  readDirectoryDigest,
+  renderVariants,
+} from './render.js';
 
 // 见 docs/adr/0110（纯内存联系表合成、只读派生选图与预览图缩放）
 export {

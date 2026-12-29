@@ -49,9 +49,15 @@ const NODE_ERRNO_CODES: ReadonlyMap<string, MediaErrorCode> = new Map([
   ['ENOTDIR', MEDIA_ERROR_CODES.missingFile],
   ['EACCES', MEDIA_ERROR_CODES.ioFailed],
   ['EPERM', MEDIA_ERROR_CODES.ioFailed],
+  ['EBUSY', MEDIA_ERROR_CODES.ioFailed],
   ['EISDIR', MEDIA_ERROR_CODES.invalidInput],
   ['ENOSPC', MEDIA_ERROR_CODES.ioFailed],
   ['EMFILE', MEDIA_ERROR_CODES.ioFailed],
+  ['ENFILE', MEDIA_ERROR_CODES.ioFailed],
+  ['EROFS', MEDIA_ERROR_CODES.ioFailed],
+  ['EXDEV', MEDIA_ERROR_CODES.ioFailed],
+  ['ENAMETOOLONG', MEDIA_ERROR_CODES.ioFailed],
+  ['EIO', MEDIA_ERROR_CODES.ioFailed],
 ]);
 
 function nodeErrno(value: unknown): string | undefined {

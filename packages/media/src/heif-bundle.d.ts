@@ -112,6 +112,7 @@ declare module 'libheif-js/libheif-wasm/libheif-bundle.mjs' {
   export interface LibheifModule {
     readonly HEAPU8?: Uint8Array;
     readonly HEAP32?: Int32Array;
+    readonly HEAPU32?: Uint32Array;
     readonly heif_error_code: HeifErrorCodeMap;
     readonly heif_colorspace: HeifColorspaceMap;
     readonly heif_chroma: HeifChromaMap;
@@ -147,12 +148,37 @@ declare module 'libheif-js/libheif-wasm/libheif-bundle.mjs' {
       handlePtr: number,
       outDataPtr: number,
     ) => void;
+    readonly _heif_image_handle_get_nclx_color_profile?: (
+      sretPtr: number,
+      handlePtr: number,
+      outProfilePtrPtr: number,
+    ) => void;
+    readonly _heif_nclx_color_profile_free?: (profilePtr: number) => void;
+    readonly _heif_image_handle_get_luma_bits_per_pixel?: (handlePtr: number) => number;
     readonly _heif_context_get_primary_image_ID?: (
       sretPtr: number,
       ctxPtr: number,
       outIdPtr: number,
     ) => void;
     readonly _heif_item_get_item_type?: (ctxPtr: number, itemId: number) => number;
+    readonly _heif_context_get_item_references?: (
+      ctxPtr: number,
+      fromItemId: number,
+      index: number,
+      outRefTypePtr: number,
+      outToItemsPtrPtr: number,
+    ) => number;
+    readonly _heif_release_item_references?: (ctxPtr: number, outToItemsPtrPtr: number) => void;
+    readonly _heif_context_get_security_limits?: (ctxPtr: number) => number;
+    readonly _heif_context_set_security_limits?: (
+      sretPtr: number,
+      ctxPtr: number,
+      limitsPtr: number,
+    ) => void;
+    readonly _heif_context_set_maximum_image_size_limit?: (
+      ctxPtr: number,
+      maximumWidth: number,
+    ) => void;
   }
 
   export default function libheifFactory(options?: Record<string, unknown>): LibheifModule;

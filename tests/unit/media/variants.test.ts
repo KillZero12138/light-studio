@@ -87,9 +87,12 @@ describe('planVariants', () => {
     }
   });
 
-  it('原图宽高非法报错', () => {
+  it('原图宽高非法报错（含 height <= 0，P3-07）', () => {
     for (const width of [0, -1, 1.5]) {
       expectMediaError(() => planVariants(metaOf(width, 100)), MEDIA_ERROR_CODES.invalidInput);
+    }
+    for (const height of [0, -1, 1.5, Number.NaN]) {
+      expectMediaError(() => planVariants(metaOf(100, height)), MEDIA_ERROR_CODES.invalidInput);
     }
   });
 

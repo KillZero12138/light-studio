@@ -1,24 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import sharp, { type Metadata, type OutputInfo, type Sharp } from 'sharp';
+import type { Metadata, OutputInfo, Sharp } from 'sharp';
 
 import { MEDIA_ERROR_CODES, MediaError, abortedError, asMediaError } from './errors.js';
 import {
   VARIANT_ENCODINGS,
   normalizeVariantRotation,
   protectionParamsDigest,
-  sha12Of,
   variantFileName,
   variantParamsDigest,
   type VariantFormat,
   type VariantNamingKind,
   type VariantRotation,
 } from './formats.js';
-import { sha256File } from './hash.js';
+import { sha256File, sha256Hex } from './hash.js';
 import { decodeHeicToRgba, inspectIsobmffBrand } from './heic.js';
-import type { Orientation } from './meta.js';
+import { selectBestTiffPage, type Orientation } from './meta.js';
 import type { MediaWorkerPool } from './pool.js';
 import {
   applyProtectionTransform,
@@ -27,6 +26,7 @@ import {
   type VariantProtectionConfig,
 } from './protection.js';
 import { detectRawFormat, extractRawPreview } from './raw.js';
+import { MAX_SOURCE_FILE_BYTES, isSharpDecodeErrorMessage, openSharp } from './sharp-config.js';
 import type { VariantPlan } from './variants.js';
 
 /** 渲染输入：只给绝对路径、已算好的原图 sha256、输出目录、命名口径与可选无损保护。 */
@@ -35,7 +35,7 @@ export interface RenderVariantsInput {
   readonly absPath: string;
   /** 原图内容指纹（sha256File 的结果，由调用方先算好）。 */
   readonly sha256: string;
-  /** 派生文件输出目录（dist 的 assets/ 或项目缓存目录），media 只往里写，不清理。 */
+  /** 派生文件输出目录（dist 的 assets/ 或项目缓存目录），media 只往里写，不清理无关目录。 */
   readonly outDir: string;
   /** 命名口径：dist 用 `<sha12>-<w>.<ext>`，项目缓存用 `<w>.<ext>`。默认 dist。 */
   readonly naming?: VariantNamingKind;
@@ -106,10 +106,57 @@ export interface VariantExpectation {
   readonly actualDigest?: string | null;
 }
 
+const PUBLIC_VARIANT_FILE_RE = /^\d+\.(?:webp|avif|jpeg|jpg)$/u;
+const SHA256_RE = /^[0-9a-f]{64}$/u;
+const FS_RETRY_ATTEMPTS = 5;
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 function isEnoent(error: unknown): boolean {
   return (
     typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT'
   );
+}
+
+function isRetryableFsError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+async function renameWithRetry(src: string, dest: string): Promise<void> {
+  for (let attempt = 0; attempt < FS_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      await rename(src, dest);
+      return;
+    } catch (error) {
+      if (!isRetryableFsError(error) || attempt === FS_RETRY_ATTEMPTS - 1) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+}
+
+async function rmWithRetry(targetPath: string): Promise<void> {
+  for (let attempt = 0; attempt < FS_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      await rm(targetPath, { force: true });
+      return;
+    } catch (error) {
+      if (isEnoent(error)) {
+        return;
+      }
+      if (!isRetryableFsError(error) || attempt === FS_RETRY_ATTEMPTS - 1) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
 }
 
 function detectFormat(metadata: Metadata): VariantFormat | undefined {
@@ -121,6 +168,21 @@ function detectFormat(metadata: Metadata): VariantFormat | undefined {
     return 'avif';
   }
   return undefined;
+}
+
+/**
+ * 读取指定公共派生目录中的 `.psb-digest` 侧车摘要内容。
+ *
+ * 目录或侧车不存在、不可读、或内容不是合法 64 位小写十六进制 SHA-256 时返回 `null`。
+ * 供上层（如 Studio 图片接口）校验磁盘缓存是否与当前水印/底框/旋转参数摘要一致。
+ */
+export async function readDirectoryDigest(outDir: string): Promise<string | null> {
+  try {
+    const text = (await readFile(path.join(outDir, '.psb-digest'), 'utf8')).trim();
+    return SHA256_RE.test(text) ? text : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -160,7 +222,7 @@ export async function inspectVariant(
     // 缓冲输入：sharp 对路径输入持惰性 mmap，实例到 GC 才释放句柄——Windows 上
     // 调用方（导入/后台补全）刚写完的派生图会因此被本进程滞留几百毫秒到不确定
     // 久，git clean / rm 撞 EINVAL/EBUSY（性能批 2026-10-26 实测根因）。
-    metadata = await sharp(await readFile(absPath)).metadata();
+    metadata = await openSharp(await readFile(absPath)).metadata();
   } catch {
     // 文件在但解不开：当损坏处理，重新编码覆盖。
     return { fresh: false, reason: 'unreadable' };
@@ -199,7 +261,10 @@ type PreparedSource =
       readonly width: number;
       readonly height: number;
       readonly rgba: Buffer;
-      readonly iccProfile?: Buffer;
+    }
+  | {
+      readonly kind: 'raw-rgba-icc-tiff';
+      readonly tiffWithIcc: Buffer;
     }
   | {
       readonly kind: 'raw-preview';
@@ -212,6 +277,7 @@ type PreparedSource =
       readonly kind: 'sharp-buffer';
       readonly bytes: Buffer;
       readonly orientation: Orientation;
+      readonly tiffPage?: number;
     };
 
 /**
@@ -284,16 +350,55 @@ function wrapRgbaAsTiffWithIcc(
   return buf;
 }
 
-async function prepareSource(absPath: string, sourceBuffer?: Buffer): Promise<PreparedSource> {
+async function prepareSource(
+  absPath: string,
+  sourceBuffer?: Buffer,
+  options?: { readonly includeIccTiff?: boolean },
+): Promise<PreparedSource> {
   let bytes: Buffer;
   if (sourceBuffer !== undefined) {
+    if (sourceBuffer.byteLength > MAX_SOURCE_FILE_BYTES) {
+      throw new MediaError(
+        MEDIA_ERROR_CODES.decodeFailed,
+        `原图体积超过安全上限（${sourceBuffer.byteLength} > ${MAX_SOURCE_FILE_BYTES}，${absPath}）`,
+        { path: absPath },
+      );
+    }
     bytes = sourceBuffer;
   } else {
+    try {
+      const info = await stat(absPath);
+      if (!info.isFile()) {
+        throw new MediaError(MEDIA_ERROR_CODES.invalidInput, `不是文件：${absPath}`, {
+          path: absPath,
+        });
+      }
+      if (info.size > MAX_SOURCE_FILE_BYTES) {
+        throw new MediaError(
+          MEDIA_ERROR_CODES.decodeFailed,
+          `原图体积超过安全上限（${info.size} > ${MAX_SOURCE_FILE_BYTES}，${absPath}）`,
+          { path: absPath },
+        );
+      }
+    } catch (error) {
+      throw asMediaError(
+        error,
+        MEDIA_ERROR_CODES.ioFailed,
+        `读取原图信息失败（${absPath}）`,
+        absPath,
+      );
+    }
     try {
       bytes = await readFile(absPath);
     } catch (error) {
       throw asMediaError(error, MEDIA_ERROR_CODES.ioFailed, `读取原图失败（${absPath}）`, absPath);
     }
+  }
+
+  if (bytes.byteLength === 0) {
+    throw new MediaError(MEDIA_ERROR_CODES.decodeFailed, `图片文件为空（${absPath}）`, {
+      path: absPath,
+    });
   }
 
   const brand = inspectIsobmffBrand(bytes);
@@ -308,12 +413,24 @@ async function prepareSource(absPath: string, sourceBuffer?: Buffer): Promise<Pr
   }
   if (brand === 'heic') {
     const decoded = await decodeHeicToRgba(bytes, absPath);
+    if (options?.includeIccTiff !== false && decoded.iccProfile !== undefined) {
+      // 仅构建一次带 ICC 的内存 TIFF，随后释放原始 rgba 引用，避免每个 (width × format) 槽位重复分配数百 MB。
+      const tiffWithIcc = wrapRgbaAsTiffWithIcc(
+        decoded.rgba,
+        decoded.width,
+        decoded.height,
+        decoded.iccProfile,
+      );
+      return {
+        kind: 'raw-rgba-icc-tiff',
+        tiffWithIcc,
+      };
+    }
     return {
       kind: 'raw-rgba',
       width: decoded.width,
       height: decoded.height,
       rgba: decoded.rgba,
-      ...(decoded.iccProfile === undefined ? {} : { iccProfile: decoded.iccProfile }),
     };
   }
 
@@ -331,10 +448,10 @@ async function prepareSource(absPath: string, sourceBuffer?: Buffer): Promise<Pr
 
   let metadata: Metadata;
   try {
-    metadata = await sharp(bytes).metadata();
+    metadata = await openSharp(bytes).metadata();
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('unsupported image format') || msg.includes('Input Buffer is empty')) {
+    if (msg.includes('unsupported image format')) {
       throw new MediaError(MEDIA_ERROR_CODES.unsupportedFormat, `不支持的图片格式（${absPath}）`, {
         cause: error,
         path: absPath,
@@ -347,6 +464,22 @@ async function prepareSource(absPath: string, sourceBuffer?: Buffer): Promise<Pr
       absPath,
     );
   }
+
+  if (metadata.format === 'webp' && (metadata.pages ?? 1) > 1) {
+    throw new MediaError(
+      MEDIA_ERROR_CODES.unsupportedFormat,
+      `不支持动图 WebP 格式（${absPath}）`,
+      { path: absPath },
+    );
+  }
+
+  let tiffPage: number | undefined;
+  if (metadata.format === 'tiff' && (metadata.pages ?? 1) > 1) {
+    const picked = await selectBestTiffPage(bytes, metadata);
+    metadata = picked.metadata;
+    tiffPage = picked.page;
+  }
+
   const fmt = metadata.format;
   const isAllowed =
     fmt === 'jpeg' ||
@@ -366,6 +499,7 @@ async function prepareSource(absPath: string, sourceBuffer?: Buffer): Promise<Pr
     kind: 'sharp-buffer',
     bytes,
     orientation: toSafeOrientation(metadata.orientation),
+    ...(tiffPage === undefined ? {} : { tiffPage }),
   };
 }
 
@@ -409,36 +543,39 @@ function createOrientedPipeline(source: PreparedSource, rotation: VariantRotatio
   switch (source.kind) {
     case 'raw-rgba': {
       // libheif 已应用 irot/imir，不能再次调用无参 rotate()；仅按用户顺时针角度旋转。
-      const base =
-        source.iccProfile !== undefined
-          ? sharp(
-              wrapRgbaAsTiffWithIcc(source.rgba, source.width, source.height, source.iccProfile),
-            )
-          : sharp(source.rgba, {
-              raw: {
-                width: source.width,
-                height: source.height,
-                channels: 4,
-              },
-            });
+      const base = openSharp(source.rgba, {
+        raw: {
+          width: source.width,
+          height: source.height,
+          channels: 4,
+        },
+      });
+      return rotation === 0 ? base : base.rotate(rotation);
+    }
+    case 'raw-rgba-icc-tiff': {
+      const base = openSharp(source.tiffWithIcc);
       return rotation === 0 ? base : base.rotate(rotation);
     }
     case 'raw-preview': {
       if (rotation === 0 && source.previewOrientationExplicit) {
-        return sharp(source.jpeg).rotate();
+        return openSharp(source.jpeg).rotate();
       }
       const effectiveOrientation = source.previewOrientationExplicit
         ? source.previewOrientation
         : source.containerOrientation;
-      return applyOrientationAndRotation(sharp(source.jpeg), effectiveOrientation, rotation);
+      return applyOrientationAndRotation(openSharp(source.jpeg), effectiveOrientation, rotation);
     }
     case 'sharp-buffer': {
       // 缓冲输入（同 inspectVariant 的理由）：路径输入的 mmap 句柄要等 GC，
       // 调用方删目录会撞 EINVAL/EBUSY。
+      const base =
+        source.tiffPage === undefined
+          ? openSharp(source.bytes)
+          : openSharp(source.bytes, { page: source.tiffPage });
       if (rotation === 0) {
-        return sharp(source.bytes).rotate();
+        return base.rotate();
       }
-      return applyOrientationAndRotation(sharp(source.bytes), source.orientation, rotation);
+      return applyOrientationAndRotation(base, source.orientation, rotation);
     }
   }
 }
@@ -459,13 +596,20 @@ async function encodeToFile(
   format: VariantFormat,
   protection?: VariantProtectionConfig,
   rotation: VariantRotation = 0,
+  logoBytes?: Buffer,
 ): Promise<OutputInfo> {
   let pipeline = createPipeline(source, width, rotation);
   if (hasActiveProtection(protection)) {
     const { data, info } = await pipeline.png({ compressionLevel: 0 }).toBuffer({
       resolveWithObject: true,
     });
-    const transformed = await applyProtectionTransform(data, info.width, info.height, protection);
+    const transformed = await applyProtectionTransform(
+      data,
+      info.width,
+      info.height,
+      protection,
+      logoBytes === undefined ? undefined : { logoBytes },
+    );
     pipeline = transformed.pipeline;
   }
   switch (format) {
@@ -484,7 +628,9 @@ async function encodeToFile(
         })
         .toFile(tmpPath);
     case 'jpeg':
+      // JPEG 不支持透明通道：先将 alpha 铺在白底 #ffffff 上，避免透明像素变黑。
       return pipeline
+        .flatten({ background: { r: 255, g: 255, b: 255 } })
         .jpeg({
           quality: VARIANT_ENCODINGS.jpeg.quality,
           mozjpeg: VARIANT_ENCODINGS.jpeg.mozjpeg,
@@ -494,47 +640,13 @@ async function encodeToFile(
   }
 }
 
-function digestSidecarPath(outDir: string, sha256: string, naming: VariantNamingKind): string {
-  return naming === 'public'
-    ? path.join(outDir, '.psb-digest')
-    : path.join(outDir, `.psb-digest-${sha12Of(sha256)}`);
-}
-
-async function readSidecarDigest(sidecarPath: string): Promise<string | null> {
-  try {
-    const text = (await readFile(sidecarPath, 'utf8')).trim();
-    return /^[0-9a-f]{64}$/u.test(text) ? text : null;
-  } catch {
-    return null;
-  }
-}
-
-function isRetryableRenameError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) {
-    return false;
-  }
-  const code = (error as { code?: unknown }).code;
-  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
-}
-
 async function writeSidecarDigestAtomic(sidecarPath: string, digest: string): Promise<void> {
   const tmpPath = `${sidecarPath}.${randomUUID()}.tmp`;
   try {
     await writeFile(tmpPath, `${digest}\n`, 'utf8');
-    const maxAttempts = 5;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      try {
-        await rename(tmpPath, sidecarPath);
-        return;
-      } catch (error) {
-        if (!isRetryableRenameError(error) || attempt === maxAttempts - 1) {
-          throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
-      }
-    }
+    await renameWithRetry(tmpPath, sidecarPath);
   } catch (error) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    await rmWithRetry(tmpPath).catch(() => undefined);
     throw asMediaError(
       error,
       MEDIA_ERROR_CODES.ioFailed,
@@ -544,101 +656,205 @@ async function writeSidecarDigestAtomic(sidecarPath: string, digest: string): Pr
   }
 }
 
-async function renderOne(
+async function pruneOutOfPlanPublicVariants(
+  outDir: string,
+  plannedFileNames: ReadonlySet<string>,
+): Promise<void> {
+  const names = await readdir(outDir).catch(() => [] as string[]);
+  for (const name of names) {
+    if (!PUBLIC_VARIANT_FILE_RE.test(name) || plannedFileNames.has(name)) {
+      continue;
+    }
+    await rmWithRetry(path.join(outDir, name)).catch(() => undefined);
+  }
+}
+
+type StagedSlotOutcome =
+  | { readonly kind: 'cached'; readonly variant: RenderedVariant }
+  | {
+      readonly kind: 'staged';
+      readonly tmpPath: string;
+      readonly targetPath: string;
+      readonly variant: RenderedVariant;
+    };
+
+async function stageOne(
   input: RenderVariantsInput,
   plan: VariantPlan,
   width: number,
   format: VariantFormat,
   fileName: string,
+  effectiveProtection: VariantProtectionConfig | undefined,
+  logoBytes: Buffer | undefined,
   getPreparedSource: () => Promise<PreparedSource>,
+  allowCacheReuse: boolean,
   digestCheck: { readonly expectedDigest?: string; readonly actualDigest?: string | null },
   signal?: AbortSignal,
-): Promise<RenderedVariant> {
+): Promise<StagedSlotOutcome> {
   const targetPath = path.join(input.outDir, fileName);
   // VariantPlan.sourceWidth/sourceHeight 已是调用方旋正后的有效显示尺寸，切勿再按 input.rotation 二次交换宽高。
   const expectedHeight = computeExpectedVariantHeight(
     width,
     plan.sourceWidth,
     plan.sourceHeight,
-    input.protection,
+    effectiveProtection,
   );
-  const freshness = await inspectVariant(targetPath, {
-    width,
-    format,
-    sourceWidth: plan.sourceWidth,
-    sourceHeight: plan.sourceHeight,
-    expectedHeight,
-    ...(digestCheck.expectedDigest === undefined
-      ? {}
-      : {
-          expectedDigest: digestCheck.expectedDigest,
-          actualDigest: digestCheck.actualDigest ?? null,
-        }),
-  });
-  if (freshness.fresh) {
-    return {
-      path: targetPath,
-      fileName,
+  if (allowCacheReuse) {
+    const freshness = await inspectVariant(targetPath, {
       width,
-      height: freshness.height,
       format,
-      bytes: freshness.bytes,
-      sha256: await sha256File(targetPath),
-      cached: true,
-    };
+      sourceWidth: plan.sourceWidth,
+      sourceHeight: plan.sourceHeight,
+      expectedHeight,
+      ...(digestCheck.expectedDigest === undefined
+        ? {}
+        : {
+            expectedDigest: digestCheck.expectedDigest,
+            actualDigest: digestCheck.actualDigest ?? null,
+          }),
+    });
+    if (freshness.fresh) {
+      return {
+        kind: 'cached',
+        variant: {
+          path: targetPath,
+          fileName,
+          width,
+          height: freshness.height,
+          format,
+          bytes: freshness.bytes,
+          sha256: await sha256File(targetPath),
+          cached: true,
+        },
+      };
+    }
   }
 
-  if (signal?.aborted === true) {
+  if (isAborted(signal)) {
     throw abortedError(input.absPath);
   }
 
   const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
   try {
     const source = await getPreparedSource();
+    if (isAborted(signal)) {
+      throw abortedError(input.absPath);
+    }
     const info = await encodeToFile(
       source,
       tmpPath,
       width,
       format,
-      input.protection,
+      effectiveProtection,
       normalizeVariantRotation(input.rotation),
+      logoBytes,
     );
     const encodedSha = await sha256File(tmpPath);
-    await rename(tmpPath, targetPath);
     return {
-      path: targetPath,
-      fileName,
-      width: info.width,
-      height: info.height,
-      format,
-      bytes: info.size,
-      sha256: encodedSha,
-      cached: false,
+      kind: 'staged',
+      tmpPath,
+      targetPath,
+      variant: {
+        path: targetPath,
+        fileName,
+        width: info.width,
+        height: info.height,
+        format,
+        bytes: info.size,
+        sha256: encodedSha,
+        cached: false,
+      },
     };
   } catch (error) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    await rmWithRetry(tmpPath).catch(() => undefined);
+    if (error instanceof MediaError) {
+      throw error;
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    const fallbackCode = isSharpDecodeErrorMessage(msg)
+      ? MEDIA_ERROR_CODES.decodeFailed
+      : MEDIA_ERROR_CODES.encodeFailed;
     throw asMediaError(
       error,
-      MEDIA_ERROR_CODES.encodeFailed,
-      `编码 ${format} ${width}px 派生图失败（${input.absPath}）`,
+      fallbackCode,
+      fallbackCode === MEDIA_ERROR_CODES.decodeFailed
+        ? `解码输入图以生成 ${format} ${width}px 派生图失败（${input.absPath}）`
+        : `编码 ${format} ${width}px 派生图失败（${input.absPath}）`,
       input.absPath,
     );
   }
 }
 
+async function resolveEffectiveProtectionAndLogo(
+  protection: VariantProtectionConfig | undefined,
+): Promise<{
+  readonly effectiveProtection: VariantProtectionConfig | undefined;
+  readonly logoBytes: Buffer | undefined;
+}> {
+  const wm = protection?.watermark;
+  if (
+    protection === undefined ||
+    wm === undefined ||
+    !wm.enabled ||
+    wm.mode !== 'logo' ||
+    typeof wm.logoAbsPath !== 'string' ||
+    wm.logoAbsPath.trim().length === 0
+  ) {
+    return { effectiveProtection: protection, logoBytes: undefined };
+  }
+
+  const logoAbsPath = wm.logoAbsPath;
+  const hasFallbackText = typeof wm.text === 'string' && wm.text.trim().length > 0;
+  let logoBytes: Buffer | undefined;
+  try {
+    logoBytes = await readFile(logoAbsPath);
+  } catch (error) {
+    if (!hasFallbackText) {
+      throw new MediaError(
+        MEDIA_ERROR_CODES.decodeFailed,
+        `水印徽标文件无法读取且未设置文字兜底（${logoAbsPath}）`,
+        { cause: error, path: logoAbsPath },
+      );
+    }
+    return { effectiveProtection: protection, logoBytes: undefined };
+  }
+
+  if (logoBytes.byteLength === 0 || logoBytes.byteLength > MAX_SOURCE_FILE_BYTES) {
+    if (!hasFallbackText) {
+      throw new MediaError(
+        MEDIA_ERROR_CODES.decodeFailed,
+        `水印徽标文件为空或超出安全体积上限（${logoAbsPath}）`,
+        { path: logoAbsPath },
+      );
+    }
+    return { effectiveProtection: protection, logoBytes: undefined };
+  }
+
+  if (typeof wm.logoSha256 === 'string' && wm.logoSha256.length > 0) {
+    return { effectiveProtection: protection, logoBytes };
+  }
+
+  const computedSha = sha256Hex(logoBytes);
+  return {
+    effectiveProtection: {
+      ...protection,
+      watermark: {
+        ...wm,
+        logoSha256: computedSha,
+      },
+    },
+    logoBytes,
+  };
+}
+
 /**
- * 生成一张原图的全部派生文件（宽度 × 格式），已存在的复用。
+ * 两阶段原子生成一张原图的全部派生文件（宽度 × 格式），已存在的按参数摘要复用。
  *
- * 纯函数式边界：只读 `absPath`、只写 `outDir`，不读 `.lock`、不写 manifest、不改项目结构。
- * 返回派生文件列表而不是 AssetArtifact：`assetId` / `usedBy` 属于 compose 与
- * project-io 的知识，media 不知道也不该猜。
- *
- * 失败用 `MediaError` 抛出（`MEDIA_INVALID_INPUT` / `MEDIA_MISSING_FILE` /
- * `MEDIA_ENCODE_FAILED` / `MEDIA_ABORTED`）。**偏差**：契约签名是
- * `Promise<Result<AssetArtifact>>`，但 core-schema 尚未实装 Result、diagnostics 也还没有
- * media 解码/编码 code，本包不伪造诊断，先抛带稳定错误码的异常，待 Result 落地再包一层。
- *
- * 并发：传 `pool` 则并行（受池上限约束），不传则串行，避免无界并发。
+ * - 阶段 1：全部需要重绘的档位先写入唯一 `.tmp` 文件并计算指纹；并行模式下通过 `Promise.allSettled`
+ *   等待所有已启动任务结束，任一失败或中止时统一清理全部 `.tmp` 再抛出，消除孤儿写入与 V1/V2 半成品混写。
+ * - 阶段 2：仅当全部档位成功后，若公共目录 `.psb-digest` 与目标摘要不一致（含存在/缺失切换），
+ *   先清理目录中超出本次计划的旧宽度派生文件，再以 Windows 友好重试 `renameWithRetry` 落位全部新文件，
+ *   最后原子更新或清理 `.psb-digest`（`naming: 'dist'` 绝不写未入清单的 `.psb-digest-*`）。
  */
 export async function renderVariants(
   input: RenderVariantsInput,
@@ -652,12 +868,34 @@ export async function renderVariants(
   if (typeof input.outDir !== 'string' || input.outDir.length === 0) {
     throw new MediaError(MEDIA_ERROR_CODES.invalidInput, 'outDir 不能为空');
   }
-  if (typeof input.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(input.sha256)) {
+  if (typeof input.sha256 !== 'string' || !SHA256_RE.test(input.sha256)) {
     throw new MediaError(
       MEDIA_ERROR_CODES.invalidInput,
       `sha256 必须是 64 位小写十六进制：${input.sha256}`,
     );
   }
+  if (!Number.isInteger(plan.sourceWidth) || plan.sourceWidth <= 0) {
+    throw new MediaError(
+      MEDIA_ERROR_CODES.invalidInput,
+      `sourceWidth 必须是正整数：${plan.sourceWidth}`,
+    );
+  }
+  if (!Number.isInteger(plan.sourceHeight) || plan.sourceHeight <= 0) {
+    throw new MediaError(
+      MEDIA_ERROR_CODES.invalidInput,
+      `sourceHeight 必须是正整数：${plan.sourceHeight}`,
+    );
+  }
+
+  if (isAborted(signal)) {
+    throw abortedError(input.absPath);
+  }
+
+  const rotation = normalizeVariantRotation(input.rotation);
+  const naming = input.naming ?? 'dist';
+  const { effectiveProtection, logoBytes } = await resolveEffectiveProtectionAndLogo(
+    input.protection,
+  );
 
   try {
     await mkdir(input.outDir, { recursive: true });
@@ -670,73 +908,160 @@ export async function renderVariants(
     );
   }
 
-  const rotation = normalizeVariantRotation(input.rotation);
-  const naming = input.naming ?? 'dist';
-  const sidecarPath = digestSidecarPath(input.outDir, input.sha256, naming);
-  const storedSidecarDigest = await readSidecarDigest(sidecarPath);
-  const currentSidecarDigest = protectionParamsDigest(input.protection, rotation);
-  const protectionActive = hasActiveProtection(input.protection);
+  const isPublic = naming === 'public';
+  const sidecarPath = path.join(input.outDir, '.psb-digest');
+  const storedSidecarDigest = isPublic ? await readDirectoryDigest(input.outDir) : null;
+  const currentSidecarDigest = protectionParamsDigest(effectiveProtection, rotation);
+  const protectionActive = hasActiveProtection(effectiveProtection);
   const sidecarActive = protectionActive || rotation !== 0;
-  const enforceDigest = sidecarActive || storedSidecarDigest !== null;
+
+  // public 目录：只要目标有保护/旋转且摘要不匹配，或目标无保护/旋转却残留旧 .psb-digest，均视为摘要失配。
+  const digestMismatched =
+    isPublic &&
+    ((sidecarActive && storedSidecarDigest !== currentSidecarDigest) ||
+      (!sidecarActive && storedSidecarDigest !== null));
+
+  // dist 目录不写 .psb-digest-*；带保护或旋转时禁用无摘要缓存复用，避免复用旧无水印/未旋转产物。
+  const allowCacheReuse = isPublic ? !digestMismatched : !sidecarActive;
+  const enforceDigest = isPublic && (sidecarActive || storedSidecarDigest !== null);
   const digestCheck = enforceDigest
     ? { expectedDigest: currentSidecarDigest, actualDigest: storedSidecarDigest }
     : {};
 
-  const slots: { width: number; format: VariantFormat }[] = [];
+  const slots: { width: number; format: VariantFormat; fileName: string }[] = [];
+  const plannedFileNames = new Set<string>();
   for (const width of plan.widths) {
     for (const format of plan.formats) {
-      slots.push({ width, format });
+      const fileName = variantFileName(input.sha256, width, format, naming);
+      slots.push({ width, format, fileName });
+      plannedFileNames.add(fileName);
     }
   }
 
   let preparedPromise: Promise<PreparedSource> | undefined;
   const getPreparedSource = (): Promise<PreparedSource> => {
     if (preparedPromise === undefined) {
-      preparedPromise = prepareSource(input.absPath, input.sourceBuffer);
+      preparedPromise = prepareSource(input.absPath, input.sourceBuffer, { includeIccTiff: true });
     }
     return preparedPromise;
   };
 
-  const jobs = slots.map(({ width, format }) => {
-    const fileName = variantFileName(input.sha256, width, format, naming);
-    return async (): Promise<RenderedVariant> =>
-      renderOne(input, plan, width, format, fileName, getPreparedSource, digestCheck, signal);
+  const jobs = slots.map(({ width, format, fileName }) => {
+    return async (): Promise<StagedSlotOutcome> =>
+      stageOne(
+        input,
+        plan,
+        width,
+        format,
+        fileName,
+        effectiveProtection,
+        logoBytes,
+        getPreparedSource,
+        allowCacheReuse,
+        digestCheck,
+        signal,
+      );
   });
 
-  const variants: RenderedVariant[] = [];
+  // 阶段 1：全部编码至临时文件，等待所有已启动任务结束，失败/中止时统一清理临时文件。
+  const outcomes: StagedSlotOutcome[] = [];
   if (pool === undefined) {
-    for (const job of jobs) {
-      if (signal?.aborted === true) {
-        throw abortedError(input.absPath);
+    try {
+      for (const job of jobs) {
+        if (isAborted(signal)) {
+          throw abortedError(input.absPath);
+        }
+        outcomes.push(await job());
       }
-      variants.push(await job());
+    } catch (error) {
+      await Promise.all(
+        outcomes
+          .filter(
+            (item): item is Extract<StagedSlotOutcome, { kind: 'staged' }> =>
+              item.kind === 'staged',
+          )
+          .map((item) => rmWithRetry(item.tmpPath).catch(() => undefined)),
+      );
+      throw error;
     }
   } else {
-    variants.push(...(await Promise.all(jobs.map((job) => pool.run(job, signal)))));
+    const settled = await Promise.allSettled(jobs.map((job) => pool.run(job, signal)));
+    let firstError: unknown;
+    let hasFailure = false;
+    for (const entry of settled) {
+      if (entry.status === 'fulfilled') {
+        outcomes.push(entry.value);
+      } else if (!hasFailure) {
+        hasFailure = true;
+        firstError = entry.reason;
+      }
+    }
+    if (hasFailure || isAborted(signal)) {
+      await Promise.all(
+        outcomes
+          .filter(
+            (item): item is Extract<StagedSlotOutcome, { kind: 'staged' }> =>
+              item.kind === 'staged',
+          )
+          .map((item) => rmWithRetry(item.tmpPath).catch(() => undefined)),
+      );
+      throw hasFailure ? firstError : abortedError(input.absPath);
+    }
   }
 
-  if (sidecarActive) {
-    if (storedSidecarDigest !== currentSidecarDigest) {
-      await writeSidecarDigestAtomic(sidecarPath, currentSidecarDigest);
+  // 阶段 2：全部槽位已就绪且未中止，按顺序清理过期旧档位、带重试原子落位并更新 .psb-digest。
+  if (isPublic && digestMismatched) {
+    await pruneOutOfPlanPublicVariants(input.outDir, plannedFileNames);
+  }
+
+  const stagedItems = outcomes.filter(
+    (item): item is Extract<StagedSlotOutcome, { kind: 'staged' }> => item.kind === 'staged',
+  );
+  let committedCount = 0;
+  try {
+    for (const item of stagedItems) {
+      await renameWithRetry(item.tmpPath, item.targetPath);
+      committedCount += 1;
     }
-  } else if (storedSidecarDigest !== null) {
-    try {
-      await rm(sidecarPath, { force: true });
-    } catch (error) {
-      if (!isEnoent(error)) {
-        throw asMediaError(
-          error,
-          MEDIA_ERROR_CODES.ioFailed,
-          `清理旧派生摘要文件失败（${sidecarPath}）`,
-          sidecarPath,
-        );
+  } catch (error) {
+    await Promise.all(
+      stagedItems
+        .slice(committedCount)
+        .map((item) => rmWithRetry(item.tmpPath).catch(() => undefined)),
+    );
+    throw asMediaError(
+      error,
+      MEDIA_ERROR_CODES.ioFailed,
+      `落位派生图失败（${input.outDir}）`,
+      input.outDir,
+    );
+  }
+
+  if (isPublic) {
+    if (sidecarActive) {
+      if (storedSidecarDigest !== currentSidecarDigest) {
+        await writeSidecarDigestAtomic(sidecarPath, currentSidecarDigest);
+      }
+    } else if (storedSidecarDigest !== null) {
+      try {
+        await rmWithRetry(sidecarPath);
+      } catch (error) {
+        if (!isEnoent(error)) {
+          throw asMediaError(
+            error,
+            MEDIA_ERROR_CODES.ioFailed,
+            `清理旧派生摘要文件失败（${sidecarPath}）`,
+            sidecarPath,
+          );
+        }
       }
     }
   }
 
+  const variants = outcomes.map((item) => item.variant);
   return {
     variants,
-    paramsDigest: variantParamsDigest(plan.widths, plan.formats, input.protection, rotation),
+    paramsDigest: variantParamsDigest(plan.widths, plan.formats, effectiveProtection, rotation),
     cached: variants.every((variant) => variant.cached),
   };
 }
@@ -807,7 +1132,7 @@ function softenAmbientRgb(rMean: number, gMean: number, bMean: number): string {
  * 提取图像旋正（原片 EXIF Orientation + 可选顺时针 `rotation`）后上半区与下半区的柔和真实平均色（ADR-0104 / D-305）。
  *
  * 复用覆盖普通 JPEG/PNG/WebP/TIFF、`HEIC` 与 8 种相机 `RAW` 的安全只读解码通道，
- * 缩放至 `16×16` `srgb` 网格（透明通道混合中性灰底），输出标准小写 `#rrggbb`。
+ * 对 HEIC 直接传入 raw RGBA 而不构造全量未压缩 TIFF 副本，缩放至 `16×16` `srgb` 网格输出标准小写 `#rrggbb`。
  */
 export async function extractAmbientColors(
   absPath: string,
@@ -817,7 +1142,7 @@ export async function extractAmbientColors(
     throw new MediaError(MEDIA_ERROR_CODES.invalidInput, 'absPath 不能为空');
   }
   const rotation = normalizeVariantRotation(options?.rotation);
-  const source = await prepareSource(absPath, options?.sourceBuffer);
+  const source = await prepareSource(absPath, options?.sourceBuffer, { includeIccTiff: false });
 
   const gridSize = 16;
   const halfRows = gridSize / 2;

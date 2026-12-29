@@ -19,6 +19,7 @@ interface SharpInstance {
   withExif(exif: SharpExifOptions): SharpInstance;
   jpeg(): SharpInstance;
   png(): SharpInstance;
+  webp(): SharpInstance;
   toFile(path: string): Promise<unknown>;
   toBuffer(): Promise<Buffer>;
 }
@@ -246,5 +247,149 @@ describe('media exifr extraction & privacy sanitization', () => {
     expect(result.exif.readOk).toBe(true);
     expect(result.exif.camera).toBe('Canon EOS R6');
     expect(result.exif.capturedAt).toBeNull();
+  });
+
+  it('保留 OffsetTimeOriginal / SubSecTimeOriginal 并以本地挂钟时间格式化拍摄时间（P2-19）', async () => {
+    const dir = await makeTempDir('media-exif-offset');
+    const withSubsecPath = join(dir, 'with-offset-subsec.jpg');
+    const noSubsecPath = join(dir, 'with-offset-only.jpg');
+    const negOffsetPath = join(dir, 'neg-offset.jpg');
+
+    await sharp({
+      create: { width: 16, height: 12, channels: 3, background: { r: 20, g: 30, b: 40 } },
+    })
+      .withExif({
+        IFD0: { Make: 'SONY', Model: 'ILCE-7M4' },
+        IFD2: {
+          DateTimeOriginal: '2026:07:15 20:30:00',
+          OffsetTimeOriginal: '+08:00',
+          SubSecTimeOriginal: '45',
+        },
+      })
+      .jpeg()
+      .toFile(withSubsecPath);
+
+    const res1 = await extractImageExif(withSubsecPath);
+    expect(res1.exif.capturedAt).toBe('2026-07-15T20:30:00.450+08:00');
+    const capturedParam1 = res1.params.find((item) => item.key === 'capturedAt');
+    expect(capturedParam1?.value).toBe('2026-07-15 20:30:00');
+
+    await sharp({
+      create: { width: 16, height: 12, channels: 3, background: { r: 20, g: 30, b: 40 } },
+    })
+      .withExif({
+        IFD0: { Make: 'SONY', Model: 'ILCE-7M4' },
+        IFD2: {
+          DateTimeOriginal: '2026:07:15 20:30:00',
+          OffsetTimeOriginal: '+08:00',
+        },
+      })
+      .jpeg()
+      .toFile(noSubsecPath);
+
+    const res2 = await extractImageExif(noSubsecPath);
+    expect(res2.exif.capturedAt).toBe('2026-07-15T20:30:00+08:00');
+    expect(buildExifParamItems(res2.exif).find((i) => i.key === 'capturedAt')?.value).toBe(
+      '2026-07-15 20:30:00',
+    );
+
+    await sharp({
+      create: { width: 16, height: 12, channels: 3, background: { r: 20, g: 30, b: 40 } },
+    })
+      .withExif({
+        IFD2: {
+          DateTimeOriginal: '2026:01:02 03:04:05',
+          OffsetTimeOriginal: '-05:00',
+        },
+      })
+      .jpeg()
+      .toFile(negOffsetPath);
+
+    const res3 = await extractImageExif(negOffsetPath);
+    expect(res3.exif.capturedAt).toBe('2026-01-02T03:04:05-05:00');
+    expect(res3.params.find((i) => i.key === 'capturedAt')?.value).toBe('2026-01-02 03:04:05');
+  });
+
+  it('0.4s/0.3s 小数快门不误算为 1/3s，支持 ISO > 65535 与 LensSpecification 兜底（P2-19）', async () => {
+    const dir = await makeTempDir('media-exif-shutter-iso-lens');
+    const photoA = join(dir, 'shutter-04-high-iso-zoom.jpg');
+    const photoB = join(dir, 'shutter-03-sos-prime.jpg');
+
+    await sharp({
+      create: { width: 16, height: 12, channels: 3, background: { r: 50, g: 50, b: 50 } },
+    })
+      .withExif({
+        IFD0: { Make: 'SONY', Model: 'ILCE-7SM3' },
+        IFD2: {
+          ExposureTime: '2/5',
+          ISOSpeedRatings: '65535',
+          RecommendedExposureIndex: '102400',
+          LensSpecification: '24/1 70/1 28/10 28/10',
+        },
+      })
+      .jpeg()
+      .toFile(photoA);
+
+    const resA = await extractImageExif(photoA);
+    expect(resA.exif.shutter).toBe('0.4s');
+    expect(resA.exif.iso).toBe(102400);
+    expect(resA.exif.lens).toBe('24-70mm f/2.8');
+
+    await sharp({
+      create: { width: 16, height: 12, channels: 3, background: { r: 50, g: 50, b: 50 } },
+    })
+      .withExif({
+        IFD0: { Make: 'LEICA', Model: 'M11' },
+        IFD2: {
+          ExposureTime: '3/10',
+          StandardOutputSensitivity: '12800',
+          LensSpecification: '50/1 50/1 14/10 14/10',
+        },
+      })
+      .jpeg()
+      .toFile(photoB);
+
+    const resB = await extractImageExif(photoB);
+    expect(resB.exif.shutter).toBe('0.3s');
+    expect(resB.exif.iso).toBe(12800);
+    expect(resB.exif.lens).toBe('50mm f/1.4');
+  });
+
+  it('WebP 正常提取 EXIF，手动镜头缺标签 JPEG 不触发多余解析（P2-24）', async () => {
+    const dir = await makeTempDir('media-exif-webp-manual');
+    const webpPath = join(dir, 'camera.webp');
+    const manualJpgPath = join(dir, 'manual-lens.jpg');
+
+    await sharp({
+      create: { width: 16, height: 12, channels: 3, background: { r: 60, g: 70, b: 80 } },
+    })
+      .withExif({
+        IFD0: { Make: 'NIKON CORPORATION', Model: 'NIKON Zf' },
+        IFD2: { FocalLength: '40/1', FNumber: '20/10', ISOSpeedRatings: '400' },
+      })
+      .webp()
+      .toFile(webpPath);
+
+    const webpExif = await extractImageExif(webpPath);
+    expect(webpExif.exif.readOk).toBe(true);
+    expect(webpExif.exif.camera).toBe('NIKON Zf');
+    expect(webpExif.exif.focalLength).toBe('40mm');
+    expect(webpExif.exif.iso).toBe(400);
+
+    await sharp({
+      create: { width: 16, height: 12, channels: 3, background: { r: 60, g: 70, b: 80 } },
+    })
+      .withExif({
+        IFD0: { Make: 'LEICA', Model: 'M10' },
+        IFD2: { DateTimeOriginal: '2026:05:01 10:00:00' },
+      })
+      .jpeg()
+      .toFile(manualJpgPath);
+
+    const manualExif = await extractImageExif(manualJpgPath);
+    expect(manualExif.exif.readOk).toBe(true);
+    expect(manualExif.exif.camera).toBe('LEICA M10');
+    expect(manualExif.exif.lens).toBeNull();
+    expect(manualExif.exif.capturedAt).toBe('2026-05-01T10:00:00.000Z');
   });
 });

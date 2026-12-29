@@ -1,9 +1,10 @@
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-import sharp, { type Metadata, type OutputInfo, type OverlayOptions } from 'sharp';
+import type { Metadata, OutputInfo, OverlayOptions } from 'sharp';
 
 import { MEDIA_ERROR_CODES, MediaError, asMediaError } from './errors.js';
+import { openSharp } from './sharp-config.js';
 
 export type ContactSheetToneTag = 'low-key' | 'mid-tone' | 'high-key';
 export type ContactSheetAspect = 'landscape' | 'portrait' | 'square';
@@ -232,27 +233,26 @@ function buildBadgeSvg(badge: string): Buffer {
   return Buffer.from(svg, 'utf8');
 }
 
-async function computeLumaAvg(imageBuffer: Buffer): Promise<number> {
-  const { data, info } = await sharp(imageBuffer)
-    .rotate()
-    .flatten({ background: { r: 20, g: 22, b: 26 } })
-    .toColorspace('srgb')
-    .resize({ width: 16, height: 16, fit: 'fill' })
-    .removeAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-
-  const channels = info.channels;
-  const pixelCount = Math.max(1, info.width * info.height);
+function computeLumaAvgFromRaw(
+  data: Buffer,
+  width: number,
+  height: number,
+  channels: number,
+): number {
+  const pixelCount = Math.max(1, width * height);
+  // 稀疏均匀采样或全像素求均值（缩略图 <= 640x640，步长 2 即可兼顾精度与速度）。
+  const step = pixelCount > 4096 ? 4 : 1;
   let sum = 0;
-  for (let i = 0; i < pixelCount; i += 1) {
+  let sampled = 0;
+  for (let i = 0; i < pixelCount; i += step) {
     const offset = i * channels;
     const r = (data[offset] ?? 0) / 255;
     const g = (data[offset + 1] ?? 0) / 255;
     const b = (data[offset + 2] ?? 0) / 255;
     sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    sampled += 1;
   }
-  return Math.round((sum / pixelCount) * 1000) / 1000;
+  return Math.round((sum / Math.max(1, sampled)) * 1000) / 1000;
 }
 
 /**
@@ -326,6 +326,18 @@ export async function generateContactSheet(
   const thumbMaxW = Math.max(32, cellWidth - innerPad * 2);
   const thumbMaxH = Math.max(32, cellHeight - innerPad * 2);
 
+  // 所有单元格共享同一尺寸底框，仅生成一次并复用。
+  const frameBg = await openSharp({
+    create: {
+      width: cellWidth,
+      height: cellHeight,
+      channels: 4,
+      background: { r: 20, g: 22, b: 26, alpha: 1 },
+    },
+  })
+    .png({ compressionLevel: 1 })
+    .toBuffer();
+
   const composites: OverlayOptions[] = [];
   const cells: ContactSheetCell[] = [];
 
@@ -354,15 +366,22 @@ export async function generateContactSheet(
     let cellThumb: { readonly data: Buffer; readonly info: OutputInfo };
     let lumaAvg: number;
     try {
-      const baseSharp = sharp(fileBytes);
-      meta = await baseSharp.metadata();
-      cellThumb = await sharp(fileBytes)
+      meta = await openSharp(fileBytes).metadata();
+      // 单次像素解码：直接输出紧凑 sRGB raw 像素用于合成与亮度统计，避免 3 次重复解码 WebP。
+      cellThumb = await openSharp(fileBytes)
         .rotate()
         .flatten({ background: { r: 20, g: 22, b: 26 } })
+        .toColorspace('srgb')
         .resize({ width: thumbMaxW, height: thumbMaxH, fit: 'inside' })
-        .png({ compressionLevel: 1 })
+        .removeAlpha()
+        .raw()
         .toBuffer({ resolveWithObject: true });
-      lumaAvg = await computeLumaAvg(fileBytes);
+      lumaAvg = computeLumaAvgFromRaw(
+        cellThumb.data,
+        cellThumb.info.width,
+        cellThumb.info.height,
+        cellThumb.info.channels,
+      );
     } catch (error) {
       throw asMediaError(
         error,
@@ -381,22 +400,20 @@ export async function generateContactSheet(
     const aspect = entry.aspect ?? classifyAspect(srcW, srcH);
     const toneTag = classifyToneTag(lumaAvg);
 
-    const frameBg = await sharp({
-      create: {
-        width: cellWidth,
-        height: cellHeight,
-        channels: 4,
-        background: { r: 20, g: 22, b: 26, alpha: 1 },
-      },
-    })
-      .png({ compressionLevel: 1 })
-      .toBuffer();
-
     const thumbLeft = cellLeft + Math.floor((cellWidth - cellThumb.info.width) / 2);
     const thumbTop = cellTop + Math.floor((cellHeight - cellThumb.info.height) / 2);
 
     composites.push({ input: frameBg, left: cellLeft, top: cellTop });
-    composites.push({ input: cellThumb.data, left: thumbLeft, top: thumbTop });
+    composites.push({
+      input: cellThumb.data,
+      raw: {
+        width: cellThumb.info.width,
+        height: cellThumb.info.height,
+        channels: cellThumb.info.channels,
+      },
+      left: thumbLeft,
+      top: thumbTop,
+    });
     composites.push({ input: buildBadgeSvg(badge), left: cellLeft + 6, top: cellTop + 6 });
 
     cells.push({
@@ -410,7 +427,7 @@ export async function generateContactSheet(
   }
 
   try {
-    const webpBuffer = await sharp({
+    const webpBuffer = await openSharp({
       create: {
         width,
         height,
@@ -434,7 +451,8 @@ export async function generateContactSheet(
 }
 
 /**
- * 纯内存将已有预览图规范缩放为不超过 `maxWidth`（默认 640px）的 WebP。
+ * 纯内存将已有预览图规范缩放为不超过 `maxWidth`（默认 640px）的静态无元数据 WebP。
+ * 拒绝透传动图 WebP 与未剥离 EXIF/XMP/IPTC 的输入；所有异常统一封装为 `MediaError`。
  */
 export async function normalizePreviewWebp(
   bytes: Uint8Array | Buffer,
@@ -442,14 +460,30 @@ export async function normalizePreviewWebp(
 ): Promise<Buffer> {
   const safeMaxWidth = clampInt(maxWidth, 640, 1, 16_384);
   const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-  const meta = await sharp(buf).metadata();
-  const orientation = meta.orientation ?? 1;
-  if (meta.format === 'webp' && orientation === 1 && (meta.width ?? 0) <= safeMaxWidth) {
-    return buf;
+  if (buf.byteLength === 0) {
+    throw new MediaError(MEDIA_ERROR_CODES.decodeFailed, '规范化预览 WebP 失败：输入缓冲为空');
   }
-  return sharp(buf)
-    .rotate()
-    .resize({ width: safeMaxWidth, withoutEnlargement: true })
-    .webp({ quality: 82, effort: 4 })
-    .toBuffer();
+  try {
+    const meta = await openSharp(buf).metadata();
+    const orientation = meta.orientation ?? 1;
+    const isAnimated = (meta.pages ?? 1) > 1;
+    const hasMetadata =
+      meta.exif !== undefined || meta.xmp !== undefined || meta.iptc !== undefined;
+    if (
+      meta.format === 'webp' &&
+      orientation === 1 &&
+      (meta.width ?? 0) <= safeMaxWidth &&
+      !isAnimated &&
+      !hasMetadata
+    ) {
+      return buf;
+    }
+    return await openSharp(buf, { page: 0 })
+      .rotate()
+      .resize({ width: safeMaxWidth, withoutEnlargement: true })
+      .webp({ quality: 82, effort: 4 })
+      .toBuffer();
+  } catch (error) {
+    throw asMediaError(error, MEDIA_ERROR_CODES.decodeFailed, '规范化预览 WebP 失败');
+  }
 }

@@ -52,6 +52,9 @@ export function planVariants(meta: ImageMeta, preset: VariantPreset = {}): Varia
   if (!Number.isInteger(meta.width) || meta.width <= 0) {
     throw new MediaError(MEDIA_ERROR_CODES.invalidInput, `原图宽度非法：${meta.width}`);
   }
+  if (!Number.isInteger(meta.height) || meta.height <= 0) {
+    throw new MediaError(MEDIA_ERROR_CODES.invalidInput, `原图高度非法：${meta.height}`);
+  }
   const maxWidth = normalizeMaxWidth(preset.maxWidth);
   const cap = Math.min(meta.width, maxWidth);
   const below = VARIANT_WIDTHS.filter((width) => width < cap);

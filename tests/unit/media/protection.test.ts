@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -9,10 +9,13 @@ import {
   computeExifFrameTotalHeight,
 } from '../../../packages/core-schema/src/index.js';
 import {
+  MEDIA_ERROR_CODES,
+  applyProtectionTransform,
   computeExifFrameStripHeight as mediaStripHeight,
   computeExifFrameTotalHeight as mediaTotalHeight,
   planVariants,
   protectionParamsDigest,
+  readDirectoryDigest,
   readImageMeta,
   renderVariants,
   sha256File,
@@ -273,5 +276,188 @@ describe('@psb/media 无损水印与 EXIF 底框保护', () => {
     expect(rOff.cached).toBe(false);
     expect(rOff.variants[0]?.height).toBe(Math.round((480 * 600) / 1000));
     expect(existsSync(path.join(outDir, '.psb-digest'))).toBe(false);
+  });
+
+  it('徽标缺失或损坏且未配置文字兜底时抛出 MEDIA_DECODE_FAILED，绝不静默输出无水印图（P2-23）', async () => {
+    const brokenLogo = path.join(scratch, 'broken-logo.png');
+    await writeFile(brokenLogo, 'not-a-valid-image', 'utf8');
+
+    await expect(
+      renderVariants(
+        {
+          absPath: sourcePath,
+          sha256: sourceSha,
+          outDir: path.join(scratch, 'logo-missing-no-text'),
+          naming: 'public',
+          protection: {
+            watermark: {
+              enabled: true,
+              mode: 'logo',
+              text: '',
+              logoAbsPath: path.join(scratch, 'missing-logo-strict.png'),
+            },
+          },
+        },
+        { ...plan, widths: [480] },
+      ),
+    ).rejects.toMatchObject({ code: MEDIA_ERROR_CODES.decodeFailed });
+
+    await expect(
+      renderVariants(
+        {
+          absPath: sourcePath,
+          sha256: sourceSha,
+          outDir: path.join(scratch, 'logo-corrupt-no-text'),
+          naming: 'public',
+          protection: {
+            watermark: {
+              enabled: true,
+              mode: 'logo',
+              text: '   ',
+              logoAbsPath: brokenLogo,
+            },
+          },
+        },
+        { ...plan, widths: [480] },
+      ),
+    ).rejects.toMatchObject({ code: MEDIA_ERROR_CODES.decodeFailed });
+  });
+
+  it('不传 logoSha256 时自动按徽标字节求哈希写入 .psb-digest，原地替换徽标自动失效重建（P2-23）', async () => {
+    const mutableLogo = path.join(scratch, 'mutable-logo.png');
+    const outDir = path.join(scratch, 'logo-auto-sha');
+    const logo1 = await sharp({
+      create: {
+        width: 40,
+        height: 20,
+        channels: 4,
+        background: { r: 255, g: 255, b: 255, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+    await writeFile(mutableLogo, logo1);
+
+    const cfg: VariantProtectionConfig = {
+      watermark: {
+        enabled: true,
+        mode: 'logo',
+        position: 'bottom-right',
+        opacity: 0.7,
+        scale: 0.16,
+        margin: 0.03,
+        logoAbsPath: mutableLogo,
+      },
+    };
+    const first = await renderVariants(
+      { absPath: sourcePath, sha256: sourceSha, outDir, naming: 'public', protection: cfg },
+      { ...plan, widths: [480] },
+    );
+    expect(first.cached).toBe(false);
+    const digest1 = await readDirectoryDigest(outDir);
+    expect(digest1).toMatch(/^[0-9a-f]{64}$/u);
+
+    // 同一徽标字节二次调用命中缓存
+    const hit = await renderVariants(
+      { absPath: sourcePath, sha256: sourceSha, outDir, naming: 'public', protection: cfg },
+      { ...plan, widths: [480] },
+    );
+    expect(hit.cached).toBe(true);
+
+    // 原地替换徽标字节：即使未显式传 logoSha256 也必须自动失效并重绘
+    const logo2 = await sharp({
+      create: {
+        width: 40,
+        height: 20,
+        channels: 4,
+        background: { r: 20, g: 220, b: 80, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+    await writeFile(mutableLogo, logo2);
+
+    const rebuilt = await renderVariants(
+      { absPath: sourcePath, sha256: sourceSha, outDir, naming: 'public', protection: cfg },
+      { ...plan, widths: [480] },
+    );
+    expect(rebuilt.cached).toBe(false);
+    const digest2 = await readDirectoryDigest(outDir);
+    expect(digest2).not.toBe(digest1);
+  });
+
+  it('宽体大写拉丁水印不裁切，且 Display P3 广色域图合成彩色徽标不出现严重色偏（P2-23）', async () => {
+    const outWideText = await renderVariants(
+      {
+        absPath: sourcePath,
+        sha256: sourceSha,
+        outDir: path.join(scratch, 'wide-latin-wm'),
+        naming: 'public',
+        protection: {
+          watermark: {
+            enabled: true,
+            mode: 'text',
+            text: 'WWWWWWWWWWWWWWWW',
+            position: 'center',
+            opacity: 0.85,
+            scale: 0.25,
+            margin: 0.03,
+          },
+        },
+      },
+      { ...plan, widths: [480] },
+    );
+    expect(outWideText.variants[0]?.width).toBe(480);
+
+    // Display P3 图像叠加 sRGB 绿色徽标 (50, 200, 50)
+    const greenLogoPath = path.join(scratch, 'green-srgb-logo.png');
+    await sharp({
+      create: {
+        width: 40,
+        height: 40,
+        channels: 4,
+        background: { r: 50, g: 200, b: 50, alpha: 1 },
+      },
+    })
+      .png()
+      .toFile(greenLogoPath);
+
+    const p3BasePng = await (
+      sharp as unknown as (input: unknown) => {
+        withIccProfile(profile: string): { png(): { toBuffer(): Promise<Buffer> } };
+      }
+    )({
+      create: { width: 200, height: 200, channels: 3, background: { r: 30, g: 30, b: 30 } },
+    })
+      .withIccProfile('p3')
+      .png()
+      .toBuffer();
+
+    const transformed = await applyProtectionTransform(p3BasePng, 200, 200, {
+      watermark: {
+        enabled: true,
+        mode: 'logo',
+        position: 'center',
+        opacity: 0.95,
+        scale: 0.25,
+        margin: 0.02,
+        logoAbsPath: greenLogoPath,
+      },
+    });
+    const outBuf = await transformed.pipeline.png().toBuffer();
+    const outMeta = (await sharp(outBuf).metadata()) as { icc?: Buffer };
+    expect(outMeta.icc?.byteLength ?? 0).toBeGreaterThanOrEqual(128);
+
+    // 转换回 sRGB 核验中心绿色徽标未发生 (0, 203, 0) 级别的过饱和色偏
+    const { data, info } = await sharp(outBuf).raw().toBuffer({ resolveWithObject: true });
+    const cx = Math.floor(info.width / 2);
+    const cy = Math.floor(info.height / 2);
+    const idx = (cy * info.width + cx) * info.channels;
+    const r = data[idx] ?? 0;
+    const g = data[idx + 1] ?? 0;
+    const b = data[idx + 2] ?? 0;
+    expect(r).toBeGreaterThanOrEqual(35);
+    expect(g).toBeGreaterThanOrEqual(175);
+    expect(b).toBeGreaterThanOrEqual(35);
   });
 });

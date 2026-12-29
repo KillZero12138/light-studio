@@ -1,9 +1,10 @@
-import { readFile } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
 
 import exifr from 'exifr';
-import sharp from 'sharp';
 
+import { inspectIsobmffBrand } from './heic.js';
 import { detectRawFormat, extractRawExifBuffers } from './raw.js';
+import { MAX_SOURCE_FILE_BYTES, openSharp } from './sharp-config.js';
 
 /**
  * 相机 EXIF 摘要（与 `@psb/core-schema` 的 `ExifSummary` 结构保持一致；
@@ -59,6 +60,8 @@ const EXIFR_PARSE_OPTIONS = {
   sanitize: true,
   mergeOutput: true,
 } as const;
+
+const HEADER_PROBE_BYTES = 4096;
 
 function emptyExifSummary(): ExifSummary {
   return {
@@ -122,6 +125,49 @@ function formatNumberTrimmed(value: number): string {
   return String(Number(value.toFixed(1)));
 }
 
+function formatLensSpec(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    return cleanText(raw);
+  }
+  if (!Array.isArray(raw) || raw.length < 2) {
+    return null;
+  }
+  const nums = raw.map((item) => positiveFiniteNumber(item));
+  const minFocal = nums[0] ?? null;
+  const maxFocal = nums[1] ?? null;
+  const minFAtMin = nums[2] ?? null;
+  const minFAtMax = nums[3] ?? null;
+  if (minFocal === null) {
+    return null;
+  }
+  const focalPart =
+    maxFocal !== null && Math.abs(maxFocal - minFocal) > 0.05
+      ? `${formatNumberTrimmed(minFocal)}-${formatNumberTrimmed(maxFocal)}mm`
+      : `${formatNumberTrimmed(minFocal)}mm`;
+
+  let aperturePart = '';
+  if (minFAtMin !== null) {
+    aperturePart =
+      minFAtMax !== null && Math.abs(minFAtMax - minFAtMin) > 0.05
+        ? ` f/${formatNumberTrimmed(minFAtMin)}-${formatNumberTrimmed(minFAtMax)}`
+        : ` f/${formatNumberTrimmed(minFAtMin)}`;
+  }
+  return `${focalPart}${aperturePart}`;
+}
+
+function formatLens(tags: Record<string, unknown>): string | null {
+  const lensMake = cleanText(tags['LensMake']);
+  const lensModel = cleanText(tags['LensModel']);
+  if (lensModel !== null) {
+    return joinBrandAndModel(lensMake, lensModel);
+  }
+  const spec = formatLensSpec(tags['LensSpecification'] ?? tags['LensInfo']);
+  if (spec !== null) {
+    return joinBrandAndModel(lensMake, spec);
+  }
+  return null;
+}
+
 function formatFocalLength(tags: Record<string, unknown>): string | null {
   const value =
     positiveFiniteNumber(tags['FocalLength']) ??
@@ -164,17 +210,24 @@ function formatShutter(tags: Record<string, unknown>): string | null {
   if (!Number.isSafeInteger(denominator)) {
     return null;
   }
-  if (denominator >= 2 && (seconds < 0.5 || Math.abs(1 / denominator - seconds) / seconds < 0.02)) {
+  // 始终要求倒数误差 < 2%，确保 0.4s (2/5s)、0.3s、0.6s 等常见小数快门不被错算成 1/3s 或 1/2s。
+  if (denominator >= 2 && Math.abs(1 / denominator - seconds) / seconds < 0.02) {
     return `1/${denominator}s`;
   }
   return `${formatNumberTrimmed(seconds)}s`;
 }
 
 function formatIso(tags: Record<string, unknown>): number | null {
-  const value =
+  const baseIso =
     positiveFiniteNumber(tags['ISO']) ??
     positiveFiniteNumber(tags['ISOSpeedRatings']) ??
     positiveFiniteNumber(tags['PhotographicSensitivity']);
+  const extendedIso =
+    positiveFiniteNumber(tags['RecommendedExposureIndex']) ??
+    positiveFiniteNumber(tags['ISOSpeed']) ??
+    positiveFiniteNumber(tags['StandardOutputSensitivity']);
+  // EXIF 0x8827 为 uint16，ISO > 65535 时会饱和在 65535，优先读取 RecommendedExposureIndex / StandardOutputSensitivity。
+  const value = baseIso !== null && baseIso < 65535 ? baseIso : (extendedIso ?? baseIso);
   if (value === null) {
     return null;
   }
@@ -182,7 +235,39 @@ function formatIso(tags: Record<string, unknown>): number | null {
   return Number.isSafeInteger(rounded) && rounded > 0 ? rounded : null;
 }
 
-function normalizeDateString(raw: string): string | null {
+function normalizeTimezoneOffset(raw: unknown): string | null {
+  const text = cleanText(raw);
+  if (text === null) {
+    return null;
+  }
+  if (text === 'Z' || text === 'z') {
+    return 'Z';
+  }
+  const match = /^([+-])(\d{2}):?(\d{2})$/u.exec(text);
+  if (match === null) {
+    return null;
+  }
+  const [, sign, hhStr, mmStr] = match;
+  const hh = Number(hhStr);
+  const mm = Number(mmStr);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return `${sign}${hhStr}:${mmStr}`;
+}
+
+function normalizeSubsecDigits(raw: unknown): string | null {
+  const text =
+    typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+      ? String(Math.trunc(raw))
+      : cleanText(raw);
+  if (text === null || !/^\d+$/u.test(text)) {
+    return null;
+  }
+  return text.slice(0, 3).padEnd(3, '0');
+}
+
+function normalizeDateString(raw: string, offsetTag?: unknown, subsecTag?: unknown): string | null {
   const trimmed = raw.replaceAll('\0', '').trim();
   if (trimmed === '') {
     return null;
@@ -202,8 +287,8 @@ function normalizeDateString(raw: string): string | null {
     hourStr = '00',
     minuteStr = '00',
     secondStr = '00',
-    subsec,
-    zone,
+    inlineSubsec,
+    inlineZone,
   ] = exifMatch;
   const year = Number(yearStr);
   const month = Number(monthStr);
@@ -237,20 +322,27 @@ function normalizeDateString(raw: string): string | null {
   ) {
     return null;
   }
-  let tz = 'Z';
-  if (zone !== undefined && zone !== 'Z') {
-    const normalizedZone = zone.includes(':') ? zone : `${zone.slice(0, 3)}:${zone.slice(3)}`;
-    const tzHours = Number(normalizedZone.slice(1, 3));
-    const tzMinutes = Number(normalizedZone.slice(4, 6));
-    if (tzHours < 0 || tzHours > 23 || tzMinutes < 0 || tzMinutes > 59) {
+
+  let tz: string | null = null;
+  if (inlineZone !== undefined) {
+    tz = normalizeTimezoneOffset(inlineZone);
+    if (tz === null) {
       return null;
     }
-    tz = normalizedZone;
+  } else if (offsetTag !== undefined) {
+    tz = normalizeTimezoneOffset(offsetTag);
   }
-  const ms = subsec === undefined ? '' : `.${subsec.slice(0, 3).padEnd(3, '0')}`;
-  const candidate = new Date(
-    `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minuteStr}:${secondStr}${ms}${tz}`,
-  );
+  const finalTz = tz ?? 'Z';
+
+  const normalizedSubsec =
+    inlineSubsec !== undefined
+      ? inlineSubsec.slice(0, 3).padEnd(3, '0')
+      : normalizeSubsecDigits(subsecTag);
+
+  const msPart = normalizedSubsec !== null ? `.${normalizedSubsec}` : finalTz === 'Z' ? '.000' : '';
+  const rfc3339 = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minuteStr}:${secondStr}${msPart}${finalTz}`;
+
+  const candidate = new Date(rfc3339);
   if (Number.isNaN(candidate.getTime())) {
     return null;
   }
@@ -258,12 +350,22 @@ function normalizeDateString(raw: string): string | null {
   if (utcYear < 1 || utcYear > 9999) {
     return null;
   }
-  return candidate.toISOString();
+  return rfc3339;
 }
 
 function formatCapturedAt(tags: Record<string, unknown>): string | null {
-  for (const key of ['DateTimeOriginal', 'CreateDate', 'ModifyDate'] as const) {
-    const raw = tags[key];
+  const fallbackOffset =
+    tags['OffsetTimeOriginal'] ?? tags['OffsetTimeDigitized'] ?? tags['OffsetTime'];
+  const candidates: readonly (readonly [string, string, string])[] = [
+    ['DateTimeOriginal', 'OffsetTimeOriginal', 'SubSecTimeOriginal'],
+    ['CreateDate', 'OffsetTimeDigitized', 'SubSecTimeDigitized'],
+    ['ModifyDate', 'OffsetTime', 'SubSecTime'],
+  ];
+
+  for (const [dateKey, offsetKey, subsecKey] of candidates) {
+    const raw = tags[dateKey];
+    const offsetRaw = tags[offsetKey] ?? fallbackOffset;
+    const subsecRaw = tags[subsecKey];
     if (raw instanceof Date) {
       const utcYear = raw.getUTCFullYear();
       if (!Number.isNaN(raw.getTime()) && utcYear >= 1 && utcYear <= 9999) {
@@ -272,7 +374,7 @@ function formatCapturedAt(tags: Record<string, unknown>): string | null {
       continue;
     }
     if (typeof raw === 'string') {
-      const normalized = normalizeDateString(raw);
+      const normalized = normalizeDateString(raw, offsetRaw, subsecRaw);
       if (normalized !== null) {
         return normalized;
       }
@@ -281,9 +383,17 @@ function formatCapturedAt(tags: Record<string, unknown>): string | null {
   return null;
 }
 
+function formatWallClockCapturedAt(capturedAt: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/u.exec(capturedAt.trim());
+  if (match !== null) {
+    return `${match[1]} ${match[2]}`;
+  }
+  return capturedAt.slice(0, 19).replace('T', ' ');
+}
+
 /**
  * 根据 EXIF 摘要生成可读的参数条目数组（全部标记 `source: 'exif'`）。
- * 绝不输出 `location` 或任何 GPS 坐标。
+ * 绝不输出 `location` 或任何 GPS 坐标；拍摄时间保持本地挂钟时间，不做 UTC 偏移。
  */
 export function buildExifParamItems(exif: ExifSummary): ExifParamItem[] {
   const items: ExifParamItem[] = [];
@@ -309,7 +419,7 @@ export function buildExifParamItems(exif: ExifSummary): ExifParamItem[] {
     items.push({
       key: 'capturedAt',
       label: '拍摄时间',
-      value: exif.capturedAt.slice(0, 19).replace('T', ' '),
+      value: formatWallClockCapturedAt(exif.capturedAt),
       source: 'exif',
     });
   }
@@ -338,7 +448,10 @@ function mergeCameraTags(target: Record<string, unknown>, source: Record<string,
 
 function hasCompleteCameraTags(tags: Record<string, unknown>): boolean {
   const hasCamera = tags['Make'] !== undefined || tags['Model'] !== undefined;
-  const hasLens = tags['LensModel'] !== undefined;
+  const hasLens =
+    tags['LensModel'] !== undefined ||
+    tags['LensSpecification'] !== undefined ||
+    tags['LensInfo'] !== undefined;
   const hasFocal =
     tags['FocalLength'] !== undefined || tags['FocalLengthIn35mmFormat'] !== undefined;
   const hasAperture = tags['FNumber'] !== undefined || tags['ApertureValue'] !== undefined;
@@ -346,8 +459,77 @@ function hasCompleteCameraTags(tags: Record<string, unknown>): boolean {
   const hasIso =
     tags['ISO'] !== undefined ||
     tags['ISOSpeedRatings'] !== undefined ||
-    tags['PhotographicSensitivity'] !== undefined;
-  return hasCamera && hasLens && hasFocal && hasAperture && hasShutter && hasIso;
+    tags['PhotographicSensitivity'] !== undefined ||
+    tags['RecommendedExposureIndex'] !== undefined ||
+    tags['StandardOutputSensitivity'] !== undefined;
+  const hasDate =
+    tags['DateTimeOriginal'] !== undefined ||
+    tags['CreateDate'] !== undefined ||
+    tags['ModifyDate'] !== undefined;
+  return hasCamera && hasLens && hasFocal && hasAperture && hasShutter && hasIso && hasDate;
+}
+
+type ExifContainerHint = 'webp' | 'non-exifr-raw' | 'tiff-or-raw' | 'standard';
+
+function classifyContainerHeader(header: Buffer): ExifContainerHint {
+  if (
+    header.byteLength >= 12 &&
+    header.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    header.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  if (header.byteLength >= 16 && header.subarray(0, 16).toString('ascii') === 'FUJIFILMCCD-RAW ') {
+    return 'non-exifr-raw';
+  }
+  if (inspectIsobmffBrand(header) === 'cr3') {
+    return 'non-exifr-raw';
+  }
+  if (header.byteLength >= 4) {
+    const magic4 = header.subarray(0, 4).toString('latin1');
+    if (magic4 === 'IIRO' || magic4 === 'IIRS' || magic4 === 'MMOR' || magic4 === 'IIU\0') {
+      return 'non-exifr-raw';
+    }
+    if (magic4 === 'II*\0' || magic4 === 'MM\0*') {
+      return 'tiff-or-raw';
+    }
+  }
+  return 'standard';
+}
+
+async function readHeaderPrefix(absPath: string, sourceBuffer?: Buffer): Promise<Buffer | null> {
+  if (sourceBuffer !== undefined) {
+    return sourceBuffer.subarray(0, Math.min(sourceBuffer.byteLength, HEADER_PROBE_BYTES));
+  }
+  let handle;
+  try {
+    handle = await open(absPath, 'r');
+    const buf = Buffer.allocUnsafe(HEADER_PROBE_BYTES);
+    const { bytesRead } = await handle.read(buf, 0, HEADER_PROBE_BYTES, 0);
+    return buf.subarray(0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function readBoundedFileBytes(
+  absPath: string,
+  sourceBuffer?: Buffer,
+): Promise<Buffer | null> {
+  if (sourceBuffer !== undefined) {
+    return sourceBuffer.byteLength <= MAX_SOURCE_FILE_BYTES ? sourceBuffer : null;
+  }
+  try {
+    const info = await stat(absPath);
+    if (!info.isFile() || info.size === 0 || info.size > MAX_SOURCE_FILE_BYTES) {
+      return null;
+    }
+    return await readFile(absPath);
+  } catch {
+    return null;
+  }
 }
 
 export interface ExtractImageExifOptions {
@@ -359,25 +541,92 @@ async function parseRawExifTags(
   absPath: string,
   sourceBuffer?: Buffer,
 ): Promise<Record<string, unknown> | null> {
+  const header = await readHeaderPrefix(absPath, sourceBuffer);
+  if (header === null || header.byteLength === 0) {
+    return null;
+  }
+
+  const containerHint = classifyContainerHeader(header);
   const merged: Record<string, unknown> = {};
 
+  // WebP 不直接受 exifr 识别：仅对真正的 WebP 调用 sharp.metadata() 提取 EXIF 块（走缓冲输入避免 Windows mmap 占句柄）。
+  if (containerHint === 'webp') {
+    const webpBytes = await readBoundedFileBytes(absPath, sourceBuffer);
+    if (webpBytes === null) {
+      return null;
+    }
+    try {
+      const metadata = await openSharp(webpBytes).metadata();
+      const raw = metadata.exif;
+      if (raw === undefined || raw.byteLength === 0) {
+        return null;
+      }
+      const tiffSlice =
+        raw.byteLength >= 6 && raw.subarray(0, 6).toString('ascii') === 'Exif\0\0'
+          ? raw.subarray(6)
+          : raw;
+      const parsed: unknown = await exifr.parse(tiffSlice, EXIFR_PARSE_OPTIONS);
+      if (isPlainRecord(parsed)) {
+        mergeCameraTags(merged, parsed);
+        return Object.keys(merged).length > 0 ? merged : null;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  // 非标准 TIFF 封装的相机 RAW（CR3 / RAF / ORF / RW2）直接走 RAW EXIF 切片通道，不先跑无意义的 exifr 文件嗅探。
+  if (containerHint === 'non-exifr-raw') {
+    const bytes = await readBoundedFileBytes(absPath, sourceBuffer);
+    if (bytes === null) {
+      return null;
+    }
+    try {
+      const rawFormat = detectRawFormat(bytes, absPath);
+      if (rawFormat === null) {
+        return null;
+      }
+      const rawBuffers = extractRawExifBuffers(bytes, rawFormat);
+      for (const buf of rawBuffers) {
+        try {
+          const parsed: unknown = await exifr.parse(buf, EXIFR_PARSE_OPTIONS);
+          if (isPlainRecord(parsed)) {
+            mergeCameraTags(merged, parsed);
+            if (hasCompleteCameraTags(merged)) {
+              break;
+            }
+          }
+        } catch {
+          // 单个片段解析失败不影响后续备用预览 JPEG。
+        }
+      }
+    } catch {
+      return Object.keys(merged).length > 0 ? merged : null;
+    }
+    return Object.keys(merged).length > 0 ? merged : null;
+  }
+
+  // JPEG / PNG / HEIC / 标准 TIFF 或 TIFF 类 RAW：先走 exifr（对路径按块读取，不将整文件载入内存）。
+  let directParsed = false;
   try {
     const direct: unknown = await exifr.parse(sourceBuffer ?? absPath, EXIFR_PARSE_OPTIONS);
+    directParsed = true;
     if (isPlainRecord(direct)) {
       mergeCameraTags(merged, direct);
     }
   } catch {
-    // 某些容器（CR3 / RAF / ORF / RW2 / WebP）不被 exifr 文件嗅探直接识别，继续走下方回退。
+    // 解析失败或容器不含 EXIF。
   }
 
-  if (hasCompleteCameraTags(merged)) {
-    return merged;
+  // 非 TIFF/RAW 容器（JPEG / PNG / HEIC 等）无需再整文件读入内存或调用 sharp.metadata()。
+  if (containerHint === 'standard' || hasCompleteCameraTags(merged)) {
+    return Object.keys(merged).length > 0 ? merged : null;
   }
 
-  let bytes: Buffer;
-  try {
-    bytes = sourceBuffer ?? (await readFile(absPath));
-  } catch {
+  // 标准 TIFF 魔数（普通 TIFF 或 DNG / CR2 / NEF / ARW）：仅在缺少核心标签时再检查是否为 RAW 并补扫内嵌预览。
+  const bytes = await readBoundedFileBytes(absPath, sourceBuffer);
+  if (bytes === null) {
     return Object.keys(merged).length > 0 ? merged : null;
   }
 
@@ -391,44 +640,29 @@ async function parseRawExifTags(
   } catch {
     return Object.keys(merged).length > 0 ? merged : null;
   }
-  if (rawFormat !== null) {
-    for (const buf of rawBuffers) {
-      try {
-        const parsed: unknown = await exifr.parse(buf, EXIFR_PARSE_OPTIONS);
-        if (isPlainRecord(parsed)) {
-          mergeCameraTags(merged, parsed);
-        }
-      } catch {
-        // 单个片段解析失败不影响后续备用预览 JPEG。
-      }
-    }
+
+  if (rawFormat === null) {
     return Object.keys(merged).length > 0 ? merged : null;
   }
 
-  if (Object.keys(merged).length > 0) {
-    return merged;
-  }
-
-  // WebP 等容器不直接受 exifr 文件解析器识别；回退读取 sharp 暴露的原始 EXIF 块再交 exifr 解析。
-  try {
-    const metadata = await sharp(bytes).metadata();
-    const raw = metadata.exif;
-    if (raw === undefined || raw.byteLength === 0) {
-      return null;
+  for (const buf of rawBuffers) {
+    // 跳过已由上方 exifr.parse 解析过的完整原始缓冲，避免对同一份 RAW 重复解析 2 次。
+    if (directParsed && buf === bytes) {
+      continue;
     }
-    const tiffSlice =
-      raw.byteLength >= 6 && raw.subarray(0, 6).toString('ascii') === 'Exif\0\0'
-        ? raw.subarray(6)
-        : raw;
-    const parsed: unknown = await exifr.parse(tiffSlice, EXIFR_PARSE_OPTIONS);
-    if (isPlainRecord(parsed)) {
-      mergeCameraTags(merged, parsed);
-      return Object.keys(merged).length > 0 ? merged : null;
+    try {
+      const parsed: unknown = await exifr.parse(buf, EXIFR_PARSE_OPTIONS);
+      if (isPlainRecord(parsed)) {
+        mergeCameraTags(merged, parsed);
+        if (hasCompleteCameraTags(merged)) {
+          break;
+        }
+      }
+    } catch {
+      // 单个片段解析失败不影响后续备用预览 JPEG。
     }
-    return null;
-  } catch {
-    return null;
   }
+  return Object.keys(merged).length > 0 ? merged : null;
 }
 
 /**
@@ -447,7 +681,7 @@ export async function extractImageExif(
   }
 
   const camera = joinBrandAndModel(cleanText(tags['Make']), cleanText(tags['Model']));
-  const lens = joinBrandAndModel(cleanText(tags['LensMake']), cleanText(tags['LensModel']));
+  const lens = formatLens(tags);
   const focalLength = formatFocalLength(tags);
   const aperture = formatAperture(tags);
   const shutter = formatShutter(tags);

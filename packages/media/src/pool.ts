@@ -1,6 +1,7 @@
 import { availableParallelism } from 'node:os';
 
-import { abortedError } from './errors.js';
+import { MEDIA_ERROR_CODES, MediaError, abortedError } from './errors.js';
+import { ensureSharpConfigured } from './sharp-config.js';
 
 /**
  * 进程内并发闸门。
@@ -21,6 +22,7 @@ export interface MediaWorkerPool {
 
 const MIN_MEDIA_CONCURRENCY = 1;
 const MAX_MEDIA_CONCURRENCY = 8;
+const DEFAULT_MAX_QUEUE_SIZE = 1024;
 
 /**
  * 默认并发：优先读取环境变量 `PSB_MEDIA_CONCURRENCY`（仅接受严格整数文本，钳位到 `[1, 8]`）；
@@ -47,12 +49,14 @@ function isAborted(signal: AbortSignal | undefined): boolean {
 
 class SemaphorePool implements MediaWorkerPool {
   readonly concurrency: number;
+  private readonly maxQueueSize: number;
   private active = 0;
   private readonly waiters: (() => void)[] = [];
   private readonly idleWaiters: (() => void)[] = [];
 
-  constructor(concurrency: number) {
+  constructor(concurrency: number, maxQueueSize: number) {
     this.concurrency = concurrency;
+    this.maxQueueSize = maxQueueSize;
   }
 
   async run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -83,6 +87,14 @@ class SemaphorePool implements MediaWorkerPool {
     if (this.active < this.concurrency) {
       this.active += 1;
       return Promise.resolve();
+    }
+    if (this.waiters.length >= this.maxQueueSize) {
+      return Promise.reject(
+        new MediaError(
+          MEDIA_ERROR_CODES.ioFailed,
+          `媒体并发池等待队列已达上限（${this.maxQueueSize}）`,
+        ),
+      );
     }
     return new Promise<void>((resolve, reject) => {
       const entry = (): void => {
@@ -124,10 +136,23 @@ class SemaphorePool implements MediaWorkerPool {
  * `concurrency` 必须是正整数；默认 `min(4, cores - 1)`。池不持有文件句柄，
  * 空闲后无需显式销毁，`drain()` 只用于等待排空。
  */
-export function createWorkerPool(options: { concurrency?: number } = {}): MediaWorkerPool {
+export function createWorkerPool(
+  options: { concurrency?: number; maxQueueSize?: number } = {},
+): MediaWorkerPool {
+  ensureSharpConfigured();
   const concurrency = options.concurrency ?? defaultConcurrency();
   if (!Number.isInteger(concurrency) || concurrency <= 0) {
-    throw new TypeError(`concurrency 必须是正整数：${concurrency}`);
+    throw new MediaError(
+      MEDIA_ERROR_CODES.invalidInput,
+      `concurrency 必须是正整数：${concurrency}`,
+    );
   }
-  return new SemaphorePool(concurrency);
+  const maxQueueSize = options.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE;
+  if (!Number.isInteger(maxQueueSize) || maxQueueSize <= 0) {
+    throw new MediaError(
+      MEDIA_ERROR_CODES.invalidInput,
+      `maxQueueSize 必须是正整数：${maxQueueSize}`,
+    );
+  }
+  return new SemaphorePool(concurrency, maxQueueSize);
 }

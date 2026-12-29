@@ -1,10 +1,11 @@
 import { readFile, stat } from 'node:fs/promises';
 
-import sharp, { type Metadata } from 'sharp';
+import type { Metadata } from 'sharp';
 
 import { MEDIA_ERROR_CODES, MediaError, asMediaError } from './errors.js';
 import { inspectIsobmffBrand, readHeicMeta } from './heic.js';
 import { detectRawFormat, extractRawPreview } from './raw.js';
+import { MAX_SOURCE_FILE_BYTES, openSharp } from './sharp-config.js';
 
 /**
  * 受支持的相机 RAW 格式标识符（ADR-0098 / D-295）。
@@ -35,7 +36,7 @@ export interface ImageMeta {
   readonly storageHeight: number;
   readonly orientation: Orientation;
   readonly hasAlpha: boolean;
-  /** 色彩空间字符串（libvips 原样返回，如 srgb / rgb16 / cmyk）。 */
+  /** 色彩空间字符串（libvips 原样返回，如 srgb / rgb16 / cmyk / display-p3）。 */
   readonly space: string | undefined;
   /** 是否带 EXIF 块（详细相机参数摘要由 `extractImageExif` 提取）。 */
   readonly hasExif: boolean;
@@ -44,6 +45,7 @@ export interface ImageMeta {
 }
 
 const ORIENTATIONS: readonly Orientation[] = [1, 2, 3, 4, 5, 6, 7, 8];
+const MAX_TIFF_PAGES_SCAN = 16;
 
 function isOrientation(value: number): value is Orientation {
   return ORIENTATIONS.includes(value as Orientation);
@@ -64,8 +66,37 @@ function toImageFormat(format: string | undefined, compression: string | undefin
 }
 
 /**
+ * 多页 TIFF 中选择分辨率最高的一页（常见导出工具把第 0 页存为低清预览、第 1 页存为主图）。
+ */
+export async function selectBestTiffPage(
+  bytes: Buffer,
+  initialMeta: Metadata,
+): Promise<{ readonly page: number; readonly metadata: Metadata }> {
+  const totalPages = Math.min(initialMeta.pages ?? 1, MAX_TIFF_PAGES_SCAN);
+  let bestPage = 0;
+  let bestMeta = initialMeta;
+  let bestArea = (initialMeta.width ?? 0) * (initialMeta.height ?? 0);
+
+  for (let page = 1; page < totalPages; page += 1) {
+    try {
+      const pageMeta = await openSharp(bytes, { page }).metadata();
+      const area = (pageMeta.width ?? 0) * (pageMeta.height ?? 0);
+      if (area > bestArea) {
+        bestArea = area;
+        bestPage = page;
+        bestMeta = pageMeta;
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return { page: bestPage, metadata: bestMeta };
+}
+
+/**
  * sharp 0.35 的错误不挂 code/errno，只能按 message 前缀区分
- * （实测：Input file is missing / unsupported image format / corrupt header）。
+ * （实测：Input file is missing / unsupported image format / corrupt header / exceeds pixel limit）。
  */
 function mapSharpReadError(error: unknown, absPath: string): MediaError {
   const message = error instanceof Error ? error.message : String(error);
@@ -75,7 +106,7 @@ function mapSharpReadError(error: unknown, absPath: string): MediaError {
       path: absPath,
     });
   }
-  if (message.includes('unsupported image format') || message.includes('Input Buffer is empty')) {
+  if (message.includes('unsupported image format')) {
     return new MediaError(MEDIA_ERROR_CODES.unsupportedFormat, `不支持的图片格式（${absPath}）`, {
       cause: error,
       path: absPath,
@@ -97,18 +128,24 @@ export interface ReadImageMetaOptions {
  *
  * 不做 EXIF 标签解析（那由 `./exif.js` 的 `extractImageExif` 负责）；不做色彩空间转换；不写任何文件。
  * 文件不存在 → `MEDIA_MISSING_FILE`；能读但不是受支持图片 → `MEDIA_UNSUPPORTED_FORMAT`；
- * 读到了但解码失败 → `MEDIA_DECODE_FAILED`。
+ * 读到了但解码失败（含 0 字节文件、超大文件或像素炸弹）→ `MEDIA_DECODE_FAILED`。
  */
 export async function readImageMeta(
   absPath: string,
   options?: ReadImageMetaOptions,
 ): Promise<ImageMeta> {
-  let bytes: number;
   let fileBytes: Buffer;
   if (options?.sourceBuffer !== undefined) {
     fileBytes = options.sourceBuffer;
-    bytes = fileBytes.byteLength;
+    if (fileBytes.byteLength > MAX_SOURCE_FILE_BYTES) {
+      throw new MediaError(
+        MEDIA_ERROR_CODES.decodeFailed,
+        `图片文件体积超过安全上限（${fileBytes.byteLength} > ${MAX_SOURCE_FILE_BYTES}，${absPath}）`,
+        { path: absPath },
+      );
+    }
   } else {
+    let statSize: number;
     try {
       const info = await stat(absPath);
       if (!info.isFile()) {
@@ -116,7 +153,7 @@ export async function readImageMeta(
           path: absPath,
         });
       }
-      bytes = info.size;
+      statSize = info.size;
     } catch (error) {
       throw asMediaError(
         error,
@@ -126,11 +163,26 @@ export async function readImageMeta(
       );
     }
 
+    if (statSize > MAX_SOURCE_FILE_BYTES) {
+      throw new MediaError(
+        MEDIA_ERROR_CODES.decodeFailed,
+        `图片文件体积超过安全上限（${statSize} > ${MAX_SOURCE_FILE_BYTES}，${absPath}）`,
+        { path: absPath },
+      );
+    }
+
     try {
       fileBytes = await readFile(absPath);
     } catch (error) {
       throw asMediaError(error, MEDIA_ERROR_CODES.ioFailed, `读取文件失败（${absPath}）`, absPath);
     }
+  }
+
+  const bytes = fileBytes.byteLength;
+  if (bytes === 0) {
+    throw new MediaError(MEDIA_ERROR_CODES.decodeFailed, `图片文件为空（${absPath}）`, {
+      path: absPath,
+    });
   }
 
   const isobmffBrand = inspectIsobmffBrand(fileBytes);
@@ -144,7 +196,7 @@ export async function readImageMeta(
     );
   }
   if (isobmffBrand === 'heic') {
-    const heic = readHeicMeta(fileBytes, absPath);
+    const heic = await readHeicMeta(fileBytes, absPath);
     return {
       absPath,
       format: 'heic',
@@ -154,7 +206,7 @@ export async function readImageMeta(
       storageHeight: heic.height,
       orientation: 1,
       hasAlpha: heic.hasAlpha,
-      space: 'srgb',
+      space: heic.space ?? 'srgb',
       hasExif: heic.hasExif,
       bytes,
     };
@@ -185,9 +237,22 @@ export async function readImageMeta(
 
   let metadata: Metadata;
   try {
-    metadata = await sharp(fileBytes).metadata();
+    metadata = await openSharp(fileBytes).metadata();
   } catch (error) {
     throw mapSharpReadError(error, absPath);
+  }
+
+  if (metadata.format === 'webp' && (metadata.pages ?? 1) > 1) {
+    throw new MediaError(
+      MEDIA_ERROR_CODES.unsupportedFormat,
+      `不支持动图 WebP 格式（${absPath}）`,
+      { path: absPath },
+    );
+  }
+
+  if (metadata.format === 'tiff' && (metadata.pages ?? 1) > 1) {
+    const picked = await selectBestTiffPage(fileBytes, metadata);
+    metadata = picked.metadata;
   }
 
   const storageWidth = metadata.width;

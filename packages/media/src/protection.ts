@@ -1,5 +1,11 @@
 import { readFile } from 'node:fs/promises';
-import sharp, { type Sharp } from 'sharp';
+
+import type { OverlayOptions, Sharp } from 'sharp';
+
+import { MEDIA_ERROR_CODES, MediaError } from './errors.js';
+import { decodeHeicToRgba, inspectIsobmffBrand } from './heic.js';
+import { detectRawFormat, extractRawPreview } from './raw.js';
+import { MAX_SOURCE_FILE_BYTES, openSharp } from './sharp-config.js';
 
 export type WatermarkPosition =
   'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'center';
@@ -48,6 +54,11 @@ export interface VariantExifFrameConfig {
 export interface VariantProtectionConfig {
   readonly watermark?: VariantWatermarkConfig;
   readonly exifFrame?: VariantExifFrameConfig;
+}
+
+export interface ApplyProtectionOptions {
+  /** 可选预读徽标字节缓冲（例如在 `renderVariants` 中按次缓存，避免多档位重复读盘）。 */
+  readonly logoBytes?: Buffer;
 }
 
 const FONT_STACK =
@@ -287,13 +298,31 @@ export function normalizeProtectionForDigest(
   return result;
 }
 
+const WIDE_LATIN_CHARS = new Set(['W', 'M', 'w', 'm', '@', '%', '&', '©', '®']);
+const NARROW_CHARS = new Set(['i', 'l', 'I', '1', '.', ',', ':', ';', '!', "'", '|', ' ', '·']);
+
 function estimateTextWidth(text: string, fontSize: number): number {
   let units = 0;
+  let charCount = 0;
   for (const ch of text) {
+    charCount += 1;
     const code = ch.codePointAt(0) ?? 0;
-    units += code > 0x2e80 ? 1.05 : 0.62;
+    if (code > 0x2e80) {
+      units += 1.1;
+    } else if (WIDE_LATIN_CHARS.has(ch)) {
+      units += 1.08;
+    } else if (code >= 0x41 && code <= 0x5a) {
+      // 大写拉丁字母 A-Z（加粗 600）显著宽于小写字母。
+      units += 0.84;
+    } else if (NARROW_CHARS.has(ch)) {
+      units += 0.44;
+    } else {
+      units += 0.68;
+    }
   }
-  return Math.max(fontSize, Math.ceil(units * fontSize));
+  // 为 letter-spacing: 0.04em 及跨平台字体渲染差异留足安全余量，避免宽体大写字符串被裁切。
+  const trackingUnits = Math.max(0, charCount - 1) * 0.05;
+  return Math.max(fontSize, Math.ceil((units + trackingUnits) * fontSize * 1.04));
 }
 
 function computeOverlayOrigin(
@@ -329,10 +358,72 @@ function computeOverlayOrigin(
   }
 }
 
+type CompositeIccMode = 'srgb' | 'p3' | 'convert-srgb';
+
+function hasDisplayP3RedPrimary(icc: Buffer): boolean {
+  if (icc.byteLength < 132 || icc.subarray(36, 40).toString('ascii') !== 'acsp') {
+    return false;
+  }
+  const tagCount = icc.readUInt32BE(128);
+  const maxTags = Math.min(tagCount, 64);
+  for (let i = 0; i < maxTags; i += 1) {
+    const pos = 132 + i * 12;
+    if (pos + 12 > icc.byteLength) {
+      break;
+    }
+    if (icc.subarray(pos, pos + 4).toString('ascii') !== 'rXYZ') {
+      continue;
+    }
+    const offset = icc.readUInt32BE(pos + 4);
+    const size = icc.readUInt32BE(pos + 8);
+    if (size >= 20 && offset + 20 <= icc.byteLength) {
+      const rx = icc.readInt32BE(offset + 8) / 65536;
+      const ry = icc.readInt32BE(offset + 12) / 65536;
+      // Display P3 Bradford-adapted D50 red primary ≈ (0.5151, 0.2412)
+      return rx >= 0.5 && rx <= 0.53 && ry >= 0.23 && ry <= 0.255;
+    }
+  }
+  return false;
+}
+
+function classifyIccForComposite(
+  icc: Buffer | undefined,
+  space: string | undefined,
+): CompositeIccMode {
+  if (space === 'cmyk') {
+    return 'convert-srgb';
+  }
+  if (icc === undefined || icc.byteLength < 128) {
+    return 'srgb';
+  }
+  if (hasDisplayP3RedPrimary(icc)) {
+    return 'p3';
+  }
+  const probeText = icc
+    .subarray(0, Math.min(icc.byteLength, 4096))
+    .toString('latin1')
+    .replaceAll('\0', '');
+  if (/display\s*p3|dci[\s-]*p3|p3[\s-]*d65/iu.test(probeText) || probeText.includes('sP3')) {
+    return 'p3';
+  }
+  if (/srgb|iec61966/iu.test(probeText)) {
+    return 'srgb';
+  }
+  return 'convert-srgb';
+}
+
+async function adaptOverlayToIccMode(overlay: Buffer, iccMode: CompositeIccMode): Promise<Buffer> {
+  if (iccMode !== 'p3') {
+    return overlay;
+  }
+  return openSharp(overlay).withIccProfile('p3').png({ compressionLevel: 1 }).toBuffer();
+}
+
 async function renderTextWatermarkOverlay(
   photoW: number,
   photoH: number,
   watermark: VariantWatermarkConfig,
+  iccMode: CompositeIccMode,
 ): Promise<{ readonly buffer: Buffer; readonly left: number; readonly top: number } | null> {
   const label = sanitizeText(watermark.text, 120);
   if (label.length === 0 || photoW < 16 || photoH < 16) {
@@ -379,8 +470,8 @@ async function renderTextWatermarkOverlay(
   );
 
   try {
-    const buffer = await sharp(textSvg).png().toBuffer();
-    return { buffer, left, top };
+    const rawPng = await openSharp(textSvg).png({ compressionLevel: 1 }).toBuffer();
+    return { buffer: await adaptOverlayToIccMode(rawPng, iccMode), left, top };
   } catch {
     // 极端无字体环境下兜底输出纯矢量极简角标框，确保绝不崩溃。
     const fallbackSvg = Buffer.from(
@@ -389,31 +480,66 @@ async function renderTextWatermarkOverlay(
         `</svg>`,
       'utf8',
     );
-    const buffer = await sharp(fallbackSvg).png().toBuffer();
-    return { buffer, left, top };
+    const rawPng = await openSharp(fallbackSvg).png({ compressionLevel: 1 }).toBuffer();
+    return { buffer: await adaptOverlayToIccMode(rawPng, iccMode), left, top };
   }
+}
+
+async function decodeLogoToSharp(logoBytes: Buffer, logoAbsPath: string): Promise<Sharp> {
+  if (logoBytes.byteLength === 0 || logoBytes.byteLength > MAX_SOURCE_FILE_BYTES) {
+    throw new MediaError(
+      MEDIA_ERROR_CODES.decodeFailed,
+      `水印徽标文件为空或超出安全体积上限（${logoAbsPath}）`,
+      { path: logoAbsPath },
+    );
+  }
+  const brand = inspectIsobmffBrand(logoBytes);
+  if (brand === 'heic') {
+    const decoded = await decodeHeicToRgba(logoBytes, logoAbsPath);
+    return openSharp(decoded.rgba, {
+      raw: { width: decoded.width, height: decoded.height, channels: 4 },
+    });
+  }
+  const rawFormat = detectRawFormat(logoBytes, logoAbsPath);
+  if (rawFormat !== null) {
+    const preview = await extractRawPreview(logoBytes, rawFormat, logoAbsPath);
+    return openSharp(preview.jpeg).rotate();
+  }
+  return openSharp(logoBytes).rotate();
 }
 
 async function renderLogoWatermarkOverlay(
   photoW: number,
   photoH: number,
   watermark: VariantWatermarkConfig,
+  iccMode: CompositeIccMode,
+  preloadedLogoBytes?: Buffer,
 ): Promise<{ readonly buffer: Buffer; readonly left: number; readonly top: number } | null> {
   const logoAbsPath = watermark.logoAbsPath;
-  if (
-    typeof logoAbsPath !== 'string' ||
-    logoAbsPath.trim().length === 0 ||
-    photoW < 16 ||
-    photoH < 16
-  ) {
-    return renderTextWatermarkOverlay(photoW, photoH, watermark);
+  const hasFallbackText = sanitizeText(watermark.text, 120).length > 0;
+  if (typeof logoAbsPath !== 'string' || logoAbsPath.trim().length === 0) {
+    return renderTextWatermarkOverlay(photoW, photoH, watermark, iccMode);
+  }
+  if (photoW < 16 || photoH < 16) {
+    return null;
   }
 
   let logoBytes: Buffer;
-  try {
-    logoBytes = await readFile(logoAbsPath);
-  } catch {
-    return renderTextWatermarkOverlay(photoW, photoH, watermark);
+  if (preloadedLogoBytes !== undefined) {
+    logoBytes = preloadedLogoBytes;
+  } else {
+    try {
+      logoBytes = await readFile(logoAbsPath);
+    } catch (error) {
+      if (hasFallbackText) {
+        return renderTextWatermarkOverlay(photoW, photoH, watermark, iccMode);
+      }
+      throw new MediaError(
+        MEDIA_ERROR_CODES.decodeFailed,
+        `水印徽标文件无法读取且未设置文字兜底（${logoAbsPath}）`,
+        { cause: error, path: logoAbsPath },
+      );
+    }
   }
 
   const scale = clampNumber(watermark.scale, 0.16, 0.05, 0.4);
@@ -426,10 +552,11 @@ async function renderLogoWatermarkOverlay(
   const maxH = Math.max(12, Math.round(photoH * 0.38));
 
   try {
-    const { data, info } = await sharp(logoBytes)
-      .rotate()
+    const logoPipe = await decodeLogoToSharp(logoBytes, logoAbsPath);
+    const { data, info } = await logoPipe
       .resize({ width: targetW, height: maxH, fit: 'inside', withoutEnlargement: false })
       .ensureAlpha()
+      .toColorspace('srgb')
       .raw()
       .toBuffer({ resolveWithObject: true });
 
@@ -441,11 +568,13 @@ async function renderLogoWatermarkOverlay(
       }
     }
 
-    const buffer = await sharp(pixels, {
+    let outPipe = openSharp(pixels, {
       raw: { width: info.width, height: info.height, channels: 4 },
-    })
-      .png()
-      .toBuffer();
+    });
+    if (iccMode === 'p3') {
+      outPipe = outPipe.withIccProfile('p3');
+    }
+    const buffer = await outPipe.png({ compressionLevel: 1 }).toBuffer();
     const { left, top } = computeOverlayOrigin(
       photoW,
       photoH,
@@ -455,8 +584,18 @@ async function renderLogoWatermarkOverlay(
       marginPx,
     );
     return { buffer, left, top };
-  } catch {
-    return renderTextWatermarkOverlay(photoW, photoH, watermark);
+  } catch (error) {
+    if (hasFallbackText) {
+      return renderTextWatermarkOverlay(photoW, photoH, watermark, iccMode);
+    }
+    if (error instanceof MediaError) {
+      throw error;
+    }
+    throw new MediaError(
+      MEDIA_ERROR_CODES.decodeFailed,
+      `水印徽标解码失败且未设置文字兜底（${logoAbsPath}）`,
+      { cause: error, path: logoAbsPath },
+    );
   }
 }
 
@@ -518,78 +657,97 @@ function buildExifFrameStripSvg(
 }
 
 /**
- * 对已完成缩放的无损内存图像执行「先照片区水印、后底部 EXIF 画廊装裱」合成。
+ * 对已完成缩放的无损内存图像执行单通「先照片区水印、后底部 EXIF 画廊装裱」合成。
  *
- * 严格保持原片只读不改；不调用 `.withMetadata()`，确保不泄露任何 EXIF/GPS。
+ * - 严格保持原片只读不改；不调用 `.withMetadata()`，确保不泄露任何 EXIF/GPS；
+ * - 对 Display P3 广色域输入将叠加层同步转换到 P3 后合成并保留原始 P3 ICC，对其他非 sRGB 广色域转换到 sRGB 合成以避免色偏；
+ * - 单次 `extend + composite` 管线输出，消除多余的中间 PNG 往返编解码。
  */
 export async function applyProtectionTransform(
   resizedPngBuffer: Buffer,
   photoW: number,
   photoH: number,
   protection: VariantProtectionConfig | undefined,
+  options?: ApplyProtectionOptions,
 ): Promise<{ readonly pipeline: Sharp; readonly width: number; readonly height: number }> {
-  let workingBuffer = resizedPngBuffer;
   const workingW = Math.max(1, photoW);
-  let workingH = Math.max(1, photoH);
+  const photoHeight = Math.max(1, photoH);
+  let totalH = photoHeight;
 
-  // 第一步：只在图像本体区域合成水印（防止水印落在 EXIF 底框文字区域内）。
+  const inputMeta = await openSharp(resizedPngBuffer).metadata();
+  const iccMode = classifyIccForComposite(inputMeta.icc, inputMeta.space);
+
+  const overlays: OverlayOptions[] = [];
+
+  // 第一步：只在图像本体区域合成水印（坐标严格落在 0..workingW, 0..photoHeight 内，不侵入底框）。
   if (isWatermarkActive(protection?.watermark) && protection?.watermark !== undefined) {
     const overlay =
       protection.watermark.mode === 'logo'
-        ? await renderLogoWatermarkOverlay(workingW, workingH, protection.watermark)
-        : await renderTextWatermarkOverlay(workingW, workingH, protection.watermark);
+        ? await renderLogoWatermarkOverlay(
+            workingW,
+            photoHeight,
+            protection.watermark,
+            iccMode,
+            options?.logoBytes,
+          )
+        : await renderTextWatermarkOverlay(workingW, photoHeight, protection.watermark, iccMode);
     if (overlay !== null) {
-      workingBuffer = await sharp(workingBuffer)
-        .keepIccProfile()
-        .composite([{ input: overlay.buffer, left: overlay.left, top: overlay.top }])
-        .png({ compressionLevel: 0 })
-        .toBuffer();
+      overlays.push({ input: overlay.buffer, left: overlay.left, top: overlay.top });
     }
   }
 
-  // 第二步：若启用相机参数底框，向下无损延展画廊衬边并压印非 GPS 参数。
+  let stripH = 0;
+  let extendBg: { r: number; g: number; b: number; alpha: number } | undefined;
+
+  // 第二步：若启用相机参数底框，向下无损延展画廊衬边并在底部区域压印非 GPS 参数。
   if (isExifFrameActive(protection?.exifFrame) && protection?.exifFrame !== undefined) {
     const frame = protection.exifFrame;
-    const stripH = computeExifFrameStripHeight(workingW, workingH, frame.borderRatio);
-    const bg =
+    stripH = computeExifFrameStripHeight(workingW, photoHeight, frame.borderRatio);
+    extendBg =
       frame.theme === 'ink'
         ? { r: 20, g: 20, b: 22, alpha: 1 }
         : { r: 247, g: 246, b: 242, alpha: 1 };
 
-    const extendedBuffer = await sharp(workingBuffer)
-      .keepIccProfile()
-      .extend({ bottom: stripH, background: bg })
-      .png({ compressionLevel: 0 })
-      .toBuffer();
-
     const stripSvg = buildExifFrameStripSvg(workingW, stripH, frame);
     let stripRaster: Buffer;
     try {
-      stripRaster = await sharp(stripSvg).png().toBuffer();
+      stripRaster = await openSharp(stripSvg).png({ compressionLevel: 1 }).toBuffer();
     } catch {
       const solidBg = frame.theme === 'ink' ? '#141416' : '#f7f6f2';
-      stripRaster = await sharp(
+      stripRaster = await openSharp(
         Buffer.from(
           `<svg xmlns="http://www.w3.org/2000/svg" width="${workingW}" height="${stripH}"><rect width="${workingW}" height="${stripH}" fill="${solidBg}"/></svg>`,
           'utf8',
         ),
       )
-        .png()
+        .png({ compressionLevel: 1 })
         .toBuffer();
     }
+    const adaptedStrip = await adaptOverlayToIccMode(stripRaster, iccMode);
+    overlays.push({ input: adaptedStrip, left: 0, top: photoHeight });
+    totalH = photoHeight + stripH;
+  }
 
-    const totalH = workingH + stripH;
-    workingBuffer = await sharp(extendedBuffer)
-      .keepIccProfile()
-      .composite([{ input: stripRaster, left: 0, top: workingH }])
-      .png({ compressionLevel: 0 })
-      .toBuffer();
-    workingH = totalH;
+  let pipeline = openSharp(resizedPngBuffer);
+  if (iccMode === 'convert-srgb') {
+    pipeline = pipeline.toColorspace('srgb');
+  } else {
+    if ((inputMeta.channels ?? 3) < 3) {
+      pipeline = pipeline.toColorspace('srgb');
+    }
+    pipeline = pipeline.keepIccProfile();
+  }
+
+  if (stripH > 0 && extendBg !== undefined) {
+    pipeline = pipeline.extend({ bottom: stripH, background: extendBg });
+  }
+  if (overlays.length > 0) {
+    pipeline = pipeline.composite(overlays);
   }
 
   return {
-    pipeline: sharp(workingBuffer).keepIccProfile(),
+    pipeline,
     width: workingW,
-    height: workingH,
+    height: totalH,
   };
 }

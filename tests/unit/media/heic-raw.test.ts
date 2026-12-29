@@ -15,7 +15,7 @@ import {
   extractRawExifBuffers,
   extractRawPreview,
 } from '../../../packages/media/src/raw.js';
-import { renderVariants } from '../../../packages/media/src/render.js';
+import { extractAmbientColors, renderVariants } from '../../../packages/media/src/render.js';
 import { planVariants } from '../../../packages/media/src/variants.js';
 
 import { makeScratchDir, removeScratchDir, sharp } from './helpers/scratch.js';
@@ -967,5 +967,348 @@ describe('失败拦截：伪造后缀、截断 HEIC、坏 HEVC 负载、无预�
       ),
       MEDIA_ERROR_CODES.unsupportedFormat,
     );
+  });
+});
+
+function buildLossless12BitSof3Jpeg(width: number, height: number, payloadPadBytes = 64): Buffer {
+  // 合法的 12-bit 无损 JPEG (SOF3 FF C3) 帧头 + 熵数据 + EOI：sharp.metadata() 会把它当成 jpeg，但实际解码必报 precision 12 错。
+  const sof3 = Buffer.from([
+    0xff,
+    0xc3,
+    0x00,
+    0x0e, // length = 14 (2 components)
+    0x0c, // 12-bit sample precision
+    (height >>> 8) & 0xff,
+    height & 0xff,
+    (width >>> 8) & 0xff,
+    width & 0xff,
+    0x02, // 2 CFA components
+    0x01,
+    0x11,
+    0x00,
+    0x02,
+    0x11,
+    0x00,
+  ]);
+  const sos = Buffer.from([0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00]);
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    sof3,
+    sos,
+    Buffer.alloc(payloadPadBytes, 0x55),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+}
+
+function addDisplayP3NclxToSyntheticHeic(src: Buffer): Buffer {
+  const ftyp = src.subarray(0, 24);
+  const metaBody = src.subarray(36, 24 + 2714);
+  const mdat = src.subarray(2738);
+
+  const hdlr = metaBody.subarray(0, 40);
+  const pitm = metaBody.subarray(40, 54);
+  const iloc = Buffer.from(metaBody.subarray(54, 100));
+  const iinf = metaBody.subarray(100, 156);
+  const iref = metaBody.subarray(156, 182);
+  const ipco = metaBody.subarray(182 + 8, 182 + 8 + 2490);
+  const ipma = metaBody.subarray(182 + 8 + 2490, 182 + 8 + 2490 + 22);
+
+  const colr = Buffer.alloc(19);
+  colr.writeUInt32BE(19, 0);
+  colr.write('colr', 4, 'ascii');
+  colr.write('nclx', 8, 'ascii');
+  colr.writeUInt16BE(12, 12); // Display P3 primaries
+  colr.writeUInt16BE(13, 14); // sRGB transfer
+  colr.writeUInt16BE(6, 16); // BT.601 matrix
+  colr.writeUInt8(0x80, 18); // full_range_flag = 1
+
+  const newIpco = Buffer.concat([ipco, colr]);
+  newIpco.writeUInt32BE(newIpco.byteLength, 0);
+
+  const newIpma = Buffer.concat([ipma, Buffer.from([0x04])]);
+  newIpma.writeUInt32BE(newIpma.byteLength, 0);
+  newIpma[18] = (newIpma[18] ?? 3) + 1;
+
+  const delta = colr.byteLength + 1;
+  for (let i = 16; i + 4 <= iloc.byteLength; i += 2) {
+    const val = iloc.readUInt32BE(i);
+    if (val >= 2738 && val < src.byteLength) {
+      iloc.writeUInt32BE(val + delta, i);
+      i += 2;
+    }
+  }
+
+  const newIprp = Buffer.alloc(8 + newIpco.byteLength + newIpma.byteLength);
+  newIprp.writeUInt32BE(newIprp.byteLength, 0);
+  newIprp.write('iprp', 4, 'ascii');
+  newIpco.copy(newIprp, 8);
+  newIpma.copy(newIprp, 8 + newIpco.byteLength);
+
+  const newMetaPayload = Buffer.concat([hdlr, pitm, iloc, iinf, iref, newIprp]);
+  const newMeta = Buffer.alloc(12 + newMetaPayload.byteLength);
+  newMeta.writeUInt32BE(newMeta.byteLength, 0);
+  newMeta.write('meta', 4, 'ascii');
+  newMetaPayload.copy(newMeta, 12);
+
+  return Buffer.concat([ftyp, newMeta, mdat]);
+}
+
+function buildGridWithAv01TileHeic(): Buffer {
+  const ftyp = isoBox('ftyp', Buffer.from('heic\0\0\0\0mif1heic', 'ascii'));
+  const hdlr = fullIsoBox(
+    'hdlr',
+    0,
+    0,
+    Buffer.concat([
+      Buffer.alloc(4),
+      Buffer.from('pict', 'ascii'),
+      Buffer.alloc(12),
+      Buffer.from('\0', 'ascii'),
+    ]),
+  );
+  const pitm = fullIsoBox('pitm', 0, 0, Buffer.from([0x00, 0x01]));
+  const infe1 = fullIsoBox(
+    'infe',
+    2,
+    0,
+    Buffer.concat([Buffer.from([0x00, 0x01, 0x00, 0x00]), Buffer.from('grid\0', 'ascii')]),
+  );
+  const infe2 = fullIsoBox(
+    'infe',
+    2,
+    0,
+    Buffer.concat([Buffer.from([0x00, 0x02, 0x00, 0x00]), Buffer.from('av01\0', 'ascii')]),
+  );
+  const iinf = fullIsoBox('iinf', 0, 0, Buffer.concat([Buffer.from([0x00, 0x02]), infe1, infe2]));
+  const dimg = isoBox('dimg', Buffer.from([0x00, 0x01, 0x00, 0x01, 0x00, 0x02]));
+  const iref = fullIsoBox('iref', 0, 0, dimg);
+  const ispe = fullIsoBox('ispe', 0, 0, Buffer.from([0, 0, 0, 64, 0, 0, 0, 48]));
+  const ipco = isoBox('ipco', ispe);
+  const ipma = fullIsoBox('ipma', 0, 0, Buffer.from([0, 0, 0, 2, 0, 1, 1, 0x01, 0, 2, 1, 0x01]));
+  const iprp = isoBox('iprp', Buffer.concat([ipco, ipma]));
+  const gridData = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x30]);
+  const av01Data = Buffer.from([0x12, 0x00, 0x0a, 0x0a]);
+  const mdat = isoBox('mdat', Buffer.concat([gridData, av01Data]));
+
+  const buildIloc = (gridOff: number, av01Off: number): Buffer => {
+    const b = Buffer.alloc(32);
+    b[0] = 0x44;
+    b[1] = 0x00;
+    b.writeUInt16BE(2, 2);
+    b.writeUInt16BE(1, 4);
+    b.writeUInt16BE(0, 6);
+    b.writeUInt16BE(1, 8);
+    b.writeUInt32BE(gridOff, 10);
+    b.writeUInt32BE(gridData.length, 14);
+    b.writeUInt16BE(2, 18);
+    b.writeUInt16BE(0, 20);
+    b.writeUInt16BE(1, 22);
+    b.writeUInt32BE(av01Off, 24);
+    b.writeUInt32BE(av01Data.length, 28);
+    return fullIsoBox('iloc', 0, 0, b);
+  };
+
+  const dummyMeta = fullIsoBox(
+    'meta',
+    0,
+    0,
+    Buffer.concat([hdlr, pitm, buildIloc(0, 0), iinf, iref, iprp]),
+  );
+  const gridOff = ftyp.length + dummyMeta.length + 8;
+  const realMeta = fullIsoBox(
+    'meta',
+    0,
+    0,
+    Buffer.concat([hdlr, pitm, buildIloc(gridOff, gridOff + gridData.length), iinf, iref, iprp]),
+  );
+  return Buffer.concat([ftyp, realMeta, mdat]);
+}
+
+describe('V-03 / P2-20 / V-15 RAW 预览防劫持、高分辨率回退与内存拷贝', () => {
+  it('跳过 CFA/LinearRaw 传感器 IFD 与 12-bit SOF3 无损流，并跨过 32 个无损瓦片找到尾部预览（V-03）', async () => {
+    const validPreview = await makeJpegWithExif(48, 32, { r: 90, g: 180, b: 120 });
+    const hugeLossless12Bit = buildLossless12BitSof3Jpeg(3000, 2000, 4096);
+
+    // 1. CR2 风格：IFD0 为合法 8-bit 预览，SubIFD 为更大的 12-bit SOF3 传感器流
+    const cr2Extra = Buffer.from([0x43, 0x52, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const cr2WithSof3 = buildTiffDoc({
+      postHeaderBytes: cr2Extra,
+      buildIfd0: (allocData) => {
+        const previewOff = allocData(validPreview);
+        const rawOff = allocData(hugeLossless12Bit);
+        const sensorSub = makeSubIfd([
+          { tag: 0x0106, type: 3, count: 1, value: 32803 },
+          { tag: 0x0111, type: 4, count: 1, value: rawOff },
+          { tag: 0x0117, type: 4, count: 1, value: hugeLossless12Bit.byteLength },
+        ]);
+        return [
+          asciiTag(0x010f, 'Canon'),
+          asciiTag(0x0110, 'Canon EOS 5D Mark IV'),
+          longTag(0x0111, [previewOff]),
+          longTag(0x0117, [validPreview.byteLength]),
+          longTag(0x014a, [allocData(sensorSub)]),
+        ];
+      },
+    });
+    const cr2Path = path.join(scratch, 'cr2-sof3-sensor.cr2');
+    await writeFile(cr2Path, cr2WithSof3);
+    const cr2Meta = await readImageMeta(cr2Path);
+    expect(cr2Meta.format).toBe('cr2');
+    expect(cr2Meta.width).toBe(48);
+    expect(cr2Meta.height).toBe(32);
+
+    const cr2Rendered = await renderVariants(
+      {
+        absPath: cr2Path,
+        sha256: await sha256File(cr2Path),
+        outDir: path.join(scratch, 'cr2-sof3-out'),
+      },
+      planVariants(cr2Meta),
+    );
+    expect(cr2Rendered.variants[0]?.width).toBe(48);
+
+    // 2. 分块 DNG / ProRAW：尾部预览前存在 32 个 12-bit SOF3 瓦片（超过 MAX_SCANNED_JPEGS=16）
+    const dngHeader = buildTiffDoc({
+      buildIfd0: () => [
+        asciiTag(0x010f, 'Apple'),
+        asciiTag(0x0110, 'iPhone 16 Pro'),
+        bytesTag(0xc612, [1, 6, 0, 0]),
+      ],
+    });
+    const losslessTiles = Array.from({ length: 32 }, () =>
+      buildLossless12BitSof3Jpeg(512, 512, 64),
+    );
+    const tiledDng = Buffer.concat([dngHeader, ...losslessTiles, validPreview]);
+    const extracted = await extractRawPreview(tiledDng, 'dng', 'tiled-proraw.dng');
+    expect(extracted.previewWidth).toBe(48);
+    expect(extracted.previewHeight).toBe(32);
+    // V-15：返回独立拷贝 Buffer，不共享底层大 RAW ArrayBuffer
+    expect(extracted.jpeg.buffer).not.toBe(tiledDng.buffer);
+  });
+
+  it('IFD0 为 640x480 缩略图且 MakerNote/尾部含 1600x1200 高清预览时优先选中高清预览；大预览损坏时回退有效缩略图（P2-20 / V-03）', async () => {
+    const thumb640 = await makeJpegWithExif(640, 480, { r: 30, g: 30, b: 30 });
+    const full1600 = await makeJpegWithExif(1600, 1200, { r: 180, g: 120, b: 60 });
+
+    const orfBase = buildTiffDoc({
+      magic: [0x49, 0x49, 0x52, 0x4f],
+      buildIfd0: (allocData) => {
+        const thumbOff = allocData(thumb640);
+        return [
+          asciiTag(0x010f, 'OLYMPUS CORPORATION'),
+          asciiTag(0x0110, 'OM-1'),
+          longTag(0x0201, [thumbOff]),
+          longTag(0x0202, [thumb640.byteLength]),
+        ];
+      },
+    });
+    const orfWithFullPreview = Buffer.concat([orfBase, Buffer.alloc(64, 0x00), full1600]);
+    const pickedFull = await extractRawPreview(orfWithFullPreview, 'orf', 'om1-full.orf');
+    expect(pickedFull.previewWidth).toBe(1600);
+    expect(pickedFull.previewHeight).toBe(1200);
+
+    // 破坏 1600x1200 预览的熵编码主体（保留 SOF0 头与尾部 FF D9），像素解码探针必须安全回退至 640x480
+    const sosIdx = full1600.indexOf(Buffer.from([0xff, 0xda]));
+    expect(sosIdx).toBeGreaterThan(0);
+    const corruptFull = Buffer.concat([
+      full1600.subarray(0, sosIdx + 20),
+      Buffer.alloc(32, 0xff),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    const orfWithCorruptLarge = Buffer.concat([orfBase, Buffer.alloc(64, 0x00), corruptFull]);
+    const fallbackThumb = await extractRawPreview(orfWithCorruptLarge, 'orf', 'om1-corrupt.orf');
+    expect(fallbackThumb.previewWidth).toBe(640);
+    expect(fallbackThumb.previewHeight).toBe(480);
+  });
+});
+
+describe('V-04 / V-14 / P2-21 HEIC 串行队列、安全上限、高水位重置、瓦片校验与 nclx Display P3', () => {
+  it('并发交错调用 readHeicMeta 与 decodeHeicToRgba 零 HEAPU8 分离且像素一致（V-04）', async () => {
+    const heicBytes = await readFile(SYNTHETIC_HEIC_PATH);
+    const baseline = await heicModule.decodeHeicToRgba(heicBytes, SYNTHETIC_HEIC_PATH);
+
+    const tasks: Promise<unknown>[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      tasks.push(heicModule.readHeicMeta(heicBytes, SYNTHETIC_HEIC_PATH));
+      tasks.push(heicModule.decodeHeicToRgba(heicBytes, SYNTHETIC_HEIC_PATH));
+    }
+    const results = await Promise.all(tasks);
+    for (let i = 0; i < results.length; i += 2) {
+      const meta = results[i] as heicModule.HeicMeta;
+      const decoded = results[i + 1] as heicModule.DecodedHeicRgba;
+      expect(meta.width).toBe(64);
+      expect(meta.height).toBe(48);
+      expect(decoded.rgba.equals(baseline.rgba)).toBe(true);
+    }
+  });
+
+  it('HEIC 队列排空后若 WASM 堆超 128 MiB 高水位则安全重置实例，且 extractAmbientColors 直接复用 raw RGBA（V-14）', async () => {
+    const heicBytes = await readFile(SYNTHETIC_HEIC_PATH);
+    await heicModule.readHeicMeta(heicBytes, SYNTHETIC_HEIC_PATH);
+    const modBefore = heicModule.getLibheif();
+    const realHeapU8 = modBefore.HEAPU8!;
+
+    // 在真实 HEAPU8 实例上仅覆盖 byteLength 为 >128 MiB，保留真实内存读写，验证队列归零后触发重置
+    Object.defineProperty(realHeapU8, 'byteLength', {
+      configurable: true,
+      value: 130 * 1024 * 1024,
+    });
+    try {
+      await heicModule.readHeicMeta(heicBytes, SYNTHETIC_HEIC_PATH);
+    } finally {
+      Reflect.deleteProperty(realHeapU8, 'byteLength');
+    }
+    const modAfter = heicModule.getLibheif();
+    expect(modAfter).not.toBe(modBefore);
+
+    // 验证新实例可正常采样 HEIC 双色氛围（不走完整未压缩 TIFF 副本）
+    const colors = await extractAmbientColors(SYNTHETIC_HEIC_PATH);
+    expect(colors.top).toMatch(/^#[0-9a-f]{6}$/u);
+    expect(colors.bottom).toMatch(/^#[0-9a-f]{6}$/u);
+
+    // 验证 libheif 上下文安全上限拒绝超高分辨率 ispe (20000x20000 = 400 MP > 128 MP)
+    const oversizedHeic = Buffer.from(heicBytes);
+    const ispeIdx = oversizedHeic.indexOf(Buffer.from('ispe', 'ascii'));
+    expect(ispeIdx).toBeGreaterThan(0);
+    oversizedHeic.writeUInt32BE(20_000, ispeIdx + 8);
+    oversizedHeic.writeUInt32BE(20_000, ispeIdx + 12);
+    const oversizedPath = path.join(scratch, 'oversized-400mp.heic');
+    await writeFile(oversizedPath, oversizedHeic);
+    await expectMediaError(readImageMeta(oversizedPath), MEDIA_ERROR_CODES.decodeFailed);
+  });
+
+  it('grid 主图引用非 HEVC (av01) 瓦片时在 readHeicMeta 早期拒绝，nclx Display P3 保留广色域 ICC（P2-21）', async () => {
+    const gridAv01 = buildGridWithAv01TileHeic();
+    const gridPath = path.join(scratch, 'grid-av01.heic');
+    await writeFile(gridPath, gridAv01);
+    await expectMediaError(readImageMeta(gridPath), MEDIA_ERROR_CODES.unsupportedFormat);
+
+    const validHeic = await readFile(SYNTHETIC_HEIC_PATH);
+    const p3Heic = addDisplayP3NclxToSyntheticHeic(validHeic);
+    const p3Path = path.join(scratch, 'nclx-p3.heic');
+    await writeFile(p3Path, p3Heic);
+
+    const p3Meta = await readImageMeta(p3Path);
+    expect(p3Meta.format).toBe('heic');
+    expect(p3Meta.space).toBe('display-p3');
+
+    const decodedP3 = await heicModule.decodeHeicToRgba(p3Heic, p3Path);
+    expect(decodedP3.iccProfile).toBeDefined();
+    expect(decodedP3.iccProfile!.byteLength).toBeGreaterThanOrEqual(128);
+
+    const p3Rendered = await renderVariants(
+      {
+        absPath: p3Path,
+        sha256: await sha256File(p3Path),
+        outDir: path.join(scratch, 'nclx-p3-out'),
+      },
+      planVariants(p3Meta),
+    );
+    const webpOut = p3Rendered.variants.find((v) => v.format === 'webp');
+    expect(webpOut).toBeDefined();
+    const webpOutMeta = (await sharpEx(await readFile(webpOut!.path)).metadata()) as {
+      icc?: Buffer;
+    };
+    expect(webpOutMeta.icc?.byteLength ?? 0).toBeGreaterThanOrEqual(128);
   });
 });
