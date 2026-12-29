@@ -189,7 +189,7 @@ test('起窗：标题正确、preload 桥存在，--project 自动打开夹具�
   await expect(page.locator('[data-psb="media-tile"]')).toHaveCount(5);
 });
 
-test('拖拽：CDP 注入项目内图片路径 → 导入页扫描到 11 张', async () => {
+test('拖拽：CDP 注入单图仅列该张、注入目录扫描全部 11 张', async () => {
   const { page } = await launchApp('drop');
   const nav = page.getByRole('list', { name: '工作台导航' });
   await nav.getByRole('link', { name: '导入照片', exact: true }).click();
@@ -211,17 +211,49 @@ test('拖拽：CDP 注入项目内图片路径 → 导入页扫描到 11 张', a
   const assetPath = join(assetDir, assetFile);
 
   const cdp = await page.context().newCDPSession(page);
-  const data = {
+  const fileData = {
     items: [{ mimeType: 'text/plain', data: '' }],
     files: [assetPath],
     dragOperationsMask: 1,
   };
   try {
-    await cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', x, y, data });
-    await cdp.send('Input.dispatchDragEvent', { type: 'dragOver', x, y, data });
-    await cdp.send('Input.dispatchDragEvent', { type: 'drop', x, y, data });
+    await cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', x, y, data: fileData });
+    await cdp.send('Input.dispatchDragEvent', { type: 'dragOver', x, y, data: fileData });
+    await cdp.send('Input.dispatchDragEvent', { type: 'drop', x, y, data: fileData });
 
-    // 路径由 webUtils.getPathForFile 从真实 drag 数据里取；目录收敛到 assets/originals。
+    // 路径由 webUtils.getPathForFile 从真实 drag 数据里取；单文件拖入只列出该张，不混入同目录其他素材。
+    await expect(page.locator('#imp-top-meta')).toHaveText(assetDir, { timeout: 120_000 });
+    await expect(page.locator('[data-ifilt="all"]')).toContainText('全部 (1)', {
+      timeout: 120_000,
+    });
+
+    await page.locator('#imp-top-actions button').click();
+    await expect(dropzone).toBeVisible();
+    const dirBox = await dropzone.boundingBox();
+    if (dirBox === null) {
+      throw new Error('拖拽区没有布局盒');
+    }
+    const dirX = dirBox.x + dirBox.width / 2;
+    const dirY = dirBox.y + dirBox.height / 2;
+    const dirData = {
+      items: [{ mimeType: 'text/plain', data: '' }],
+      files: [assetDir],
+      dragOperationsMask: 1,
+    };
+    await cdp.send('Input.dispatchDragEvent', {
+      type: 'dragEnter',
+      x: dirX,
+      y: dirY,
+      data: dirData,
+    });
+    await cdp.send('Input.dispatchDragEvent', {
+      type: 'dragOver',
+      x: dirX,
+      y: dirY,
+      data: dirData,
+    });
+    await cdp.send('Input.dispatchDragEvent', { type: 'drop', x: dirX, y: dirY, data: dirData });
+
     await expect(page.locator('#imp-top-meta')).toHaveText(assetDir, { timeout: 120_000 });
     await expect(page.locator('[data-ifilt="all"]')).toContainText('全部 (11)', {
       timeout: 120_000,

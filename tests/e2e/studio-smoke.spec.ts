@@ -13,7 +13,7 @@
  * - 旧 `PagesPage` 表格行菜单与 `#navigation-add-select` 5 条（`#/pages` 已直达编辑器，`#/pages?view=board` 已改用 `FlowWhiteboard`，由 `stage6-acceptance.spec.ts` 覆盖）；
  * - 旧独立 `LibraryPage`（`[data-psb="media-tab-library"]`）与 `video` 下拉过滤 1 条（已由统一工作台 `MediaHostPage` 四切页与状态/画幅筛选覆盖）；
  * - 旧 v1 `PageEditorView` 模块清单编排 10 条（v1 页面编辑已替换为只读 `LegacyPageSummary`，v2 模块/画布/构建全链路已由 `stage6-acceptance.spec.ts` 与 `block-build.spec.ts` 覆盖）；
- * - 旧 v1 专属 ADR-0052 `work.series_single_member` 发布自动排除留档断言（仅存在于 `publish.ts` 的 v1 分支，仍由 `tests/unit/skill-cli/publish.test.ts` 覆盖；v2 板块站由 `runBlockBuild` 承接，发布记录串联 `previousPublishId` 且 `blocking`/`excluded` 恒为空数组，撤下内容通过实体 `withdrawn: true` 生效）。
+ * - 旧 v1 专属发布路径断言仍由 `tests/unit/skill-cli/publish.test.ts` 覆盖；v2 板块站由 `runBlockBuild` 承接，既通过实体 `withdrawn: true` 撤下内容，也按 ADR-0052 在二次发布时对曾公开的一图组照执行逐件阻塞排除并写入 `blocking`/`excluded` 留档。
  *
  * 用例在单 worker 内按声明顺序跑：先用 v1 夹具验证兼容只读入口，再就地迁至 v2 验证统一工作台主链路，结束后还原 v1 夹具供后续独立 spec 使用（保留 `.studio/` 会话目录）。
  */
@@ -565,8 +565,23 @@ test.describe('v2 统一工作台核心主链路', () => {
       };
       expect(record.previousPublishId).toBe(firstPublishId);
       expect(record.publishId).not.toBe(firstPublishId);
-      expect(record.blocking).toEqual([]);
-      expect(record.excluded).toEqual([]);
+      // 夹具里的「单帧组照」已在首次发布中公开，二次发布按 ADR-0052（D-191）升级为逐件阻塞排除并留档。
+      expect(record.blocking).toEqual([
+        {
+          code: 'work.series_single_member',
+          pageId: '01JD8Q2W3X4Y5Z6A7B8C9DW005',
+          target: 'work',
+          decision: 'exclude',
+          origin: 'rule',
+        },
+      ]);
+      expect(record.excluded).toEqual([
+        {
+          kind: 'work',
+          id: '01JD8Q2W3X4Y5Z6A7B8C9DW005',
+          code: 'work.series_single_member',
+        },
+      ]);
 
       const homeHtml = readFileSync(join(PROJECT_DIR, 'dist', 'zh-CN', 'index.html'), 'utf8');
       expect(homeHtml).not.toContain('沿着北岭山脊走的八帧');
