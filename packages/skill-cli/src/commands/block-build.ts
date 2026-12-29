@@ -16,7 +16,12 @@ import {
   effectiveAssetDimensions,
 } from '@psb/core-schema';
 import { sha256Hex } from '@psb/media';
-import { canonicalJson, isActiveTrashEntry, readTrashManifest } from '@psb/project-io';
+import {
+  canonicalJson,
+  isActiveTrashEntry,
+  readProjectDocument,
+  readTrashManifest,
+} from '@psb/project-io';
 import {
   renderBlockPage,
   type BlockOutputFile,
@@ -27,9 +32,8 @@ import type { BuildArgs, GlobalArgs } from '../args.js';
 import { loadBlockSource } from '../block-source.js';
 import { buildBlockCheckInput } from '../check-input.js';
 import { blockingDiagnostics, runChecks } from '../check-run.js';
-import { diagnosticsError, envError } from '../errors.js';
+import { diagnosticsError, envError, schemaError, versionError } from '../errors.js';
 import { withWriteLock } from '../lock.js';
-import { readBlockProject } from '../project.js';
 import { failed, succeeded, type CommandContext, type CommandOutcome } from '../types.js';
 import { ensureProjectProtectedVariants } from './media-protection.js';
 import {
@@ -331,17 +335,28 @@ export async function runBlockBuild(
   };
 
   // 版本门与语言预检（纯只读，绝不在 `.lock` 之外修改或删除 `assets/public/`，V-07）。
-  const projectCheck = await readBlockProject(global.root);
-  if (!projectCheck.ok) return failed(projectCheck.failure);
-  const locales = [
-    ...new Set(build.locales.length > 0 ? build.locales : projectCheck.value.site.locales),
-  ];
-  const undeclared = locales.filter((locale) => !projectCheck.value.site.locales.includes(locale));
+  // 与 `loadBlockSource` 一致地直接读取 `readProjectDocument`，保留非法 v2 形状在
+  // `runBuild` / `runPublish` 顶层捕获为 `internal` 的既有错误分层（不经 `readBlockProject` 转成 `schema`）。
+  const document = await readProjectDocument(global.root);
+  if (!document.ok)
+    return failed(
+      versionError({
+        found: Number(document.diagnostics[0]?.params['found'] ?? 3),
+        supported: 2,
+      }),
+    );
+  if (document.value.kind !== 'v2')
+    return failed(
+      schemaError([
+        { path: 'schemaVersion', expected: '2', received: '1', sourceFile: 'project.json' },
+      ]),
+    );
+  const declaredLocales = document.value.value.site.locales;
+  const locales = [...new Set(build.locales.length > 0 ? build.locales : declaredLocales)];
+  const undeclared = locales.filter((locale) => !declaredLocales.includes(locale));
   if (undeclared.length)
     return failed(
-      diagnosticsError(
-        undeclared.map((locale) => undeclaredLocale(locale, projectCheck.value.site.locales)),
-      ),
+      diagnosticsError(undeclared.map((locale) => undeclaredLocale(locale, declaredLocales))),
     );
 
   const locked = await withWriteLock(
