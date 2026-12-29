@@ -7,12 +7,15 @@ import {
 } from '../../app/messages.js';
 import { computeFileSha256 } from '../../data/client.js';
 import type { StudioClient } from '../../data/client.js';
-import type { ApiFailure, ImportCandidateView } from '../../data/types.js';
+import type { ApiFailure, ImportCandidateView, ImportScanPayload } from '../../data/types.js';
+import { explainStudioFailure } from '../library/use-readonly-lock.js';
 
 export const UPLOAD_CHUNK_SIZE = 4_194_304; // 4 MiB
 export const MAX_UPLOAD_FILE_BYTES = 104_857_600; // 100 MiB
 export const MAX_UPLOAD_CONCURRENCY = 3;
 export const MAX_CHUNK_RETRIES = 2;
+export const MAX_UPLOAD_FILENAME_LENGTH = 255;
+export const DEFAULT_CHUNK_RETRY_DELAYS_MS: readonly number[] = [250, 750];
 
 export const EXT_TO_MIME: Readonly<Record<string, string>> = {
   '.jpg': 'image/jpeg',
@@ -77,7 +80,7 @@ export function formatBadgeLabel(mime: string, fileName: string): string {
 
 export type UploadValidationResult =
   | Readonly<{ ok: true; mime: string }>
-  | Readonly<{ ok: false; reason: 'format' | 'size-limit' | 'empty' }>;
+  | Readonly<{ ok: false; reason: 'format' | 'size-limit' | 'empty' | 'invalid-name' }>;
 
 export function validateUploadFile(
   file: Pick<File, 'name' | 'size' | 'type'>,
@@ -87,6 +90,9 @@ export function validateUploadFile(
   const mime = EXT_TO_MIME[ext];
   if (mime === undefined) {
     return { ok: false, reason: 'format' };
+  }
+  if (file.name.includes(':') || file.name.length > MAX_UPLOAD_FILENAME_LENGTH) {
+    return { ok: false, reason: 'invalid-name' };
   }
   if (file.size <= 0) {
     return { ok: false, reason: 'empty' };
@@ -122,7 +128,18 @@ type UploadFailureReason =
   | 'sha256-mismatch'
   | 'invalid-image'
   | 'upload-commit-in-progress'
-  | 'upload-not-found';
+  | 'upload-not-found'
+  | 'payload-too-large'
+  | 'invalid-state'
+  | 'csrf-origin'
+  | 'csrf-sec-fetch-site'
+  | 'origin'
+  | 'locked'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'session'
+  | 'rate-limited'
+  | 'desktop-only';
 
 const UPLOAD_FAILURE_MESSAGES: Readonly<
   Record<UploadFailureReason, Readonly<Record<Locale, string>>>
@@ -169,9 +186,113 @@ const UPLOAD_FAILURE_MESSAGES: Readonly<
     en: 'Upload session expired; retry to re-upload.',
     ja: 'アップロードセッションが期限切れです。再試行からやり直してください。',
   },
+  'payload-too-large': {
+    'zh-CN': '单个上传分片超过了服务器或反向代理的大小上限，请调大代理请求体限制后重试。',
+    'zh-TW': '單一上傳分片超過伺服器或反向代理的大小上限，請調大代理請求體限制後重試。',
+    en: 'Upload chunk exceeded the server or reverse-proxy body size limit.',
+    ja: 'アップロードチャンクがサーバーまたはリバースプロキシのサイズ上限を超えました。',
+  },
+  'invalid-state': {
+    'zh-CN': '站点当前处于未就绪或工作区改动未落盘状态，请先核对站点状态或刷新后再上传。',
+    'zh-TW': '網站目前處於未就緒或工作區改動未落盤狀態，請先核對網站狀態或重新整理後再上傳。',
+    en: 'The site workspace is not in a clean state for import; check site status and retry.',
+    ja: 'サイトの状態が取り込み可能な状態ではありません。状態を確認して再読み込みしてください。',
+  },
+  'csrf-origin': {
+    'zh-CN': '请求来源校验未通过，请刷新当前页面并在同一站点地址下重试。',
+    'zh-TW': '請求來源校驗未通過，請重新整理目前頁面並在同一網站位址下重試。',
+    en: 'Request origin check failed; refresh the page and retry from the same origin.',
+    ja: 'リクエスト送信元の検証に失敗しました。ページを再読み込みして再試行してください。',
+  },
+  'csrf-sec-fetch-site': {
+    'zh-CN': '跨站请求校验未通过，请直接在站点页面内刷新后重试。',
+    'zh-TW': '跨站請求校驗未通過，請直接在網站頁面內重新整理後重試。',
+    en: 'Cross-site request check failed; reload this page and try again.',
+    ja: 'クロスサイト検証に失敗しました。このページを再読み込みして再試行してください。',
+  },
+  origin: {
+    'zh-CN': '请求来源不被允许，请确认当前访问地址配置正确后重试。',
+    'zh-TW': '請求來源不被允許，請確認目前存取位址設定正確後重試。',
+    en: 'Request origin is not allowed; verify the access URL and retry.',
+    ja: 'リクエスト送信元が許可されていません。アクセス先 URL を確認して再試行してください。',
+  },
+  locked: {
+    'zh-CN': '当前有另一处正在读写站点，已暂时锁定，请稍后再试。',
+    'zh-TW': '目前有另一處正在讀寫網站，已暫時鎖定，請稍後再試。',
+    en: 'The site is currently locked by another write operation; retry shortly.',
+    ja: '別の書き込み処理が進行中のため一時的にロックされています。しばらくしてから再試行してください。',
+  },
+  unauthorized: {
+    'zh-CN': '登录状态已失效，请重新登录后再上传。',
+    'zh-TW': '登入狀態已失效，請重新登入後再上傳。',
+    en: 'Session expired or unauthorized; sign in again before uploading.',
+    ja: 'ログイン状態が期限切れです。再ログインしてからアップロードしてください。',
+  },
+  session: {
+    'zh-CN': '登录会话已过期，请重新登录后再试。',
+    'zh-TW': '登入工作階段已過期，請重新登入後再試。',
+    en: 'Login session expired; please sign in again.',
+    ja: 'ログインセッションの有効期限が切れました。再度ログインしてください。',
+  },
+  forbidden: {
+    'zh-CN': '当前请求被拒绝（权限或来源校验未通过），请刷新后重试。',
+    'zh-TW': '目前請求被拒絕（權限或來源校驗未通過），請重新整理後重試。',
+    en: 'Request was denied by server policy; refresh and try again.',
+    ja: 'サーバーポリシーによりリクエストが拒否されました。再読み込みして再試行してください。',
+  },
+  'rate-limited': {
+    'zh-CN': '请求过于频繁，请稍等片刻再重试。',
+    'zh-TW': '請求過於頻繁，請稍等片刻再重試。',
+    en: 'Too many requests; please wait a moment and retry.',
+    ja: 'リクエストが多すぎます。少し待ってから再試行してください。',
+  },
+  'desktop-only': {
+    'zh-CN': '该操作仅在桌面应用中可用。',
+    'zh-TW': '該操作僅在桌面應用中可用。',
+    en: 'This action is only available in the desktop app.',
+    ja: 'この操作はデスクトップアプリでのみ利用できます。',
+  },
 };
 
-function uploadFailureMessage(failure: ApiFailure, lang: Locale = uiLanguage()): string {
+const NON_RETRYABLE_UPLOAD_REASONS = new Set<string>([
+  'aborted',
+  'upload-not-found',
+  'payload-too-large',
+  'file-too-large',
+  'storage-quota-exceeded',
+  'insufficient-disk-space',
+  'invalid-image',
+  'invalid-state',
+  'csrf-origin',
+  'csrf-sec-fetch-site',
+  'origin',
+  'locked',
+  'unauthorized',
+  'forbidden',
+  'session',
+  'desktop-only',
+  'token',
+]);
+
+export function isNonRetryableUploadFailure(failure: ApiFailure): boolean {
+  const reason = failure.precondition?.reason ?? failure.reason;
+  if (reason !== undefined && NON_RETRYABLE_UPLOAD_REASONS.has(reason)) {
+    return true;
+  }
+  if (
+    failure.errorKind === 'usage' ||
+    failure.errorKind === 'precondition' ||
+    failure.errorKind === 'locked' ||
+    failure.errorKind === 'readonly' ||
+    failure.errorKind === 'schema' ||
+    failure.errorKind === 'version'
+  ) {
+    return reason !== 'rate-limited';
+  }
+  return false;
+}
+
+export function uploadFailureMessage(failure: ApiFailure, lang: Locale = uiLanguage()): string {
   const reason = failure.precondition?.reason ?? failure.reason;
   if (reason !== undefined) {
     if (reason === 'file-too-large') {
@@ -181,36 +302,90 @@ function uploadFailureMessage(failure: ApiFailure, lang: Locale = uiLanguage()):
       return pickText(UPLOAD_FAILURE_MESSAGES[reason as UploadFailureReason], lang);
     }
   }
-  return errorKindLabels[failure.errorKind];
+  if (failure.errorKind === 'locked' || failure.errorKind === 'readonly') {
+    return pickText(UPLOAD_FAILURE_MESSAGES.locked, lang);
+  }
+  return explainStudioFailure(failure) || errorKindLabels[failure.errorKind];
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) {
+    return Promise.resolve(signal?.aborted !== true);
+  }
+  return new Promise<boolean>((resolveSleep) => {
+    if (signal?.aborted === true) {
+      resolveSleep(false);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolveSleep(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolveSleep(signal?.aborted !== true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export async function uploadSingleFile(options: {
   readonly client: StudioClient;
   readonly file: Blob & { readonly name: string };
   readonly mime: string;
+  readonly signal?: AbortSignal;
+  readonly retryDelaysMs?: readonly number[];
   readonly onStage?: (stage: 'hashing' | 'uploading' | 'committing') => void;
   readonly onChunkProgress?: (uploadedChunks: number, totalChunks: number) => void;
   readonly hashFn?: (file: Blob) => Promise<string | undefined>;
 }): Promise<
   | Readonly<{ status: 'done'; assetId: string; totalChunks: number }>
   | Readonly<{ status: 'duplicate'; assetId: string; totalChunks: number }>
+  | Readonly<{ status: 'cancelled' }>
   | Readonly<{ status: 'failed'; error: string }>
 > {
-  const { client, file, mime } = options;
+  const { client, file, mime, signal } = options;
+  const retryDelays = options.retryDelaysMs ?? DEFAULT_CHUNK_RETRY_DELAYS_MS;
+  const isAborted = (): boolean => signal?.aborted === true;
+
+  if (isAborted()) {
+    return { status: 'cancelled' };
+  }
+
   const initialTotalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
   options.onStage?.('hashing');
-  const sha256 = await (options.hashFn ?? computeFileSha256)(file);
+  const sha256 =
+    options.hashFn !== undefined
+      ? await options.hashFn(file)
+      : await computeFileSha256(file, signal === undefined ? undefined : { signal });
 
-  const initResult = await client.uploadInit({
-    fileName: file.name,
-    bytes: file.size,
-    mime,
-    totalChunks: initialTotalChunks,
-    chunkSize: UPLOAD_CHUNK_SIZE,
-    ...(sha256 === undefined ? {} : { sha256 }),
-  });
+  if (isAborted()) {
+    return { status: 'cancelled' };
+  }
+
+  const initResult = await client.uploadInit(
+    {
+      fileName: file.name,
+      bytes: file.size,
+      mime,
+      totalChunks: initialTotalChunks,
+      chunkSize: UPLOAD_CHUNK_SIZE,
+      ...(sha256 === undefined ? {} : { sha256 }),
+    },
+    signal === undefined ? undefined : { signal },
+  );
+
+  if (isAborted()) {
+    if (initResult.ok && initResult.value.status !== 'duplicate') {
+      void client.cancelUpload?.(initResult.value.uploadId).catch(() => undefined);
+    }
+    return { status: 'cancelled' };
+  }
 
   if (!initResult.ok) {
+    if (initResult.reason === 'aborted') {
+      return { status: 'cancelled' };
+    }
     return { status: 'failed', error: uploadFailureMessage(initResult) };
   }
 
@@ -231,12 +406,17 @@ export async function uploadSingleFile(options: {
     Math.max(1, Math.min(MAX_UPLOAD_CONCURRENCY, maxConcurrency || MAX_UPLOAD_CONCURRENCY)),
   );
 
+  const cancelSessionBestEffort = (): void => {
+    void client.cancelUpload?.(uploadId).catch(() => undefined);
+  };
+
   options.onStage?.('uploading');
   options.onChunkProgress?.(0, totalChunks);
 
   let nextChunkIndex = 0;
   let completedChunks = 0;
   let chunkFailureError: string | null = null;
+  let cancelledDuringUpload = false;
 
   const uploadChunkWithRetry = async (index: number): Promise<boolean> => {
     const start = index * effectiveChunkSize;
@@ -245,13 +425,34 @@ export async function uploadSingleFile(options: {
     let lastError = errorKindLabels.internal;
 
     for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt += 1) {
-      const res = await client.uploadChunk(uploadId, index, slice);
+      if (isAborted()) {
+        cancelledDuringUpload = true;
+        return false;
+      }
+      const res = await client.uploadChunk(
+        uploadId,
+        index,
+        slice,
+        signal === undefined ? undefined : { signal },
+      );
       if (res.ok) {
         return true;
       }
+      if (isAborted() || res.reason === 'aborted') {
+        cancelledDuringUpload = true;
+        return false;
+      }
       lastError = uploadFailureMessage(res);
-      if (res.errorKind === 'precondition' && res.precondition?.reason === 'upload-not-found') {
+      if (isNonRetryableUploadFailure(res)) {
         break;
+      }
+      if (attempt < MAX_CHUNK_RETRIES) {
+        const delayMs = retryDelays[attempt] ?? retryDelays[retryDelays.length - 1] ?? 250;
+        const okToContinue = await sleepAbortable(delayMs, signal);
+        if (!okToContinue) {
+          cancelledDuringUpload = true;
+          return false;
+        }
       }
     }
     chunkFailureError = lastError;
@@ -260,7 +461,7 @@ export async function uploadSingleFile(options: {
 
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (chunkFailureError === null) {
+      while (chunkFailureError === null && !cancelledDuringUpload && !isAborted()) {
         const index = nextChunkIndex;
         nextChunkIndex += 1;
         if (index >= totalChunks) {
@@ -276,15 +477,47 @@ export async function uploadSingleFile(options: {
     }),
   );
 
+  if (cancelledDuringUpload || isAborted()) {
+    cancelSessionBestEffort();
+    return { status: 'cancelled' };
+  }
+
   if (chunkFailureError !== null) {
+    cancelSessionBestEffort();
     return { status: 'failed', error: chunkFailureError };
   }
 
   options.onStage?.('committing');
   // 契约要求：commit 绝不传 createWorks: true（服务端会以 usage 拒绝）。
-  const commitResult = await client.uploadCommit(uploadId, {});
+  const commitResult = await client.uploadCommit(
+    uploadId,
+    {},
+    signal === undefined ? undefined : { signal },
+  );
+  if (isAborted()) {
+    if (!commitResult.ok) {
+      cancelSessionBestEffort();
+      return { status: 'cancelled' };
+    }
+  }
   if (!commitResult.ok) {
+    if (commitResult.reason === 'aborted') {
+      cancelSessionBestEffort();
+      return { status: 'cancelled' };
+    }
+    const commitReason = commitResult.precondition?.reason ?? commitResult.reason;
+    if (commitReason !== 'upload-commit-in-progress') {
+      cancelSessionBestEffort();
+    }
     return { status: 'failed', error: uploadFailureMessage(commitResult) };
+  }
+
+  if (commitResult.value.duplicate === true) {
+    return {
+      status: 'duplicate',
+      assetId: commitResult.value.assetId,
+      totalChunks,
+    };
   }
 
   return {
@@ -303,6 +536,8 @@ export interface PostImportSummary {
   readonly seriesTitle: string;
   readonly memberCount: number;
   readonly failedCount: number;
+  readonly titleSaveFailed?: boolean;
+  readonly skippedDuplicates?: number;
 }
 
 /**
@@ -313,9 +548,16 @@ export async function runPostImportWorks(
   importedAssetIds: readonly string[],
   mode: PostImportMode,
   seriesTitle: string,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (done: number, total: number) => void;
+    readonly skippedDuplicates?: number;
+  },
 ): Promise<PostImportSummary> {
   const cleanIds = importedAssetIds.filter((id) => id.trim().length > 0);
   const resolvedSeriesTitle = seriesTitle.trim();
+  const skippedDuplicates = options?.skippedDuplicates ?? 0;
+  const dupPatch = skippedDuplicates > 0 ? { skippedDuplicates } : {};
   if (mode === 'library-only' || cleanIds.length === 0) {
     return {
       mode,
@@ -324,18 +566,25 @@ export async function runPostImportWorks(
       seriesTitle: resolvedSeriesTitle,
       memberCount: 0,
       failedCount: 0,
+      ...dupPatch,
     };
   }
   if (mode === 'create-singles') {
     let createdSingles = 0;
     let failedCount = 0;
-    for (const assetId of cleanIds) {
+    options?.onProgress?.(0, cleanIds.length);
+    for (let i = 0; i < cleanIds.length; i += 1) {
+      if (options?.signal?.aborted === true) {
+        break;
+      }
+      const assetId = cleanIds[i]!;
       const res = await client.createWork({ kind: 'single', assetId });
       if (res.ok) {
         createdSingles += 1;
       } else {
         failedCount += 1;
       }
+      options?.onProgress?.(i + 1, cleanIds.length);
     }
     return {
       mode,
@@ -344,8 +593,21 @@ export async function runPostImportWorks(
       seriesTitle: '',
       memberCount: cleanIds.length,
       failedCount,
+      ...dupPatch,
     };
   }
+  if (options?.signal?.aborted === true) {
+    return {
+      mode,
+      createdSingles: 0,
+      createdSeriesId: null,
+      seriesTitle: resolvedSeriesTitle,
+      memberCount: 0,
+      failedCount: 0,
+      ...dupPatch,
+    };
+  }
+  options?.onProgress?.(0, 1);
   const created = await client.createWork({
     kind: 'series',
     members: cleanIds,
@@ -359,18 +621,26 @@ export async function runPostImportWorks(
       seriesTitle: resolvedSeriesTitle,
       memberCount: cleanIds.length,
       failedCount: 1,
+      ...dupPatch,
     };
   }
+  let titleSaveFailed = false;
   if (resolvedSeriesTitle.length > 0) {
-    await client.saveWork(created.value.id, { title: resolvedSeriesTitle });
+    const saveRes = await client.saveWork(created.value.id, { title: resolvedSeriesTitle });
+    if (!saveRes.ok) {
+      titleSaveFailed = true;
+    }
   }
+  options?.onProgress?.(1, 1);
   return {
     mode,
     createdSingles: 0,
     createdSeriesId: created.value.id,
     seriesTitle: resolvedSeriesTitle,
     memberCount: cleanIds.length,
-    failedCount: 0,
+    failedCount: titleSaveFailed ? 1 : 0,
+    ...(titleSaveFailed ? { titleSaveFailed: true } : {}),
+    ...dupPatch,
   };
 }
 
@@ -394,4 +664,295 @@ export function formatBytes(bytes: number): string {
     unit += 1;
   }
   return `${value.toFixed(1)} ${units[unit] ?? 'GB'}`;
+}
+
+/** 取文件路径的父目录：兼容 Windows 盘符根（`D:\photo.jpg` -> `D:\`）与 POSIX 根（`/photo.jpg` -> `/`）。 */
+export function parentDirectoryOf(filePath: string): string {
+  const trimmed = filePath.replace(/[\\/]+$/u, '');
+  if (trimmed.length === 0) {
+    return filePath.startsWith('/') ? '/' : '';
+  }
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (idx < 0) {
+    return '';
+  }
+  if (idx === 0) {
+    return trimmed[0] ?? '/';
+  }
+  const parent = trimmed.slice(0, idx);
+  if (/^[A-Za-z]:$/u.test(parent)) {
+    return `${parent}${trimmed[idx] ?? '\\'}`;
+  }
+  return parent;
+}
+
+export function normalizePathKey(filePath: string): string {
+  const normalized = filePath.replace(/\\/gu, '/');
+  return /^[A-Za-z]:\//u.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+export function normalizeDirPrefix(dirPath: string): string {
+  const norm = normalizePathKey(dirPath);
+  if (norm === '/' || /^[a-z]:\/$/u.test(norm)) {
+    return norm;
+  }
+  return `${norm.replace(/\/+$/u, '')}/`;
+}
+
+export interface ScanCandidateFilter {
+  readonly restrictToPaths?: readonly string[];
+  readonly explicitDirectories?: readonly string[];
+}
+
+/** 按单选文件或“文件夹 + 散落单图”混合拖入条件过滤桌面扫描候选，避免无关同级照片涌入队列。 */
+export function applyScanCandidateFilter(
+  payload: ImportScanPayload,
+  filter: ScanCandidateFilter | null,
+): ImportScanPayload {
+  if (filter === null) {
+    return payload;
+  }
+  const restrictToPaths = filter.restrictToPaths;
+  const explicitDirs = filter.explicitDirectories;
+  const hasRestrict = restrictToPaths !== undefined && restrictToPaths.length > 0;
+  const hasExplicitDirs = explicitDirs !== undefined && explicitDirs.length > 0;
+
+  if (!hasRestrict) {
+    return payload;
+  }
+
+  const wantedLoose = new Set(restrictToPaths.map(normalizePathKey));
+
+  if (hasExplicitDirs) {
+    const explicitPrefixes = explicitDirs.map(normalizeDirPrefix);
+    const filteredCandidates = payload.candidates.filter((candidate) => {
+      const cKey = normalizePathKey(candidate.path);
+      if (wantedLoose.has(cKey)) {
+        return true;
+      }
+      return explicitPrefixes.some((prefix) => cKey.startsWith(prefix));
+    });
+    return {
+      ...payload,
+      candidates: filteredCandidates,
+      total: Math.max(filteredCandidates.length, 0),
+    };
+  }
+
+  const filteredCandidates = payload.candidates.filter((candidate) =>
+    wantedLoose.has(normalizePathKey(candidate.path)),
+  );
+  return {
+    ...payload,
+    candidates: filteredCandidates,
+    total: Math.max(filteredCandidates.length, wantedLoose.size),
+  };
+}
+
+async function readAllEntryFiles(entry: FileSystemEntry): Promise<File[]> {
+  if (entry.isFile) {
+    return new Promise((resolve) => {
+      (entry as FileSystemFileEntry).file(
+        (file) => resolve([file]),
+        () => resolve([]),
+      );
+    });
+  }
+  if (!entry.isDirectory) {
+    return [];
+  }
+  const reader = (entry as FileSystemDirectoryEntry).createReader();
+  const collected: File[] = [];
+  const readBatch = (): Promise<FileSystemEntry[]> =>
+    new Promise((resolve) => {
+      reader.readEntries(
+        (entries) => resolve(entries),
+        () => resolve([]),
+      );
+    });
+  while (true) {
+    const entries = await readBatch();
+    if (entries.length === 0) {
+      break;
+    }
+    for (const child of entries) {
+      const nested = await readAllEntryFiles(child);
+      collected.push(...nested);
+    }
+  }
+  return collected;
+}
+
+export interface ExtractedDropResult {
+  readonly files: File[];
+  readonly fromDirectory: boolean;
+}
+
+/** 同步快照 `dataTransfer.files` 后再异步递归展开目录条目，避免浏览器在 await 后清空 DataTransfer。 */
+export async function extractDroppedFiles(
+  dataTransfer: DataTransfer,
+): Promise<ExtractedDropResult> {
+  const fallbackFiles = Array.from(dataTransfer.files);
+  const items = dataTransfer.items;
+  if (items !== undefined && items.length > 0) {
+    const entries: FileSystemEntry[] = [];
+    let fromDirectory = false;
+    for (const item of Array.from(items)) {
+      const entryItem = item as DataTransferItem & {
+        webkitGetAsEntry?: () => FileSystemEntry | null;
+      };
+      const entry = entryItem.webkitGetAsEntry?.() ?? null;
+      if (entry !== null) {
+        if (entry.isDirectory) {
+          fromDirectory = true;
+        }
+        entries.push(entry);
+      }
+    }
+    if (entries.length > 0) {
+      const nested = await Promise.all(entries.map((entry) => readAllEntryFiles(entry)));
+      const flat = nested.flat();
+      if (flat.length > 0 || fromDirectory) {
+        return { files: flat, fromDirectory };
+      }
+    }
+  }
+  return { files: fallbackFiles, fromDirectory: false };
+}
+
+export const MAX_DIM_PROBE_CONCURRENCY = 4;
+export const MAX_EAGER_DIM_PROBES = 24;
+
+export interface DimensionProbeTask {
+  readonly id: string;
+  readonly url: string;
+}
+
+export interface BatchedDimensionProber {
+  enqueue(tasks: readonly DimensionProbeTask[]): void;
+  cancel(): void;
+}
+
+/** 限流 + 批量刷新的尺寸探测器：最多 4 路并发解码，并以单次批量合并写入 React 状态，避免大批量 O(N^2) 拷贝。 */
+export function createBatchedDimensionProber(options: {
+  readonly concurrency?: number;
+  readonly onFlush: (
+    batch: Readonly<Record<string, Readonly<{ width: number; height: number }>>>,
+  ) => void;
+  readonly isValidUrl?: (url: string) => boolean;
+  readonly probeUrl?: (url: string) => Promise<Readonly<{ width: number; height: number }> | null>;
+  readonly flushDelayMs?: number;
+}): BatchedDimensionProber {
+  const concurrency = Math.max(1, options.concurrency ?? MAX_DIM_PROBE_CONCURRENCY);
+  const flushDelayMs = options.flushDelayMs ?? 32;
+  const defaultProbeUrl = (
+    url: string,
+  ): Promise<Readonly<{ width: number; height: number }> | null> => {
+    if (typeof Image === 'undefined') {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          resolve({ width: img.naturalWidth, height: img.naturalHeight });
+        } else {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+  };
+  const probeUrl = options.probeUrl ?? defaultProbeUrl;
+
+  let cancelled = false;
+  let active = 0;
+  const pending: DimensionProbeTask[] = [];
+  let staged: Record<string, Readonly<{ width: number; height: number }>> = {};
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const flushNow = (): void => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (cancelled) {
+      staged = {};
+      return;
+    }
+    const keys = Object.keys(staged);
+    if (keys.length === 0) {
+      return;
+    }
+    const batch = staged;
+    staged = {};
+    options.onFlush(batch);
+  };
+
+  const scheduleFlush = (): void => {
+    if (flushTimer !== null || cancelled) {
+      return;
+    }
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushNow();
+    }, flushDelayMs);
+  };
+
+  const pump = (): void => {
+    while (!cancelled && active < concurrency && pending.length > 0) {
+      const task = pending.shift()!;
+      if (options.isValidUrl !== undefined && !options.isValidUrl(task.url)) {
+        continue;
+      }
+      active += 1;
+      void probeUrl(task.url)
+        .then((dim) => {
+          if (cancelled || dim === null) {
+            return;
+          }
+          if (options.isValidUrl !== undefined && !options.isValidUrl(task.url)) {
+            return;
+          }
+          staged[task.id] = dim;
+          if (pending.length === 0 && active <= 1) {
+            flushNow();
+          } else {
+            scheduleFlush();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          active -= 1;
+          if (cancelled) {
+            return;
+          }
+          if (pending.length > 0) {
+            pump();
+          } else if (active === 0) {
+            flushNow();
+          }
+        });
+    }
+  };
+
+  return {
+    enqueue(tasks) {
+      if (cancelled || tasks.length === 0) {
+        return;
+      }
+      pending.push(...tasks);
+      pump();
+    },
+    cancel() {
+      cancelled = true;
+      pending.length = 0;
+      staged = {};
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    },
+  };
 }

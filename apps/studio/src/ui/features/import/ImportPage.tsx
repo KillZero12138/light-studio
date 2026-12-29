@@ -32,8 +32,8 @@ import {
   useUiLanguage,
   type Locale,
 } from '../../app/messages.js';
+import { BEFORE_ROUTE_CHANGE } from '../../app/router.js';
 import type { StudioClient } from '../../data/client.js';
-import { createSafetyClient } from '../../data/safety-client.js';
 import { useRuntimeContext } from '../../data/runtime-context.js';
 import type {
   ErrorKind,
@@ -50,17 +50,28 @@ import { ImportLightbox } from './ImportLightbox.js';
 import type { ImportLightboxItem } from './ImportLightbox.js';
 
 import {
+  applyScanCandidateFilter,
   BROWSER_PREVIEWABLE_MIMES,
+  createBatchedDimensionProber,
   defaultSelection,
+  extractDroppedFiles,
   formatBadgeLabel,
   formatBytes,
+  MAX_DIM_PROBE_CONCURRENCY,
+  MAX_EAGER_DIM_PROBES,
+  normalizeDirPrefix,
+  normalizePathKey,
+  parentDirectoryOf,
   RAW_MIMES,
   runPostImportWorks,
   UPLOAD_CHUNK_SIZE,
   uploadSingleFile,
   validateUploadFile,
+  type BatchedDimensionProber,
+  type DimensionProbeTask,
   type PostImportMode,
   type PostImportSummary,
+  type ScanCandidateFilter,
   type UploadQueueItemState,
 } from './import-model.js';
 export type { PostImportMode, PostImportSummary };
@@ -98,6 +109,8 @@ export interface ImportPageProps {
   readonly client: StudioClient;
   /** 应用成功后通知容器拉一遍 `/api/state`（计数与新素材列表）。 */
   readonly onImported: () => void;
+  /** 外部只读接管锁（例如 AI 接管或损坏 `.lock` 状态）。 */
+  readonly readOnly?: boolean;
 }
 
 interface ImportUiCopy {
@@ -122,8 +135,10 @@ interface ImportUiCopy {
   readonly photoUnitSuffix: string;
   readonly readySummary: string;
   readonly dupSummary: string;
+  readonly importedSummary: string;
   readonly failedSummary: string;
   readonly skippedScanNote: string;
+  readonly skippedNonImageSummary: string;
   readonly noPhotosFound: string;
   readonly rawHint: string;
   readonly heicHint: string;
@@ -138,7 +153,13 @@ interface ImportUiCopy {
   readonly recursiveLabel: string;
   readonly dropEmptyError: string;
   readonly dropNotFoundError: string;
+  readonly dropSymlinkError: string;
+  readonly dropUnsupportedError: string;
   readonly emptyFileError: string;
+  readonly invalidFileNameError: string;
+  readonly leaveActiveImportConfirm: string;
+  readonly viewInLibrary: string;
+  readonly duplicateNote: string;
   readonly chunkProgress: string;
   readonly removeItem: string;
   readonly tagImported: string;
@@ -172,12 +193,17 @@ const IMPORT_BOTTOM_BAR_COPY: Readonly<Record<Locale, ImportBottomBarCopy>> = {
     modeGroupAria: '导入后处理方式',
     startLabel: '开始导入',
     runningLabel: '正在导入…',
+    cancelLabel: '取消导入',
+    cancelingLabel: '正在取消…',
     continueNextLabel: '继续导入下一批',
     goMediaLabel: '前往照片与作品',
     goPreviewLabel: '去预览',
     retryFailedLabel: '重试失败项',
     clearDoneLabel: '清空已完成',
     openSeriesEditorLabel: '打开组照编排',
+    seriesTitleSaveFailed: '组照已创建，但标题保存失败，可在组照编辑页手动修改。',
+    seriesSkippedDuplicates: '已跳过 {count} 张站内已有照片，未重复加入新组照。',
+    allDuplicatesSkipped: '所选照片均已存在于站内，未新建作品。',
   },
   'zh-TW': {
     modeLibraryOnly: '不建作品',
@@ -186,12 +212,17 @@ const IMPORT_BOTTOM_BAR_COPY: Readonly<Record<Locale, ImportBottomBarCopy>> = {
     modeGroupAria: '匯入後處理方式',
     startLabel: '開始匯入',
     runningLabel: '正在匯入…',
+    cancelLabel: '取消匯入',
+    cancelingLabel: '正在取消…',
     continueNextLabel: '繼續匯入下一批',
     goMediaLabel: '前往照片與作品',
     goPreviewLabel: '前往預覽',
     retryFailedLabel: '重試失敗項',
     clearDoneLabel: '清空已完成',
     openSeriesEditorLabel: '開啟組照編排',
+    seriesTitleSaveFailed: '組照已建立，但標題儲存失敗，可在組照編輯頁手動修改。',
+    seriesSkippedDuplicates: '已略過 {count} 張站內已有照片，未重複加入新組照。',
+    allDuplicatesSkipped: '所選照片皆已存在於站內，未新建作品。',
   },
   en: {
     modeLibraryOnly: 'Library only',
@@ -200,12 +231,18 @@ const IMPORT_BOTTOM_BAR_COPY: Readonly<Record<Locale, ImportBottomBarCopy>> = {
     modeGroupAria: 'After import',
     startLabel: 'Start import',
     runningLabel: 'Importing…',
+    cancelLabel: 'Cancel import',
+    cancelingLabel: 'Canceling…',
     continueNextLabel: 'Import another batch',
     goMediaLabel: 'Open Photos & Works',
     goPreviewLabel: 'Preview',
     retryFailedLabel: 'Retry failed',
     clearDoneLabel: 'Clear completed',
     openSeriesEditorLabel: 'Open series editor',
+    seriesTitleSaveFailed:
+      'Series created, but saving its title failed. You can rename it in the series editor.',
+    seriesSkippedDuplicates: 'Skipped {count} photo(s) already in the library for the new series.',
+    allDuplicatesSkipped: 'All selected photos already exist in the library; no new work created.',
   },
   ja: {
     modeLibraryOnly: '作品を作成しない',
@@ -214,12 +251,18 @@ const IMPORT_BOTTOM_BAR_COPY: Readonly<Record<Locale, ImportBottomBarCopy>> = {
     modeGroupAria: 'インポート後の処理',
     startLabel: 'インポート開始',
     runningLabel: 'インポート中…',
+    cancelLabel: '取り込みを中止',
+    cancelingLabel: '中止しています…',
     continueNextLabel: '続けて次のバッチを取り込む',
     goMediaLabel: '写真と作品を開く',
     goPreviewLabel: 'プレビューへ',
     retryFailedLabel: '失敗分を再試行',
     clearDoneLabel: '完了済みをクリア',
     openSeriesEditorLabel: '組写真エディターを開く',
+    seriesTitleSaveFailed:
+      '組写真は作成されましたが、タイトルの保存に失敗しました。編集画面で変更できます。',
+    seriesSkippedDuplicates: '既存の {count} 枚は新しい組写真から除外しました。',
+    allDuplicatesSkipped: '選択した写真はすべて登録済みのため、新しい作品は作成されませんでした。',
   },
 };
 
@@ -246,8 +289,10 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     photoUnitSuffix: '张',
     readySummary: '待导入',
     dupSummary: '已存在跳过',
+    importedSummary: '已入库',
     failedSummary: '失败',
     skippedScanNote: '另有 {count} 个不支持或损坏文件已跳过',
+    skippedNonImageSummary: '已跳过 {count} 个非图片文件',
     noPhotosFound: '该文件夹内没有可导入的照片',
     rawHint: '相机 RAW',
     heicHint: 'HEIC',
@@ -262,7 +307,13 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     recursiveLabel: '包含子文件夹',
     dropEmptyError: '未检测到有效文件或文件夹',
     dropNotFoundError: '拖入的文件或文件夹不存在',
+    dropSymlinkError: '为保证素材安全，不支持拖入符号链接文件或目录',
+    dropUnsupportedError: '拖入的文件中没有受支持的照片格式',
     emptyFileError: '文件大小为 0，无法上传',
+    invalidFileNameError: '文件名不能包含冒号且长度不能超过 255 个字符',
+    leaveActiveImportConfirm: '正在导入照片，离开当前页面将中断剩余任务。确定要离开吗？',
+    viewInLibrary: '在照片库查看',
+    duplicateNote: '站内已存在相同原片',
     chunkProgress: '{done}/{total}',
     removeItem: '移除',
     tagImported: '已入库',
@@ -309,8 +360,10 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     photoUnitSuffix: '張',
     readySummary: '待匯入',
     dupSummary: '已存在略過',
+    importedSummary: '已入庫',
     failedSummary: '失敗',
     skippedScanNote: '另有 {count} 個不支援或損壞檔案已略過',
+    skippedNonImageSummary: '已略過 {count} 個非圖片檔案',
     noPhotosFound: '該資料夾內沒有可匯入的照片',
     rawHint: '相機 RAW',
     heicHint: 'HEIC',
@@ -325,7 +378,13 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     recursiveLabel: '包含子資料夾',
     dropEmptyError: '未偵測到有效檔案或資料夾',
     dropNotFoundError: '拖入的檔案或資料夾不存在',
+    dropSymlinkError: '為確保素材安全，不支援拖入符號連結檔案或目錄',
+    dropUnsupportedError: '拖入的檔案中沒有受支援的照片格式',
     emptyFileError: '檔案大小為 0，無法上傳',
+    invalidFileNameError: '檔案名稱不能包含冒號且長度不可超過 255 個字元',
+    leaveActiveImportConfirm: '正在匯入照片，離開目前頁面將中斷剩餘任務。確定要離開嗎？',
+    viewInLibrary: '在照片庫檢視',
+    duplicateNote: '站內已存在相同原片',
     chunkProgress: '{done}/{total}',
     removeItem: '移除',
     tagImported: '已入庫',
@@ -372,8 +431,10 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     photoUnitSuffix: '',
     readySummary: 'Ready',
     dupSummary: 'Already in library',
+    importedSummary: 'Imported',
     failedSummary: 'Failed',
     skippedScanNote: 'Skipped {count} unsupported or unreadable file(s)',
+    skippedNonImageSummary: 'Skipped {count} non-image file(s)',
     noPhotosFound: 'No importable photos found in this folder',
     rawHint: 'Camera RAW',
     heicHint: 'HEIC',
@@ -388,7 +449,14 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     recursiveLabel: 'Include subfolders',
     dropEmptyError: 'No valid files or folders detected',
     dropNotFoundError: 'Dropped file or folder was not found',
+    dropSymlinkError: 'Symbolic links are not supported for import',
+    dropUnsupportedError: 'No supported photo files were found in the drop',
     emptyFileError: 'File is empty and cannot be uploaded',
+    invalidFileNameError: 'Filename must not contain ":" or exceed 255 characters',
+    leaveActiveImportConfirm:
+      'An import is currently running. Leaving this page will cancel remaining uploads. Leave anyway?',
+    viewInLibrary: 'View in library',
+    duplicateNote: 'Identical original already in library',
     chunkProgress: '{done}/{total}',
     removeItem: 'Remove',
     tagImported: 'Imported',
@@ -435,8 +503,10 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     photoUnitSuffix: '枚',
     readySummary: '待機中',
     dupSummary: '既存スキップ',
+    importedSummary: '登録済み',
     failedSummary: '失敗',
     skippedScanNote: '未対応または破損したファイル {count} 件をスキップしました',
+    skippedNonImageSummary: '画像以外のファイル {count} 件をスキップしました',
     noPhotosFound: 'このフォルダーに取り込める写真がありません',
     rawHint: 'カメラ RAW',
     heicHint: 'HEIC',
@@ -451,7 +521,14 @@ const IMPORT_UI_COPY: Readonly<Record<Locale, ImportUiCopy>> = {
     recursiveLabel: 'サブフォルダーを含む',
     dropEmptyError: '有効なファイルまたはフォルダーがありません',
     dropNotFoundError: 'ドロップしたファイルまたはフォルダーが見つかりません',
+    dropSymlinkError: '安全のためシンボリックリンクは取り込めません',
+    dropUnsupportedError: '対応している写真ファイルが見つかりませんでした',
     emptyFileError: 'ファイルサイズが 0 のためアップロードできません',
+    invalidFileNameError: 'ファイル名にコロンは使えず、255 文字以内である必要があります',
+    leaveActiveImportConfirm:
+      '写真の取り込みが進行中です。ページを離れると残りの処理が中断されます。移動しますか？',
+    viewInLibrary: 'ライブラリーで見る',
+    duplicateNote: '同じ原版がすでにライブラリーにあります',
     chunkProgress: '{done}/{total}',
     removeItem: '削除',
     tagImported: '登録済み',
@@ -485,9 +562,21 @@ function importUiCopy(lang: Locale = uiLanguage()): ImportUiCopy {
 export function ImportPage(props: ImportPageProps): ReactElement {
   const { runtimeMode } = useRuntimeContext();
   if (runtimeMode === 'server') {
-    return <ServerUploadPage client={props.client} onImported={props.onImported} />;
+    return (
+      <ServerUploadPage
+        client={props.client}
+        onImported={props.onImported}
+        {...(props.readOnly === undefined ? {} : { readOnly: props.readOnly })}
+      />
+    );
   }
-  return <DesktopImportPage client={props.client} onImported={props.onImported} />;
+  return (
+    <DesktopImportPage
+      client={props.client}
+      onImported={props.onImported}
+      {...(props.readOnly === undefined ? {} : { readOnly: props.readOnly })}
+    />
+  );
 }
 
 type ExtendedImportPathsResult =
@@ -495,17 +584,33 @@ type ExtendedImportPathsResult =
       readonly ok: true;
       readonly directory: string;
       readonly directories?: readonly string[];
+      readonly explicitDirectories?: readonly string[];
+      readonly looseFiles?: readonly string[];
       readonly files?: readonly string[];
       readonly hasDirectories?: boolean;
     }
   | {
       readonly ok: false;
       readonly reason:
-        'no-project' | 'outside-root' | 'expect-one-directory' | 'empty' | 'not-found';
+        | 'no-project'
+        | 'outside-root'
+        | 'expect-one-directory'
+        | 'empty'
+        | 'not-found'
+        | 'symlink'
+        | 'unsupported';
     };
 
 function dropFailureText(
-  reason: 'no-project' | 'outside-root' | 'expect-one-directory' | 'empty' | 'not-found' | 'bridge',
+  reason:
+    | 'no-project'
+    | 'outside-root'
+    | 'expect-one-directory'
+    | 'empty'
+    | 'not-found'
+    | 'symlink'
+    | 'unsupported'
+    | 'bridge',
   lang: Locale = uiLanguage(),
 ): string {
   switch (reason) {
@@ -519,91 +624,70 @@ function dropFailureText(
       return importUiCopy(lang).dropEmptyError;
     case 'not-found':
       return importUiCopy(lang).dropNotFoundError;
+    case 'symlink':
+      return importUiCopy(lang).dropSymlinkError;
+    case 'unsupported':
+      return importUiCopy(lang).dropUnsupportedError;
     case 'bridge':
       return messages.import.drop.failures.bridge;
   }
 }
 
-function parentDirectoryOf(filePath: string): string {
-  const trimmed = filePath.replace(/[\\/]+$/u, '');
-  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  return idx > 0 ? trimmed.slice(0, idx) : trimmed;
-}
-
-function normalizePathKey(filePath: string): string {
-  const normalized = filePath.replace(/\\/gu, '/');
-  return /^[A-Za-z]:\//u.test(normalized) ? normalized.toLowerCase() : normalized;
-}
-
-async function readAllEntryFiles(entry: FileSystemEntry): Promise<File[]> {
-  if (entry.isFile) {
-    return new Promise((resolve) => {
-      (entry as FileSystemFileEntry).file(
-        (file) => resolve([file]),
-        () => resolve([]),
-      );
-    });
-  }
-  if (!entry.isDirectory) {
-    return [];
-  }
-  const reader = (entry as FileSystemDirectoryEntry).createReader();
-  const collected: File[] = [];
-  const readBatch = (): Promise<FileSystemEntry[]> =>
-    new Promise((resolve) => {
-      reader.readEntries(
-        (entries) => resolve(entries),
-        () => resolve([]),
-      );
-    });
-  while (true) {
-    const entries = await readBatch();
-    if (entries.length === 0) {
-      break;
+function useActiveImportLeaveGuard(active: boolean, confirmMessage: string): void {
+  useEffect(() => {
+    if (!active || typeof window === 'undefined') {
+      return;
     }
-    for (const child of entries) {
-      const nested = await readAllEntryFiles(child);
-      collected.push(...nested);
-    }
-  }
-  return collected;
-}
-
-async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
-  const items = dataTransfer.items;
-  if (items !== undefined && items.length > 0) {
-    const entries: FileSystemEntry[] = [];
-    for (const item of Array.from(items)) {
-      const entryItem = item as DataTransferItem & {
-        webkitGetAsEntry?: () => FileSystemEntry | null;
-      };
-      const entry = entryItem.webkitGetAsEntry?.() ?? null;
-      if (entry !== null) {
-        entries.push(entry);
+    const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const onBeforeRouteChange = (event: Event): void => {
+      if (!window.confirm(confirmMessage)) {
+        event.preventDefault();
       }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener(BEFORE_ROUTE_CHANGE, onBeforeRouteChange);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener(BEFORE_ROUTE_CHANGE, onBeforeRouteChange);
+    };
+  }, [active, confirmMessage]);
+}
+
+function useWindowDragNavGuard(): void {
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
     }
-    if (entries.length > 0) {
-      const nested = await Promise.all(entries.map((entry) => readAllEntryFiles(entry)));
-      const flat = nested.flat();
-      if (flat.length > 0) {
-        return flat;
-      }
-    }
-  }
-  return Array.from(dataTransfer.files);
+    const preventNav = (event: globalThis.DragEvent): void => {
+      event.preventDefault();
+    };
+    window.addEventListener('dragover', preventNav);
+    window.addEventListener('drop', preventNav);
+    return () => {
+      window.removeEventListener('dragover', preventNav);
+      window.removeEventListener('drop', preventNav);
+    };
+  }, []);
 }
 
 function ServerUploadPage(props: ImportPageProps): ReactElement {
   const lang = useUiLanguage();
-  const { locked: readOnly } = useReadOnlyLock(props.client);
+  const ui = importUiCopy(lang);
+  const { locked: lockReadOnly } = useReadOnlyLock(props.client, props.readOnly === true);
+  const readOnly = props.readOnly === true || lockReadOnly;
   const [queue, setQueue] = useState<readonly UploadQueueItemState[]>([]);
   const [selectedIds, setSelectedIds] = useState<readonly string[]>([]);
   const [dimensionsById, setDimensionsById] = useState<
     Readonly<Record<string, Readonly<{ width: number; height: number }>>>
   >({});
   const [sourceLabel, setSourceLabel] = useState<string | null>(null);
+  const [skippedNonImageCount, setSkippedNonImageCount] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [canceling, setCanceling] = useState(false);
   const [postMode, setPostMode] = useState<PostImportMode>('library-only');
   const [postSeriesTitle, setPostSeriesTitle] = useState('');
   const [creatingWorks, setCreatingWorks] = useState(false);
@@ -616,12 +700,65 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
   const fileCounterRef = useRef(0);
   const aliveRef = useRef(true);
   const removedIdsRef = useRef<Set<string>>(new Set());
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const dimProberRef = useRef<BatchedDimensionProber | null>(null);
+  const lazyDimBufferRef = useRef<Record<string, Readonly<{ width: number; height: number }>>>({});
+  const lazyDimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useActiveImportLeaveGuard(uploading || creatingWorks, ui.leaveActiveImportConfirm);
+  useWindowDragNavGuard();
+
+  const ensureDimProber = useCallback((): BatchedDimensionProber => {
+    if (dimProberRef.current === null) {
+      dimProberRef.current = createBatchedDimensionProber({
+        concurrency: MAX_DIM_PROBE_CONCURRENCY,
+        isValidUrl: (url) => aliveRef.current && objectUrlsRef.current.has(url),
+        onFlush: (batch) => {
+          if (!aliveRef.current) {
+            return;
+          }
+          setDimensionsById((prev) => ({ ...prev, ...batch }));
+        },
+      });
+    }
+    return dimProberRef.current;
+  }, []);
+
+  const reportImageDimensions = useCallback((id: string, width: number, height: number): void => {
+    if (!aliveRef.current || width <= 0 || height <= 0) {
+      return;
+    }
+    lazyDimBufferRef.current[id] = { width, height };
+    if (lazyDimTimerRef.current === null) {
+      lazyDimTimerRef.current = setTimeout(() => {
+        lazyDimTimerRef.current = null;
+        if (!aliveRef.current) {
+          lazyDimBufferRef.current = {};
+          return;
+        }
+        const batch = lazyDimBufferRef.current;
+        lazyDimBufferRef.current = {};
+        if (Object.keys(batch).length > 0) {
+          setDimensionsById((prev) => ({ ...prev, ...batch }));
+        }
+      }, 40);
+    }
+  }, []);
 
   useEffect(() => {
     aliveRef.current = true;
     const urls = objectUrlsRef.current;
     return () => {
       aliveRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      dimProberRef.current?.cancel();
+      dimProberRef.current = null;
+      if (lazyDimTimerRef.current !== null) {
+        clearTimeout(lazyDimTimerRef.current);
+        lazyDimTimerRef.current = null;
+      }
+      lazyDimBufferRef.current = {};
       for (const url of urls) {
         if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
           URL.revokeObjectURL(url);
@@ -648,51 +785,48 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
   }, [postSeriesTitle]);
 
   const addFiles = useCallback(
-    (files: FileList | readonly File[], labelOverride?: string): void => {
+    (
+      files: FileList | readonly File[],
+      options?: string | { readonly labelOverride?: string; readonly fromDirectory?: boolean },
+    ): void => {
+      if (!aliveRef.current) {
+        return;
+      }
       const incoming = Array.from(files);
       if (incoming.length === 0) {
         return;
       }
+      const labelOverride = typeof options === 'string' ? options : options?.labelOverride;
+      const fromDirectory =
+        (typeof options === 'object' && options?.fromDirectory === true) ||
+        incoming.some((file) => {
+          const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
+          return typeof rel === 'string' && rel.includes('/');
+        });
+      const copy = importUiCopy(lang);
       const newlyQueuedIds: string[] = [];
-      const items: UploadQueueItemState[] = incoming.map((file) => {
-        fileCounterRef.current += 1;
-        const id = `upload-item-${String(fileCounterRef.current)}`;
+      const probeTasks: DimensionProbeTask[] = [];
+      const items: UploadQueueItemState[] = [];
+      let skippedInBatch = 0;
+
+      for (const file of incoming) {
         const validation = validateUploadFile(file);
-        let previewUrl: string | null = null;
-        if (
-          validation.ok &&
-          BROWSER_PREVIEWABLE_MIMES.has(validation.mime) &&
-          typeof URL !== 'undefined' &&
-          typeof URL.createObjectURL === 'function'
-        ) {
-          previewUrl = URL.createObjectURL(file);
-          objectUrlsRef.current.add(previewUrl);
-          if (typeof Image !== 'undefined') {
-            const urlSnapshot = previewUrl;
-            const probe = new Image();
-            probe.onload = () => {
-              if (!aliveRef.current || !objectUrlsRef.current.has(urlSnapshot)) {
-                return;
-              }
-              if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
-                setDimensionsById((prev) => ({
-                  ...prev,
-                  [id]: { width: probe.naturalWidth, height: probe.naturalHeight },
-                }));
-              }
-            };
-            probe.src = urlSnapshot;
-          }
-        }
         if (!validation.ok) {
-          const copy = importUiCopy(lang);
+          if (fromDirectory && validation.reason === 'format') {
+            skippedInBatch += 1;
+            continue;
+          }
+          fileCounterRef.current += 1;
+          const id = `upload-item-${String(fileCounterRef.current)}`;
           const error =
             validation.reason === 'format'
               ? messages.import.uploadSupportedFormats
               : validation.reason === 'size-limit'
                 ? messages.import.uploadSizeLimit
-                : copy.emptyFileError;
-          return {
+                : validation.reason === 'invalid-name'
+                  ? copy.invalidFileNameError
+                  : copy.emptyFileError;
+          items.push({
             id,
             file,
             fileName: file.name,
@@ -704,10 +838,26 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
             totalChunks: 1,
             retryable: false,
             error,
-          };
+          });
+          continue;
+        }
+
+        fileCounterRef.current += 1;
+        const id = `upload-item-${String(fileCounterRef.current)}`;
+        let previewUrl: string | null = null;
+        if (
+          BROWSER_PREVIEWABLE_MIMES.has(validation.mime) &&
+          typeof URL !== 'undefined' &&
+          typeof URL.createObjectURL === 'function'
+        ) {
+          previewUrl = URL.createObjectURL(file);
+          objectUrlsRef.current.add(previewUrl);
+          if (probeTasks.length < MAX_EAGER_DIM_PROBES) {
+            probeTasks.push({ id, url: previewUrl });
+          }
         }
         newlyQueuedIds.push(id);
-        return {
+        items.push({
           id,
           file,
           fileName: file.name,
@@ -718,31 +868,37 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
           uploadedChunks: 0,
           totalChunks: Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE)),
           retryable: true,
-        };
-      });
-      setQueue((current) => {
-        const next = [...current, ...items];
-        if (labelOverride !== undefined) {
-          setSourceLabel(labelOverride);
-        } else if (current.length === 0) {
-          const firstRel = (incoming[0] as (File & { webkitRelativePath?: string }) | undefined)
-            ?.webkitRelativePath;
-          const folder =
-            firstRel !== undefined && firstRel.includes('/') ? firstRel.split('/')[0] : undefined;
-          if (folder !== undefined && folder.length > 0) {
-            setSourceLabel(folder);
-          } else {
-            setSourceLabel(null);
-          }
-        }
-        return next;
-      });
+        });
+      }
+
+      if (skippedInBatch > 0) {
+        setSkippedNonImageCount((prev) => prev + skippedInBatch);
+      }
+
+      if (items.length === 0) {
+        return;
+      }
+
+      if (labelOverride !== undefined) {
+        setSourceLabel(labelOverride);
+      } else if (queueRef.current.length === 0) {
+        const firstRel = (incoming[0] as (File & { webkitRelativePath?: string }) | undefined)
+          ?.webkitRelativePath;
+        const folder =
+          firstRel !== undefined && firstRel.includes('/') ? firstRel.split('/')[0] : undefined;
+        setSourceLabel(folder !== undefined && folder.length > 0 ? folder : null);
+      }
+
+      setQueue((current) => [...current, ...items]);
       if (newlyQueuedIds.length > 0) {
         setSelectedIds((current) => [...current, ...newlyQueuedIds]);
       }
       setPostSummary(null);
+      if (probeTasks.length > 0) {
+        ensureDimProber().enqueue(probeTasks);
+      }
     },
-    [lang],
+    [ensureDimProber, lang],
   );
 
   const updateItem = useCallback((id: string, patch: Partial<UploadQueueItemState>): void => {
@@ -751,19 +907,34 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
     );
   }, []);
 
+  const cancelUpload = useCallback((): void => {
+    const controller = abortControllerRef.current;
+    if (controller === null || controller.signal.aborted) {
+      return;
+    }
+    setCanceling(true);
+    controller.abort();
+  }, []);
+
   const runQueue = useCallback(
     async (itemsToRun: readonly UploadQueueItemState[]): Promise<void> => {
       if (readOnly || itemsToRun.length === 0) {
         return;
       }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       setUploading(true);
+      setCanceling(false);
       setPostSummary(null);
       let importedAny = false;
+      let duplicateCountInRun = 0;
+      let wasCancelled = false;
       const importedAssetIds: string[] = [];
       try {
         for (const item of itemsToRun) {
-          if (!aliveRef.current) {
-            return;
+          if (!aliveRef.current || controller.signal.aborted) {
+            wasCancelled = controller.signal.aborted;
+            break;
           }
           if (removedIdsRef.current.has(item.id)) {
             continue;
@@ -772,6 +943,7 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
             client: props.client,
             file: item.file,
             mime: item.mime,
+            signal: controller.signal,
             onStage: (stage) => {
               if (!aliveRef.current || removedIdsRef.current.has(item.id)) return;
               updateItem(item.id, { status: stage });
@@ -781,13 +953,10 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
               updateItem(item.id, { uploadedChunks, totalChunks });
             },
           });
-          if (!aliveRef.current) {
-            return;
-          }
           if (outcome.status === 'done') {
             importedAny = true;
             importedAssetIds.push(outcome.assetId);
-            if (!removedIdsRef.current.has(item.id)) {
+            if (aliveRef.current && !removedIdsRef.current.has(item.id)) {
               setSelectedIds((current) => current.filter((id) => id !== item.id));
               updateItem(item.id, {
                 status: 'done',
@@ -797,7 +966,8 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
               });
             }
           } else if (outcome.status === 'duplicate') {
-            if (!removedIdsRef.current.has(item.id)) {
+            duplicateCountInRun += 1;
+            if (aliveRef.current && !removedIdsRef.current.has(item.id)) {
               setSelectedIds((current) => current.filter((id) => id !== item.id));
               updateItem(item.id, {
                 status: 'duplicate',
@@ -806,7 +976,16 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
                 assetId: outcome.assetId,
               });
             }
-          } else if (!removedIdsRef.current.has(item.id)) {
+          } else if (outcome.status === 'cancelled') {
+            wasCancelled = true;
+            if (aliveRef.current && !removedIdsRef.current.has(item.id)) {
+              updateItem(item.id, {
+                status: 'queued',
+                uploadedChunks: 0,
+              });
+            }
+            break;
+          } else if (aliveRef.current && !removedIdsRef.current.has(item.id)) {
             setSelectedIds((current) => current.filter((id) => id !== item.id));
             updateItem(item.id, {
               status: 'failed',
@@ -815,34 +994,56 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
             });
           }
         }
-        if (!aliveRef.current) {
+
+        if (!aliveRef.current || wasCancelled || controller.signal.aborted) {
           return;
         }
         const chosenMode = postModeRef.current;
-        if (importedAssetIds.length > 0 && chosenMode !== 'library-only') {
-          setCreatingWorks(true);
-          try {
-            const summary = await runPostImportWorks(
-              props.client,
-              importedAssetIds,
-              chosenMode,
-              postSeriesTitleRef.current,
-            );
-            if (aliveRef.current) {
-              setPostSummary(summary);
+        if (chosenMode !== 'library-only') {
+          if (importedAssetIds.length > 0) {
+            setCreatingWorks(true);
+            try {
+              const summary = await runPostImportWorks(
+                props.client,
+                importedAssetIds,
+                chosenMode,
+                postSeriesTitleRef.current,
+                {
+                  signal: controller.signal,
+                  skippedDuplicates: duplicateCountInRun,
+                },
+              );
+              if (aliveRef.current) {
+                setPostSummary(summary);
+              }
+            } finally {
+              if (aliveRef.current) {
+                setCreatingWorks(false);
+              }
             }
-          } finally {
-            if (aliveRef.current) {
-              setCreatingWorks(false);
-            }
+          } else if (duplicateCountInRun > 0) {
+            setPostSummary({
+              mode: chosenMode,
+              createdSingles: 0,
+              createdSeriesId: null,
+              seriesTitle: postSeriesTitleRef.current.trim(),
+              memberCount: 0,
+              failedCount: 0,
+              skippedDuplicates: duplicateCountInRun,
+            });
           }
         }
       } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
         if (aliveRef.current) {
           setUploading(false);
-          if (importedAny) {
-            props.onImported();
-          }
+          setCanceling(false);
+        }
+        // 即使用户在部分照片入库后强制切页或取消，也要刷新全局快照避免图库陈旧。
+        if (importedAny) {
+          props.onImported();
         }
       }
     },
@@ -895,6 +1096,9 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
   }, [runQueue, uploading]);
 
   const clearDone = useCallback((): void => {
+    const remainingCount = queueRef.current.filter(
+      (entry) => entry.status !== 'done' && entry.status !== 'duplicate',
+    ).length;
     setQueue((current) => {
       const next: UploadQueueItemState[] = [];
       for (const entry of current) {
@@ -911,15 +1115,17 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
         }
         next.push(entry);
       }
-      if (next.length === 0) {
-        setSourceLabel(null);
-      }
       return next;
     });
+    if (remainingCount === 0) {
+      setSourceLabel(null);
+      setSkippedNonImageCount(0);
+    }
   }, []);
 
   const removeItem = useCallback((id: string): void => {
     removedIdsRef.current.add(id);
+    const remainingCount = queueRef.current.filter((entry) => entry.id !== id).length;
     setSelectedIds((current) => current.filter((entry) => entry !== id));
     setQueue((current) => {
       const target = current.find((entry) => entry.id === id);
@@ -932,12 +1138,12 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
         URL.revokeObjectURL(target.previewUrl);
         objectUrlsRef.current.delete(target.previewUrl);
       }
-      const next = current.filter((entry) => entry.id !== id);
-      if (next.length === 0) {
-        setSourceLabel(null);
-      }
-      return next;
+      return current.filter((entry) => entry.id !== id);
     });
+    if (remainingCount === 0) {
+      setSourceLabel(null);
+      setSkippedNonImageCount(0);
+    }
   }, []);
 
   const toggleSelect = useCallback((id: string): void => {
@@ -961,6 +1167,8 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
     if (uploading) {
       return;
     }
+    dimProberRef.current?.cancel();
+    dimProberRef.current = null;
     for (const url of objectUrlsRef.current) {
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         URL.revokeObjectURL(url);
@@ -971,17 +1179,21 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
     setSelectedIds([]);
     setDimensionsById({});
     setSourceLabel(null);
+    setSkippedNonImageCount(0);
     setPostSummary(null);
   }, [uploading]);
 
   return (
     <ServerUploadView
+      canceling={canceling}
       creatingWorks={creatingWorks}
       dimensionsById={dimensionsById}
       dragging={dragging}
       onAddFiles={addFiles}
+      onCancelUpload={cancelUpload}
       onClearDone={clearDone}
       onDragOverChange={setDragging}
+      onImageDimensions={reportImageDimensions}
       onPostImportModeChange={setPostMode}
       onPostSeriesTitleChange={setPostSeriesTitle}
       onRemoveItem={removeItem}
@@ -996,7 +1208,8 @@ function ServerUploadPage(props: ImportPageProps): ReactElement {
       queue={queue}
       readOnly={readOnly}
       selectedIds={selectedIds}
-      sourceLabel={sourceLabel}
+      skippedNonImageCount={skippedNonImageCount}
+      sourceLabel={queue.length === 0 ? null : sourceLabel}
       uploading={uploading}
     />
   );
@@ -1006,6 +1219,7 @@ export interface ServerUploadViewProps {
   readonly queue: readonly UploadQueueItemState[];
   readonly dragging: boolean;
   readonly uploading: boolean;
+  readonly canceling?: boolean;
   readonly readOnly?: boolean;
   readonly postImportMode?: PostImportMode;
   readonly onPostImportModeChange?: (mode: PostImportMode) => void;
@@ -1018,10 +1232,16 @@ export interface ServerUploadViewProps {
   readonly onToggleAll?: () => void;
   readonly onReset?: () => void;
   readonly sourceLabel?: string | null;
+  readonly skippedNonImageCount?: number;
   readonly dimensionsById?: Readonly<Record<string, Readonly<{ width: number; height: number }>>>;
+  readonly onImageDimensions?: (id: string, width: number, height: number) => void;
   readonly onDragOverChange: (dragging: boolean) => void;
-  readonly onAddFiles: (files: FileList | readonly File[]) => void;
+  readonly onAddFiles: (
+    files: FileList | readonly File[],
+    options?: { readonly labelOverride?: string; readonly fromDirectory?: boolean },
+  ) => void;
   readonly onStartUpload: () => void;
+  readonly onCancelUpload?: () => void;
   readonly onRetryFailed: () => void;
   readonly onClearDone: () => void;
   readonly onRemoveItem: (id: string) => void;
@@ -1035,8 +1255,16 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
   const readOnly = props.readOnly === true;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const viewAliveRef = useRef(true);
   const [filter, setFilter] = useState<ImportFilter>('all');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    viewAliveRef.current = true;
+    return () => {
+      viewAliveRef.current = false;
+    };
+  }, []);
 
   const isImportedItem = (item: UploadQueueItemState): boolean =>
     item.status === 'done' || item.status === 'duplicate';
@@ -1051,6 +1279,7 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
   ).length;
   const failedCount = props.queue.filter((item) => item.status === 'failed').length;
   const completedCount = doneCount + duplicateCount;
+  const skippedNonImageCount = props.skippedNonImageCount ?? 0;
 
   const selectedSet = useMemo(() => {
     if (props.selectedIds !== undefined) {
@@ -1086,6 +1315,7 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
             dimLabel: dim !== undefined ? `${dim.width}×${dim.height}` : formatBytes(item.bytes),
             formatLabel: formatBadgeLabel(item.mime, item.fileName),
             previewUrl: BROWSER_PREVIEWABLE_MIMES.has(item.mime) ? item.previewUrl : null,
+            assetId: item.assetId ?? null,
           };
         }),
     [props.dimensionsById, visibleItems],
@@ -1094,22 +1324,27 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
   const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
     event.preventDefault();
     props.onDragOverChange(false);
-    if (readOnly || props.uploading) {
+    if (readOnly || props.uploading || props.creatingWorks === true) {
       return;
     }
-    void extractDroppedFiles(event.dataTransfer).then((files) => {
-      if (files.length > 0) {
-        props.onAddFiles(files);
+    void extractDroppedFiles(event.dataTransfer).then((extracted) => {
+      if (!viewAliveRef.current) {
+        return;
+      }
+      if (extracted.files.length > 0) {
+        props.onAddFiles(extracted.files, { fromDirectory: extracted.fromDirectory });
       }
     });
   };
 
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>): void => {
-    if (event.target.files !== null && event.target.files.length > 0) {
-      props.onAddFiles(event.target.files);
-      event.target.value = '';
-    }
-  };
+  const handleFileChange =
+    (fromDirectory: boolean) =>
+    (event: ChangeEvent<HTMLInputElement>): void => {
+      if (event.target.files !== null && event.target.files.length > 0) {
+        props.onAddFiles(event.target.files, { fromDirectory });
+        event.target.value = '';
+      }
+    };
 
   const isRunning = props.uploading || props.creatingWorks === true;
   const bottomPhase: 'pick' | 'running' | 'done' = isRunning
@@ -1122,18 +1357,22 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
     (item) =>
       item.status === 'hashing' || item.status === 'uploading' || item.status === 'committing',
   );
-  const finishedOrActive = doneCount + duplicateCount + failedCount;
+  const uploadableQueue = props.queue.filter(
+    (item) => !(item.status === 'failed' && !item.retryable),
+  );
+  const retryableFailedInRun = uploadableQueue.filter((item) => item.status === 'failed').length;
+  const finishedOrActive = doneCount + duplicateCount + retryableFailedInRun;
   const totalInRun = finishedOrActive + activeItems.length + selectedQueuedItems.length;
   const uploadProgressPct = (() => {
     if (props.creatingWorks === true) {
-      return 92;
+      return undefined;
     }
-    if (props.queue.length === 0) {
+    if (uploadableQueue.length === 0) {
       return 0;
     }
     let chunkUnits = 0;
     let totalUnits = 0;
-    for (const item of props.queue) {
+    for (const item of uploadableQueue) {
       if (item.status === 'queued' && !selectedSet.has(item.id)) {
         continue;
       }
@@ -1146,9 +1385,9 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
       }
     }
     if (totalUnits === 0) {
-      return 12;
+      return 0;
     }
-    return Math.max(6, Math.min(98, Math.round((chunkUnits / totalUnits) * 100)));
+    return Math.max(0, Math.min(100, Math.round((chunkUnits / totalUnits) * 100)));
   })();
 
   const activeChunkRows: ServerChunkProgressItem[] = activeItems.map((item) => ({
@@ -1225,10 +1464,10 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
           }
         }}
         onDragOver={(event) => {
+          event.preventDefault();
           if (readOnly || isRunning) {
             return;
           }
-          event.preventDefault();
           props.onDragOverChange(true);
         }}
         onDrop={handleDrop}
@@ -1249,7 +1488,7 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
           data-psb="upload-file-input"
           disabled={readOnly}
           multiple
-          onChange={handleFileChange}
+          onChange={handleFileChange(false)}
           ref={fileInputRef}
           tabIndex={-1}
           type="file"
@@ -1260,7 +1499,7 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
           data-psb="upload-folder-input"
           disabled={readOnly}
           multiple
-          onChange={handleFileChange}
+          onChange={handleFileChange(true)}
           ref={folderInputRef}
           tabIndex={-1}
           type="file"
@@ -1286,6 +1525,11 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
                 <ImportPhotoIcon size={20} />
               </div>
               <h2 className="imp-drop-heading">{ui.serverHeroTitle}</h2>
+              {skippedNonImageCount > 0 ? (
+                <p className="imp-skipped-note" data-psb="upload-skipped-non-image" role="status">
+                  {interpolate(ui.skippedNonImageSummary, { count: skippedNonImageCount })}
+                </p>
+              ) : null}
               <div className="imp-hero-actions">
                 <button
                   className="btn btn-primary btn-with-icon imp-hero-btn"
@@ -1436,7 +1680,26 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
                             </div>
                           ) : item.previewUrl !== null &&
                             BROWSER_PREVIEWABLE_MIMES.has(item.mime) ? (
-                            <img alt="" src={item.previewUrl} />
+                            <img
+                              alt=""
+                              decoding="async"
+                              loading="lazy"
+                              onLoad={(event) => {
+                                const img = event.currentTarget;
+                                if (
+                                  dim === undefined &&
+                                  img.naturalWidth > 0 &&
+                                  img.naturalHeight > 0
+                                ) {
+                                  props.onImageDimensions?.(
+                                    item.id,
+                                    img.naturalWidth,
+                                    img.naturalHeight,
+                                  );
+                                }
+                              }}
+                              src={item.previewUrl}
+                            />
                           ) : (
                             <div className="imp-card-format-stage">
                               <span
@@ -1525,6 +1788,19 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
                             <span className="imp-exif-chip is-error" role="alert">
                               {item.error}
                             </span>
+                          ) : item.status === 'duplicate' ? (
+                            <>
+                              <span className="imp-exif-chip" title={ui.duplicateNote}>
+                                {ui.duplicateNote}
+                              </span>
+                              <a
+                                className="imp-dup-link"
+                                data-psb="import-duplicate-link"
+                                href="#/media"
+                              >
+                                {ui.viewInLibrary}
+                              </a>
+                            </>
                           ) : isActive ? (
                             <span className="imp-card-meta num">
                               {interpolate(ui.chunkProgress, {
@@ -1555,6 +1831,7 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
             </div>
 
             <ImportBottomBar
+              {...(props.canceling === undefined ? {} : { canceling: props.canceling })}
               chunkRows={activeChunkRows}
               clearDoneVisible={completedCount > 0}
               copy={ui.bottomBar}
@@ -1571,6 +1848,7 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
                     : ''}
                 </span>
               }
+              {...(props.onCancelUpload === undefined ? {} : { onCancel: props.onCancelUpload })}
               onClearDone={props.onClearDone}
               {...(props.onPostImportModeChange === undefined
                 ? {}
@@ -1627,6 +1905,14 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
                       </span>
                     </>
                   ) : null}
+                  {skippedNonImageCount > 0 ? (
+                    <>
+                      <span>·</span>
+                      <span className="imp-skipped-note" data-psb="upload-skipped-non-image">
+                        {interpolate(ui.skippedNonImageSummary, { count: skippedNonImageCount })}
+                      </span>
+                    </>
+                  ) : null}
                   {failedCount > 0 ? (
                     <>
                       <span>·</span>
@@ -1663,9 +1949,10 @@ export function ServerUploadView(props: ServerUploadViewProps): ReactElement {
 
 function DesktopImportPage(props: ImportPageProps): ReactElement {
   const lang = useUiLanguage();
+  const ui = importUiCopy(lang);
   const client = props.client;
-  const safetyClient = useMemo(() => createSafetyClient(), []);
-  const { locked: readOnly } = useReadOnlyLock(client);
+  const { locked: lockReadOnly } = useReadOnlyLock(client, props.readOnly === true);
+  const readOnly = props.readOnly === true || lockReadOnly;
   const [directory, setDirectory] = useState('');
   const [scannedDirs, setScannedDirs] = useState<readonly string[]>([]);
   const [recursive, setRecursive] = useState(false);
@@ -1675,20 +1962,41 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
   const [postMode, setPostMode] = useState<PostImportMode>('library-only');
   const [postSeriesTitle, setPostSeriesTitle] = useState('');
   const [creatingWorks, setCreatingWorks] = useState(false);
+  const [workProgressPct, setWorkProgressPct] = useState<number | undefined>(undefined);
+  const [canceling, setCanceling] = useState(false);
   const [postSummary, setPostSummary] = useState<PostImportSummary | null>(null);
   const [dropError, setDropError] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const desktopAliveRef = useRef(true);
   const scanSeqRef = useRef(0);
-  const scanFilterRef = useRef<{
-    readonly restrictToPaths?: readonly string[];
-    readonly explicitDirectories?: readonly string[];
-  } | null>(null);
+  const recursiveRef = useRef(false);
+  const applyAbortRef = useRef<AbortController | null>(null);
+  const scanFilterRef = useRef<ScanCandidateFilter | null>(null);
+
+  const isDesktopBusy = apply.phase === 'applying' || creatingWorks;
+  useActiveImportLeaveGuard(isDesktopBusy, ui.leaveActiveImportConfirm);
+  useWindowDragNavGuard();
+
+  useEffect(() => {
+    recursiveRef.current = recursive;
+  }, [recursive]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    window.psbDesktop?.setImportBusy?.(isDesktopBusy);
+  }, [isDesktopBusy]);
 
   useEffect(() => {
     desktopAliveRef.current = true;
     return () => {
       desktopAliveRef.current = false;
+      applyAbortRef.current?.abort();
+      applyAbortRef.current = null;
+      if (typeof window !== 'undefined') {
+        window.psbDesktop?.setImportBusy?.(false);
+      }
     };
   }, []);
 
@@ -1717,13 +2025,11 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
         return { ok: false, errorKind: 'usage' };
       }
       const doSingleScan = (target: string, append: boolean) =>
-        useRecursive || append
-          ? safetyClient.scanImport({
-              directory: target,
-              ...(useRecursive ? { recursive: true } : {}),
-              ...(append ? { append: true } : {}),
-            })
-          : client.importScan({ directory: target });
+        client.importScan({
+          directory: target,
+          ...(useRecursive ? { recursive: true } : {}),
+          ...(append ? { append: true } : {}),
+        });
 
       const pruneNestedDirs = (rawList: readonly string[]): string[] => {
         if (!useRecursive) {
@@ -1734,8 +2040,8 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
         for (const item of sorted) {
           const norm = normalizePathKey(item).replace(/[\\/]+$/u, '');
           const isChild = roots.some((parent) => {
-            const pNorm = normalizePathKey(parent).replace(/[\\/]+$/u, '');
-            return norm.startsWith(`${pNorm}/`) || norm.startsWith(`${pNorm}\\`);
+            const prefix = normalizeDirPrefix(parent);
+            return `${norm}/`.startsWith(prefix) && `${norm}/` !== prefix;
           });
           if (!isChild) {
             roots.push(item);
@@ -1771,7 +2077,7 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
         },
       };
     },
-    [client, safetyClient],
+    [client],
   );
 
   const runScanDirectories = useCallback(
@@ -1781,30 +2087,37 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
         readonly restrictToPaths?: readonly string[];
         readonly explicitDirectories?: readonly string[];
         readonly recursiveOverride?: boolean;
+        /** 仅当用户主动勾选“包含子文件夹”开关时为 true，此时保留既有路径过滤器。 */
+        readonly recursiveToggle?: boolean;
       },
     ) => {
       const cleanDirs = dirs.map((d) => d.trim()).filter((d) => d.length > 0);
       if (cleanDirs.length === 0) {
         return;
       }
-      const useRecursive = options?.recursiveOverride ?? recursive;
-      const isRecursiveToggle = options?.recursiveOverride !== undefined;
-      const effectiveFilter = isRecursiveToggle
-        ? (scanFilterRef.current ?? {})
-        : {
-            ...(options?.restrictToPaths !== undefined
-              ? { restrictToPaths: options.restrictToPaths }
-              : {}),
-            ...(options?.explicitDirectories !== undefined
-              ? { explicitDirectories: options.explicitDirectories }
-              : {}),
-          };
+      const isRecursiveToggle = options?.recursiveToggle === true;
+      const useRecursive = options?.recursiveOverride ?? recursiveRef.current;
+      if (
+        options?.recursiveOverride !== undefined &&
+        options.recursiveOverride !== recursiveRef.current
+      ) {
+        recursiveRef.current = options.recursiveOverride;
+        setRecursive(options.recursiveOverride);
+      }
+      const effectiveFilter: ScanCandidateFilter | null = isRecursiveToggle
+        ? scanFilterRef.current
+        : options?.restrictToPaths !== undefined || options?.explicitDirectories !== undefined
+          ? {
+              ...(options.restrictToPaths !== undefined
+                ? { restrictToPaths: options.restrictToPaths }
+                : {}),
+              ...(options.explicitDirectories !== undefined
+                ? { explicitDirectories: options.explicitDirectories }
+                : {}),
+            }
+          : null;
       if (!isRecursiveToggle) {
-        scanFilterRef.current =
-          effectiveFilter.restrictToPaths !== undefined ||
-          effectiveFilter.explicitDirectories !== undefined
-            ? effectiveFilter
-            : null;
+        scanFilterRef.current = effectiveFilter;
       }
       const seq = ++scanSeqRef.current;
       setDropError(null);
@@ -1821,54 +2134,12 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
           setScan({ phase: 'failed', errorKind: result.errorKind });
           return;
         }
-        const restrictToPaths = effectiveFilter.restrictToPaths;
-        const explicitDirs = effectiveFilter.explicitDirectories;
-        let visiblePayload = result.value;
-        if (
-          explicitDirs !== undefined &&
-          explicitDirs.length > 0 &&
-          restrictToPaths !== undefined &&
-          restrictToPaths.length > 0
-        ) {
-          const wantedLoose = new Set(restrictToPaths.map(normalizePathKey));
-          const explicitNorms = explicitDirs.map((d) =>
-            normalizePathKey(d).replace(/[\\/]+$/u, ''),
-          );
-          const filteredCandidates = result.value.candidates.filter((candidate) => {
-            const cKey = normalizePathKey(candidate.path);
-            if (wantedLoose.has(cKey)) {
-              return true;
-            }
-            return explicitNorms.some(
-              (eNorm) => cKey.startsWith(`${eNorm}/`) || cKey.startsWith(`${eNorm}\\`),
-            );
-          });
-          visiblePayload = {
-            ...result.value,
-            candidates: filteredCandidates,
-            total: Math.max(filteredCandidates.length, 0),
-          };
-          setScan({ phase: 'ready', payload: visiblePayload });
-          setSelected(defaultSelection(filteredCandidates));
-          return;
-        }
+        const visiblePayload = applyScanCandidateFilter(result.value, effectiveFilter);
         setScan({ phase: 'ready', payload: visiblePayload });
-        if (restrictToPaths !== undefined && restrictToPaths.length > 0) {
-          const wanted = new Set(restrictToPaths.map(normalizePathKey));
-          setSelected(
-            visiblePayload.candidates
-              .filter(
-                (candidate) =>
-                  candidate.duplicateOf === null && wanted.has(normalizePathKey(candidate.path)),
-              )
-              .map((candidate) => candidate.path),
-          );
-        } else {
-          setSelected(defaultSelection(visiblePayload.candidates));
-        }
+        setSelected(defaultSelection(visiblePayload.candidates));
       });
     },
-    [recursive, scanMultipleDirectories],
+    [scanMultipleDirectories],
   );
 
   const runScanDirectory = useCallback(
@@ -1880,6 +2151,7 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
 
   const handleRecursiveChange = useCallback(
     (next: boolean) => {
+      recursiveRef.current = next;
       setRecursive(next);
       const activeDirs =
         scannedDirs.length > 0
@@ -1888,7 +2160,7 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
             ? [directory.trim()]
             : [];
       if (activeDirs.length > 0 && scan.phase === 'ready') {
-        runScanDirectories(activeDirs, { recursiveOverride: next });
+        runScanDirectories(activeDirs, { recursiveOverride: next, recursiveToggle: true });
       }
     },
     [directory, runScanDirectories, scan.phase, scannedDirs],
@@ -1907,6 +2179,9 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
     void window.psbDesktop
       .pickDirectory()
       .then((picked) => {
+        if (!desktopAliveRef.current) {
+          return;
+        }
         setPicking(false);
         if (picked === null) {
           return;
@@ -1915,6 +2190,9 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
         runScanDirectory(picked);
       })
       .catch(() => {
+        if (!desktopAliveRef.current) {
+          return;
+        }
         setPicking(false);
       });
   }, [runScanDirectory]);
@@ -1939,9 +2217,11 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
       const dirKeys = new Map<string, string>();
       for (const p of paths) {
         const dir = parentDirectoryOf(p);
-        dirKeys.set(normalizePathKey(dir), dir);
+        if (dir.length > 0) {
+          dirKeys.set(normalizePathKey(dir), dir);
+        }
       }
-      const dirList = [...dirKeys.values()].filter((d) => d.length > 0);
+      const dirList = [...dirKeys.values()];
       if (dirList.length === 0) {
         setDropError(dropFailureText('empty', lang));
         return;
@@ -1984,18 +2264,14 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
         looseFiles !== undefined &&
         looseFiles.length > 0
       ) {
-        const explicitNorms = explicitDirs.map((d) => normalizePathKey(d).replace(/[\\/]+$/u, ''));
+        const explicitPrefixes = explicitDirs.map(normalizeDirPrefix);
         const dirsWithLoose = new Set(
-          looseFiles.map((f) => {
-            const sep = Math.max(f.lastIndexOf('/'), f.lastIndexOf('\\'));
-            return sep > 0 ? f.slice(0, sep) : resolved.directory;
-          }),
+          looseFiles.map((f) => parentDirectoryOf(f) || resolved.directory),
         );
         const looseDirs = [...dirsWithLoose].filter((ld) => {
-          const lNorm = normalizePathKey(ld).replace(/[\\/]+$/u, '');
-          return !explicitNorms.some(
-            (eNorm) =>
-              lNorm === eNorm || lNorm.startsWith(`${eNorm}/`) || lNorm.startsWith(`${eNorm}\\`),
+          const lPrefix = normalizeDirPrefix(ld);
+          return !explicitPrefixes.some(
+            (ePrefix) => lPrefix === ePrefix || lPrefix.startsWith(ePrefix),
           );
         });
         const allDirs = [...explicitDirs, ...looseDirs];
@@ -2041,6 +2317,7 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
   }, [scan]);
 
   const resetSource = useCallback(() => {
+    scanFilterRef.current = null;
     setDirectory('');
     setScannedDirs([]);
     setScan({ phase: 'idle' });
@@ -2050,52 +2327,140 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
     setDropError(null);
   }, []);
 
+  const cancelApply = useCallback((): void => {
+    const controller = applyAbortRef.current;
+    if (controller === null || controller.signal.aborted) {
+      return;
+    }
+    setCanceling(true);
+    controller.abort();
+  }, []);
+
   const runApply = useCallback(() => {
     if (readOnly || scan.phase !== 'ready' || selected.length === 0) {
       return;
     }
+    const controller = new AbortController();
+    applyAbortRef.current = controller;
     const requested = selected.length;
     const paths = [...selected];
     setApply({ phase: 'applying', requested, paths });
+    setCanceling(false);
+    setWorkProgressPct(undefined);
     setPostSummary(null);
     const scannedDirectory = scan.payload.directory;
     const activePostMode = postMode;
     const activeSeriesTitle = postSeriesTitle;
+    const activeFilter = scanFilterRef.current;
+    const activeRecursive = recursiveRef.current;
+    const rescanTargets = scannedDirs.length > 0 ? scannedDirs : [scannedDirectory];
     void client
-      .importApply({ directory: scannedDirectory, files: paths, createWorks: false })
+      .importApply(
+        { directory: scannedDirectory, files: paths, createWorks: false },
+        { signal: controller.signal },
+      )
       .then(async (result) => {
         if (!result.ok) {
-          setApply({ phase: 'failed', errorKind: result.errorKind, requested, paths });
-          return;
-        }
-        setApply({ phase: 'done', payload: result.value, requested, paths });
-        const importedIds = result.value.imported.map((item) => item.assetId);
-        if (importedIds.length > 0 && activePostMode !== 'library-only') {
-          setCreatingWorks(true);
-          try {
-            const summary = await runPostImportWorks(
-              client,
-              importedIds,
-              activePostMode,
-              activeSeriesTitle,
-            );
-            setPostSummary(summary);
-          } finally {
-            setCreatingWorks(false);
-          }
-        }
-        props.onImported();
-        const rescanTargets = scannedDirs.length > 0 ? scannedDirs : [scannedDirectory];
-        const rescanSeq = ++scanSeqRef.current;
-        void scanMultipleDirectories(rescanTargets, recursive).then((next) => {
-          if (!desktopAliveRef.current || scanSeqRef.current !== rescanSeq) {
+          if (controller.signal.aborted || result.reason === 'aborted') {
+            if (desktopAliveRef.current) {
+              setApply({ phase: 'idle' });
+            }
+            // 用户中止时仍通知容器刷新一次状态，防止服务端已落盘部分照片导致界面陈旧。
+            props.onImported();
             return;
           }
-          if (next.ok) {
-            setScan({ phase: 'ready', payload: next.value });
-            setSelected([]);
+          if (desktopAliveRef.current) {
+            setApply({ phase: 'failed', errorKind: result.errorKind, requested, paths });
           }
-        });
+          return;
+        }
+
+        // 先立即切入完成态并清空 selected，绝不等待后台重扫（防止“开始导入”按钮短暂恢复可点）。
+        if (desktopAliveRef.current) {
+          setApply({ phase: 'done', payload: result.value, requested, paths });
+          setSelected([]);
+        }
+
+        const importedIds = result.value.imported.map((item) => item.assetId);
+        const duplicateSkippedCount = result.value.skipped.filter(
+          (entry) => entry.reason === 'duplicate',
+        ).length;
+
+        if (!controller.signal.aborted && activePostMode !== 'library-only') {
+          if (importedIds.length > 0) {
+            if (desktopAliveRef.current) {
+              setCreatingWorks(true);
+            }
+            try {
+              const summary = await runPostImportWorks(
+                client,
+                importedIds,
+                activePostMode,
+                activeSeriesTitle,
+                {
+                  signal: controller.signal,
+                  skippedDuplicates: duplicateSkippedCount,
+                  onProgress: (done, total) => {
+                    if (!desktopAliveRef.current || total <= 0) {
+                      return;
+                    }
+                    setWorkProgressPct(
+                      activePostMode === 'create-singles'
+                        ? Math.round((done / total) * 100)
+                        : undefined,
+                    );
+                  },
+                },
+              );
+              if (desktopAliveRef.current) {
+                setPostSummary(summary);
+              }
+            } finally {
+              if (desktopAliveRef.current) {
+                setCreatingWorks(false);
+                setWorkProgressPct(undefined);
+              }
+            }
+          } else if (duplicateSkippedCount > 0 && desktopAliveRef.current) {
+            setPostSummary({
+              mode: activePostMode,
+              createdSingles: 0,
+              createdSeriesId: null,
+              seriesTitle: activeSeriesTitle.trim(),
+              memberCount: 0,
+              failedCount: 0,
+              skippedDuplicates: duplicateSkippedCount,
+            });
+          }
+        }
+
+        // 无论是否已卸载，导入成功后必须通知容器刷新全局快照。
+        props.onImported();
+
+        if (!desktopAliveRef.current || controller.signal.aborted) {
+          return;
+        }
+        const rescanSeq = ++scanSeqRef.current;
+        void scanMultipleDirectories(rescanTargets, activeRecursive)
+          .then((next) => {
+            if (!desktopAliveRef.current || scanSeqRef.current !== rescanSeq) {
+              return;
+            }
+            if (next.ok) {
+              const filteredNext = applyScanCandidateFilter(next.value, activeFilter);
+              setScan({ phase: 'ready', payload: filteredNext });
+              setSelected([]);
+            }
+          })
+          .catch(() => undefined);
+      })
+      .finally(() => {
+        if (applyAbortRef.current === controller) {
+          applyAbortRef.current = null;
+        }
+        if (desktopAliveRef.current) {
+          setCanceling(false);
+        }
       });
   }, [
     client,
@@ -2103,7 +2468,6 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
     postSeriesTitle,
     props,
     readOnly,
-    recursive,
     scan,
     scanMultipleDirectories,
     scannedDirs,
@@ -2117,10 +2481,12 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
       applyRequested={apply.phase === 'idle' ? null : apply.requested}
       applyResult={apply.phase === 'done' ? apply.payload : null}
       applying={apply.phase === 'applying'}
+      canceling={canceling}
       creatingWorks={creatingWorks}
       directory={directory}
       dropError={dropError}
       onApply={runApply}
+      onCancelApply={cancelApply}
       onDirectoryChange={setDirectory}
       onDropDirectory={handleDropDirectory}
       onDropError={setDropError}
@@ -2142,6 +2508,7 @@ function DesktopImportPage(props: ImportPageProps): ReactElement {
       scanError={scan.phase === 'failed' ? scan.errorKind : null}
       scanning={scan.phase === 'scanning'}
       selected={selected}
+      workProgressPct={workProgressPct}
       {...(canPickDirectory ? { onPickDirectory: pickDirectory, picking } : {})}
     />
   );
@@ -2157,7 +2524,9 @@ export interface ImportViewProps {
   readonly selected: readonly string[];
   readonly onToggle: (path: string) => void;
   readonly applying: boolean;
+  readonly canceling?: boolean;
   readonly onApply: () => void;
+  readonly onCancelApply?: () => void;
   readonly applyResult: ImportApplyPayload | null;
   /** 点击导入时的张数（摘要的「本次处理 / 异常」按它算，不读重扫后的队列）。 */
   readonly applyRequested: number | null;
@@ -2169,6 +2538,8 @@ export interface ImportViewProps {
   readonly onDropResolved?: (resolved: {
     readonly directory: string;
     readonly directories?: readonly string[];
+    readonly explicitDirectories?: readonly string[];
+    readonly looseFiles?: readonly string[];
     readonly files?: readonly string[];
     readonly hasDirectories?: boolean;
   }) => void;
@@ -2189,6 +2560,7 @@ export interface ImportViewProps {
   readonly postSeriesTitle?: string;
   readonly onPostSeriesTitleChange?: (title: string) => void;
   readonly creatingWorks?: boolean;
+  readonly workProgressPct?: number | undefined;
   readonly postSummary?: PostImportSummary | null;
 }
 
@@ -2214,6 +2586,14 @@ export function ImportView(props: ImportViewProps): ReactElement {
     return map;
   }, [props.applyResult]);
 
+  const importedAssetBySha = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of props.applyResult?.imported ?? []) {
+      map.set(entry.sha256, entry.assetId);
+    }
+    return map;
+  }, [props.applyResult]);
+
   const appliedPathSet = useMemo(() => new Set(props.appliedPaths), [props.appliedPaths]);
 
   const isJustImported = (candidate: ImportCandidateView): boolean =>
@@ -2226,6 +2606,10 @@ export function ImportView(props: ImportViewProps): ReactElement {
 
   const unimportedCandidates = candidates.filter((candidate) => !isImportedCandidate(candidate));
   const importedCandidates = candidates.filter(isImportedCandidate);
+  const justImportedCount = candidates.filter(isJustImported).length;
+  const existingDupCount = candidates.filter(
+    (candidate) => candidate.duplicateOf !== null && !isJustImported(candidate),
+  ).length;
   const freshCandidates = candidates.filter(
     (candidate) => candidate.duplicateOf === null && !isJustImported(candidate),
   );
@@ -2256,9 +2640,10 @@ export function ImportView(props: ImportViewProps): ReactElement {
             ? `${candidate.width}×${candidate.height}`
             : formatBytes(candidate.bytes),
         formatLabel: formatBadgeLabel(candidate.mime, candidate.fileName),
+        assetId: candidate.duplicateOf ?? importedAssetBySha.get(candidate.sha256) ?? null,
         thumbSha256: candidate.sha256,
       })),
-    [visibleCandidates],
+    [importedAssetBySha, visibleCandidates],
   );
 
   const isRunning = props.applying || props.creatingWorks === true;
@@ -2282,21 +2667,25 @@ export function ImportView(props: ImportViewProps): ReactElement {
     try {
       paths = Array.from(event.dataTransfer.files, (file) => bridge.getPathForFile(file));
     } catch {
-      props.onDropError?.(dropFailureText('bridge'));
+      props.onDropError?.(dropFailureText('bridge', lang));
       return;
     }
-    void (bridge.importPaths(paths) as Promise<ExtendedImportPathsResult>).then((result) => {
-      if (result.ok) {
-        props.onDropError?.(null);
-        if (props.onDropResolved !== undefined) {
-          props.onDropResolved(result);
+    void (bridge.importPaths(paths) as Promise<ExtendedImportPathsResult>)
+      .then((result) => {
+        if (result.ok) {
+          props.onDropError?.(null);
+          if (props.onDropResolved !== undefined) {
+            props.onDropResolved(result);
+          } else {
+            props.onDropDirectory?.(result.directory);
+          }
         } else {
-          props.onDropDirectory?.(result.directory);
+          props.onDropError?.(dropFailureText(result.reason, lang));
         }
-      } else {
-        props.onDropError?.(dropFailureText(result.reason, lang));
-      }
-    });
+      })
+      .catch(() => {
+        props.onDropError?.(dropFailureText('bridge', lang));
+      });
   };
 
   const handleFilesInputChange = (event: ChangeEvent<HTMLInputElement>): void => {
@@ -2370,10 +2759,10 @@ export function ImportView(props: ImportViewProps): ReactElement {
           }
         }}
         onDragOver={(event) => {
+          event.preventDefault();
           if (readOnly || props.scanning || isRunning) {
             return;
           }
-          event.preventDefault();
           setDragging(true);
         }}
         onDrop={handleDesktopDrop}
@@ -2623,6 +3012,7 @@ export function ImportView(props: ImportViewProps): ReactElement {
             </div>
 
             <ImportBottomBar
+              {...(props.canceling === undefined ? {} : { canceling: props.canceling })}
               copy={ui.bottomBar}
               ctaDisabled={readOnly || isRunning || props.selected.length === 0}
               doneContent={
@@ -2636,6 +3026,7 @@ export function ImportView(props: ImportViewProps): ReactElement {
                     : ''}
                 </span>
               }
+              {...(props.onCancelApply === undefined ? {} : { onCancel: props.onCancelApply })}
               {...(props.onPostImportModeChange === undefined
                 ? {}
                 : { onPostImportModeChange: props.onPostImportModeChange })}
@@ -2663,7 +3054,7 @@ export function ImportView(props: ImportViewProps): ReactElement {
                       count: props.applyRequested ?? props.selected.length,
                     })
               }
-              progressPercent={props.creatingWorks === true ? 88 : 56}
+              progressPercent={props.creatingWorks === true ? props.workProgressPct : undefined}
               summaryContent={
                 props.applyError !== null ? (
                   <span className="imp-bad-inline" role="alert">
@@ -2686,12 +3077,19 @@ export function ImportView(props: ImportViewProps): ReactElement {
                         <span className="num">{formatBytes(selectedBytes)}</span>
                       </>
                     ) : null}
-                    {candidates.length - freshCandidates.length > 0 ? (
+                    {justImportedCount > 0 ? (
                       <>
                         <span>·</span>
-                        <span>
-                          {ui.dupSummary}{' '}
-                          <span className="num">{candidates.length - freshCandidates.length}</span>
+                        <span data-psb="import-just-imported-summary">
+                          {ui.importedSummary} <span className="num">{justImportedCount}</span>
+                        </span>
+                      </>
+                    ) : null}
+                    {existingDupCount > 0 ? (
+                      <>
+                        <span>·</span>
+                        <span data-psb="import-dup-summary">
+                          {ui.dupSummary} <span className="num">{existingDupCount}</span>
                         </span>
                       </>
                     ) : null}
@@ -2754,8 +3152,36 @@ function DesktopCandidateCard(props: {
     dataStatus,
     ui,
   } = props;
-  const thumbnailUrl = useSafeImportThumbUrl(candidate.sha256);
-  const [imgFailed, setImgFailed] = useState(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState<boolean>(() => typeof IntersectionObserver === 'undefined');
+
+  useEffect(() => {
+    if (inView || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    const el = cardRef.current;
+    if (el === null) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '240px 0px' },
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [inView]);
+
+  const thumbnailUrl = useSafeImportThumbUrl(inView ? candidate.sha256 : null);
+  const [failedThumbUrl, setFailedThumbUrl] = useState<string | null>(null);
+  const imgFailed = thumbnailUrl !== null && failedThumbUrl === thumbnailUrl;
+
   const formatLabel = formatBadgeLabel(candidate.mime, candidate.fileName);
   const dimLabel =
     candidate.width > 0 && candidate.height > 0
@@ -2793,6 +3219,7 @@ function DesktopCandidateCard(props: {
         props.onToggle();
       }}
       onKeyDown={handleKeyDown}
+      ref={cardRef}
     >
       <div className="imp-photo-stage">
         {skippedReason !== undefined ? (
@@ -2804,8 +3231,10 @@ function DesktopCandidateCard(props: {
           <img
             alt={candidate.fileName}
             data-psb="import-queue-thumb"
+            decoding="async"
+            loading="lazy"
             onError={() => {
-              setImgFailed(true);
+              setFailedThumbUrl(thumbnailUrl);
             }}
             src={thumbnailUrl}
           />
@@ -2873,6 +3302,16 @@ function DesktopCandidateCard(props: {
 
       <div className="imp-card-exif">
         <span className="imp-card-meta num">{`${formatLabel} · ${formatBytes(candidate.bytes)}`}</span>
+        {isDup ? (
+          <>
+            <span className="imp-exif-chip" title={ui.duplicateNote}>
+              {ui.duplicateNote}
+            </span>
+            <a className="imp-dup-link" data-psb="import-duplicate-link" href="#/media">
+              {ui.viewInLibrary}
+            </a>
+          </>
+        ) : null}
       </div>
     </div>
   );

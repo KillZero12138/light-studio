@@ -391,9 +391,11 @@ export function PublishPanel(props: PublishPanelProps): ReactElement {
       });
   }, [action, client, precheck, props.readOnly]);
 
-  useEffect(
-    () =>
-      client.subscribe((event) => {
+  useEffect(() => {
+    let prevStatus: 'connected' | 'reconnecting' | 'disconnected' = 'connected';
+    let alive = true;
+    const unsubscribe = client.subscribe(
+      (event) => {
         if (event.type !== 'task.progress' && event.type !== 'task.done') {
           return;
         }
@@ -410,9 +412,53 @@ export function PublishPanel(props: PublishPanelProps): ReactElement {
             setPublishEpoch((n) => n + 1);
           }
         }
-      }),
-    [client],
-  );
+      },
+      {
+        onStatusChange: (nextStatus) => {
+          const wasReconnecting = prevStatus === 'reconnecting';
+          prevStatus = nextStatus;
+          if (!alive || !wasReconnecting || nextStatus !== 'connected') {
+            return;
+          }
+          const activeId = task.current?.id ?? null;
+          if (activeId === null || typeof client.taskStatus !== 'function') {
+            return;
+          }
+          void client
+            .taskStatus(activeId)
+            .then((res) => {
+              if (!alive || !res.ok || task.current?.id !== activeId) {
+                return;
+              }
+              const info = res.value;
+              if (info.status === 'done' && info.ok !== false) {
+                task.current = null;
+                setAction({ status: 'done' });
+                setCheckExport(initialCheckExportState);
+                setExportState(initialExportState);
+                setRollbackState(initialRollbackState);
+                setPublishEpoch((n) => n + 1);
+              } else if (info.status === 'failed' || info.ok === false) {
+                task.current = null;
+                setAction({ status: 'failed', errorKind: info.errorKind ?? 'internal' });
+              } else if (info.status === 'running' || info.status === 'queued') {
+                setAction({
+                  status: 'running',
+                  phase: info.phase ?? 'write',
+                  done: info.done ?? 0,
+                  total: info.total ?? 1,
+                });
+              }
+            })
+            .catch(() => undefined);
+        },
+      },
+    );
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, [client]);
 
   const openTarget = useCallback((kind: string, id: string): void => {
     const hash = targetHash(kind, id);

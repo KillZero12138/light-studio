@@ -17,11 +17,29 @@
  * 里，收尾确认见下方「初始化守护进程」一节（ADR-0089 D-260）。
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  constants as fsConstants,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import {
+  chmod,
+  copyFile,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
-import { basename, dirname, join, posix, resolve } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveDesktopGit, type InitInvocation, type InitProcess } from './create-project.js';
@@ -745,6 +763,164 @@ export function killTree(pid: number): void {
     }
   }, 1500);
   timer.unref();
+}
+
+export interface ActiveWriteDetectionResult {
+  readonly busy: boolean;
+  readonly reason?: 'renderer' | 'lock';
+}
+
+/**
+ * 切换站点或重启内核前检查是否有导入/写入正在进行：
+ * 1) 渲染进程通过 `psb:import:busy` 显式上报导入/建作品进行中；
+ * 2) 当前站点根目录存在 `.lock`；
+ * 3) 向本机 `/api/state` 探测锁快照（短超时，不阻塞切换）。
+ */
+export async function detectActiveWriteOperation(options: {
+  readonly root: string | null;
+  readonly apiBaseUrl?: string | null;
+  readonly token?: string | null;
+  readonly rendererImportBusy?: boolean;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<ActiveWriteDetectionResult> {
+  if (options.rendererImportBusy === true) {
+    return { busy: true, reason: 'renderer' };
+  }
+  if (options.root !== null && options.root.trim().length > 0) {
+    const lockInfo = await lstat(join(options.root, '.lock')).catch(() => null);
+    if (lockInfo !== null) {
+      return { busy: true, reason: 'lock' };
+    }
+  }
+  if (
+    options.apiBaseUrl !== undefined &&
+    options.apiBaseUrl !== null &&
+    options.apiBaseUrl.length > 0
+  ) {
+    const doFetch = options.fetchImpl ?? fetch;
+    try {
+      const headers: Record<string, string> = {};
+      if (options.token !== undefined && options.token !== null && options.token.length > 0) {
+        headers['x-psb-token'] = options.token;
+      }
+      const res = await doFetch(new URL('/api/state', options.apiBaseUrl), {
+        headers,
+        signal: AbortSignal.timeout(800),
+      });
+      if (res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          readonly ok?: unknown;
+          readonly value?: { readonly lock?: unknown; readonly lockUnreadable?: unknown };
+        } | null;
+        if (
+          body?.ok === true &&
+          ((body.value?.lock !== null && body.value?.lock !== undefined) ||
+            body.value?.lockUnreadable === true)
+        ) {
+          return { busy: true, reason: 'lock' };
+        }
+      }
+    } catch {
+      // 本机状态探测失败不阻断后续判断。
+    }
+  }
+  return { busy: false };
+}
+
+/** 先发送温和退出信号并短暂等待进程收尾，超时后再强制 `killTree`。 */
+export async function gracefulStopProcess(
+  child: ChildProcess | null,
+  options: {
+    readonly timeoutMs?: number;
+    readonly killTreeFn?: (pid: number) => void;
+    readonly softTerminateFn?: (child: ChildProcess) => void;
+  } = {},
+): Promise<void> {
+  if (
+    child === null ||
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  ) {
+    return;
+  }
+  const pid = child.pid;
+  const timeoutMs = options.timeoutMs ?? 1500;
+  const killFn = options.killTreeFn ?? killTree;
+
+  const waitExit = new Promise<boolean>((resolveExit) => {
+    let settled = false;
+    const finish = (exited: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      resolveExit(exited);
+    };
+    const onExit = (): void => {
+      finish(true);
+    };
+    child.once('exit', onExit);
+    const timer = setTimeout(() => {
+      finish(false);
+    }, timeoutMs);
+    timer.unref?.();
+    if (child.exitCode !== null || child.signalCode !== null) {
+      finish(true);
+    }
+  });
+
+  if (options.softTerminateFn !== undefined) {
+    try {
+      options.softTerminateFn(child);
+    } catch {
+      // 温和终止失败时交由超时强杀兜底。
+    }
+  } else if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/pid', String(pid), '/T'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 1000,
+      });
+    } catch {
+      // 忽略，超时后走强制结束。
+    }
+  } else {
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        // 已退出。
+      }
+    }
+  }
+
+  const exitedGracefully = await waitExit;
+  if (!exitedGracefully && child.exitCode === null && child.signalCode === null) {
+    killFn(pid);
+  }
+}
+
+export async function gracefulStopProcessPair(
+  pair: { readonly api: ChildProcess; readonly ui: ChildProcess | null } | null,
+  options: {
+    readonly timeoutMs?: number;
+    readonly killTreeFn?: (pid: number) => void;
+    readonly softTerminateFn?: (child: ChildProcess) => void;
+  } = {},
+): Promise<void> {
+  if (pair === null) {
+    return;
+  }
+  await Promise.all([
+    gracefulStopProcess(pair.api, options),
+    gracefulStopProcess(pair.ui, options),
+  ]);
 }
 
 /*
@@ -1480,8 +1656,97 @@ function createTail(child: ChildProcess, maxLines = 12): () => string {
   return () => lines.join('\n');
 }
 
+export const SUPPORTED_PHOTO_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.tif',
+  '.tiff',
+  '.heic',
+  '.heif',
+  '.dng',
+  '.cr2',
+  '.cr3',
+  '.nef',
+  '.arw',
+  '.raf',
+  '.orf',
+  '.rw2',
+]);
+
+export function isSupportedPhotoPath(filePath: string): boolean {
+  return SUPPORTED_PHOTO_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+/**
+ * 将启动页多选的首批照片暂存到临时目录供 `psb init --assets` 读取；
+ * 若跨盘拷贝中途报错（如 ENOSPC），立即清理已创建的部分临时目录避免残留数 GB 垃圾。
+ */
+export async function stageSeedFilesToTempDir(
+  filePaths: readonly string[],
+  hooks: {
+    readonly lstatFn?: typeof lstat;
+    readonly mkdtempFn?: typeof mkdtemp;
+    readonly linkFn?: typeof link;
+    readonly copyFileFn?: typeof copyFile;
+    readonly rmFn?: typeof rm;
+    readonly tempBaseDir?: string;
+  } = {},
+): Promise<string | null> {
+  const lstatFn = hooks.lstatFn ?? lstat;
+  const mkdtempFn = hooks.mkdtempFn ?? mkdtemp;
+  const linkFn = hooks.linkFn ?? link;
+  const copyFileFn = hooks.copyFileFn ?? copyFile;
+  const rmFn = hooks.rmFn ?? rm;
+
+  const validFiles: string[] = [];
+  for (const rawPath of filePaths) {
+    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+      continue;
+    }
+    const abs = resolve(rawPath);
+    if (!isSupportedPhotoPath(abs)) {
+      continue;
+    }
+    const info = await lstatFn(abs).catch(() => null);
+    if (info !== null && !info.isSymbolicLink() && info.isFile()) {
+      validFiles.push(abs);
+    }
+  }
+  if (validFiles.length === 0) {
+    return null;
+  }
+  const stageDir = await mkdtempFn(join(hooks.tempBaseDir ?? tmpdir(), 'psb-seed-stage-'));
+  const usedNames = new Set<string>();
+  try {
+    for (let i = 0; i < validFiles.length; i += 1) {
+      const src = validFiles[i]!;
+      const baseName = basename(src);
+      let fileName = baseName;
+      let suffix = 1;
+      while (usedNames.has(fileName.toLowerCase())) {
+        suffix += 1;
+        fileName = `${String(suffix)}-${baseName}`;
+      }
+      usedNames.add(fileName.toLowerCase());
+      const dest = join(stageDir, fileName);
+      try {
+        await linkFn(src, dest);
+      } catch {
+        await copyFileFn(src, dest, fsConstants.COPYFILE_EXCL);
+      }
+    }
+    return stageDir;
+  } catch (error) {
+    await rmFn(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 /** 拖拽路径被拒的原因（界面按它出文案，壳不拼成品句子）。 */
-export type ImportPathsReason = 'empty' | 'not-found' | 'outside-root' | 'expect-one-directory';
+export type ImportPathsReason =
+  'empty' | 'not-found' | 'outside-root' | 'expect-one-directory' | 'symlink' | 'unsupported';
 
 export type ResolveImportPathsResult =
   | {
@@ -1504,7 +1769,8 @@ function pathDedupeKey(target: string, platform: NodeJS.Platform = process.platf
 
 /**
  * 拖拽导入的路径校验（R2-A）：允许从项目根**外部**拖入任意存在的照片文件或文件夹，
- * 支持单文件夹、多文件夹或多文件混合拖入（与原生目录选择器口径一致），仅拒绝空输入或不存在路径。
+ * 支持单文件夹、多文件夹或多文件混合拖入（与原生目录选择器口径一致）。
+ * 使用 `lstat` 与扫描链保持一致拒绝符号链接，并校验拖入文件的照片扩展名。
  */
 export async function resolveImportPaths(
   _root: string,
@@ -1519,6 +1785,7 @@ export async function resolveImportPaths(
   const files = new Map<string, string>();
   let hasDirectories = false;
   let sawCandidate = false;
+  let sawUnsupportedFile = false;
   for (const entry of paths) {
     if (typeof entry !== 'string' || entry.trim().length === 0) {
       continue;
@@ -1526,7 +1793,10 @@ export async function resolveImportPaths(
     sawCandidate = true;
     const abs = resolve(entry.trim());
     try {
-      const info = await stat(abs);
+      const info = await lstat(abs);
+      if (info.isSymbolicLink()) {
+        return { ok: false, reason: 'symlink' };
+      }
       if (info.isDirectory()) {
         hasDirectories = true;
         const key = pathDedupeKey(abs);
@@ -1537,6 +1807,10 @@ export async function resolveImportPaths(
           explicitDirectories.set(key, abs);
         }
       } else if (info.isFile()) {
+        if (!isSupportedPhotoPath(abs)) {
+          sawUnsupportedFile = true;
+          continue;
+        }
         const fileKey = pathDedupeKey(abs);
         if (!files.has(fileKey)) {
           files.set(fileKey, abs);
@@ -1557,6 +1831,9 @@ export async function resolveImportPaths(
     }
   }
   if (!sawCandidate || directories.size === 0) {
+    if (sawUnsupportedFile) {
+      return { ok: false, reason: 'unsupported' };
+    }
     return { ok: false, reason: 'empty' };
   }
   const directoryList = [...directories.values()];

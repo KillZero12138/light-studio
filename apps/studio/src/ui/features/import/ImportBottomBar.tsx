@@ -3,8 +3,9 @@
  * 承载待导入计数 / 上传与导入进度 / 完成摘要 / 导入后建单作或建组照选项 / 主 CTA 按钮。
  */
 import type { ReactElement, ReactNode } from 'react';
-import { CheckIcon, ImportIcon, PlusIcon } from '@psb/ui-kit';
+import { CheckIcon, CloseIcon, ImportIcon, PlusIcon } from '@psb/ui-kit';
 
+import { interpolate, pickText, type Locale } from '../../app/messages.js';
 import { workEditorHash } from '../../app/router.js';
 import { u3Copy } from '../library/u3-copy.js';
 import type { PostImportMode, PostImportSummary } from './ImportPage.js';
@@ -22,19 +23,70 @@ export interface ImportBottomBarCopy {
   readonly modeGroupAria: string;
   readonly startLabel: string;
   readonly runningLabel: string;
+  readonly cancelLabel?: string;
+  readonly cancelingLabel?: string;
   readonly continueNextLabel: string;
   readonly goMediaLabel: string;
   readonly goPreviewLabel: string;
   readonly retryFailedLabel: string;
   readonly clearDoneLabel: string;
   readonly openSeriesEditorLabel: string;
+  readonly seriesTitleSaveFailed?: string;
+  readonly seriesSkippedDuplicates?: string;
+  readonly allDuplicatesSkipped?: string;
 }
+
+const DEFAULT_EXTRA_BAR_COPY: Readonly<
+  Record<
+    Locale,
+    {
+      readonly cancelLabel: string;
+      readonly cancelingLabel: string;
+      readonly seriesTitleSaveFailed: string;
+      readonly seriesSkippedDuplicates: string;
+      readonly allDuplicatesSkipped: string;
+    }
+  >
+> = {
+  'zh-CN': {
+    cancelLabel: '取消导入',
+    cancelingLabel: '正在取消…',
+    seriesTitleSaveFailed: '组照已创建，但标题保存失败，可在组照编辑页手动修改。',
+    seriesSkippedDuplicates: '已跳过 {count} 张站内已有照片，未重复加入新组照。',
+    allDuplicatesSkipped: '所选照片均已存在于站内，未新建作品。',
+  },
+  'zh-TW': {
+    cancelLabel: '取消匯入',
+    cancelingLabel: '正在取消…',
+    seriesTitleSaveFailed: '組照已建立，但標題儲存失敗，可在組照編輯頁手動修改。',
+    seriesSkippedDuplicates: '已略過 {count} 張站內已有照片，未重複加入新組照。',
+    allDuplicatesSkipped: '所選照片皆已存在於站內，未新建作品。',
+  },
+  en: {
+    cancelLabel: 'Cancel import',
+    cancelingLabel: 'Canceling…',
+    seriesTitleSaveFailed:
+      'Series was created, but saving its title failed. You can rename it in the series editor.',
+    seriesSkippedDuplicates:
+      'Skipped {count} photo(s) already in the library when building the new series.',
+    allDuplicatesSkipped: 'All selected photos already exist in the library; no new work created.',
+  },
+  ja: {
+    cancelLabel: '取り込みを中止',
+    cancelingLabel: '中止しています…',
+    seriesTitleSaveFailed:
+      '組写真は作成されましたが、タイトルの保存に失敗しました。編集画面から変更できます。',
+    seriesSkippedDuplicates: 'ライブラリーに既存の {count} 枚は新しい組写真から除外しました。',
+    allDuplicatesSkipped: '選択した写真はすべて登録済みのため、新しい作品は作成されませんでした。',
+  },
+};
 
 export interface ImportBottomBarProps {
   readonly phase: 'pick' | 'running' | 'done';
   readonly summaryContent: ReactNode;
   readonly progressLabel?: string;
-  readonly progressPercent?: number;
+  /** 明确百分比（0-100）；省略时渲染不确定进度条，不虚构静态百分比。 */
+  readonly progressPercent?: number | undefined;
   readonly chunkRows?: readonly ServerChunkProgressItem[];
   readonly doneContent?: ReactNode;
   readonly postSummary?: PostImportSummary | null;
@@ -46,6 +98,8 @@ export interface ImportBottomBarProps {
   readonly ctaDisabled: boolean;
   readonly ctaDataPsb?: string;
   readonly onStart: () => void;
+  readonly onCancel?: () => void;
+  readonly canceling?: boolean;
   readonly onReset?: () => void;
   readonly retryCount?: number;
   readonly onRetryFailed?: () => void;
@@ -56,24 +110,40 @@ export interface ImportBottomBarProps {
 
 export function ImportBottomBar(props: ImportBottomBarProps): ReactElement {
   const u3 = u3Copy();
+  const extraDefaults = pickText(DEFAULT_EXTRA_BAR_COPY);
   const { phase, copy } = props;
 
   if (phase === 'running') {
-    const pct = Math.max(0, Math.min(100, Math.round(props.progressPercent ?? 24)));
+    const rawPct = props.progressPercent;
+    const pct =
+      rawPct !== undefined && Number.isFinite(rawPct)
+        ? Math.max(0, Math.min(100, Math.round(rawPct)))
+        : null;
+    const cancelText =
+      props.canceling === true
+        ? (copy.cancelingLabel ?? extraDefaults.cancelingLabel)
+        : (copy.cancelLabel ?? extraDefaults.cancelLabel);
     return (
       <div className="imp-bottom-bar">
         <div className="imp-bottom-progress">
           <span className="imp-progress-label">{props.progressLabel ?? copy.runningLabel}</span>
           <div
-            aria-valuemax={100}
-            aria-valuemin={0}
-            aria-valuenow={pct}
+            {...(pct === null
+              ? { 'data-indeterminate': 'true' }
+              : { 'aria-valuemax': 100, 'aria-valuemin': 0, 'aria-valuenow': pct })}
             className="imp-inline-progress"
             role="progressbar"
           >
-            <div className="imp-inline-progress-bar" style={{ width: `${String(pct)}%` }} />
+            <div
+              className={
+                pct === null
+                  ? 'imp-inline-progress-bar is-indeterminate'
+                  : 'imp-inline-progress-bar'
+              }
+              style={pct === null ? undefined : { width: `${String(pct)}%` }}
+            />
           </div>
-          <span className="imp-gold-num num">{pct}%</span>
+          {pct === null ? null : <span className="imp-gold-num num">{pct}%</span>}
           {props.chunkRows !== undefined && props.chunkRows.length > 0 ? (
             <div className="server-chunk-list">
               {props.chunkRows.slice(0, 2).map((row) => (
@@ -86,6 +156,18 @@ export function ImportBottomBar(props: ImportBottomBarProps): ReactElement {
           ) : null}
         </div>
         <div className="imp-bottom-actions">
+          {props.onCancel !== undefined ? (
+            <button
+              className="btn btn-with-icon imp-cancel-btn"
+              data-psb="import-cancel"
+              disabled={props.canceling === true}
+              onClick={props.onCancel}
+              type="button"
+            >
+              <CloseIcon size={14} />
+              <span>{cancelText}</span>
+            </button>
+          ) : null}
           <button className="btn btn-primary btn-with-icon imp-cta-btn" disabled type="button">
             <ImportIcon size={16} />
             <span>{copy.runningLabel}</span>
@@ -249,12 +331,22 @@ function PostSummaryInline(props: {
   readonly copy: ImportBottomBarCopy;
 }): ReactElement | null {
   const u3 = u3Copy();
+  const extraDefaults = pickText(DEFAULT_EXTRA_BAR_COPY);
   const { summary, copy } = props;
   if (summary.mode === 'library-only') {
     return null;
   }
-  const text =
-    summary.mode === 'create-singles'
+  const skippedDuplicates = summary.skippedDuplicates ?? 0;
+  const allSkippedAsDup =
+    skippedDuplicates > 0 &&
+    summary.memberCount === 0 &&
+    summary.createdSingles === 0 &&
+    summary.createdSeriesId === null &&
+    summary.failedCount === 0;
+
+  const text = allSkippedAsDup
+    ? (copy.allDuplicatesSkipped ?? extraDefaults.allDuplicatesSkipped)
+    : summary.mode === 'create-singles'
       ? u3.importFlow.createdSinglesSummary.replace('{count}', String(summary.createdSingles))
       : summary.createdSeriesId !== null
         ? u3.importFlow.createdSeriesSummary
@@ -268,6 +360,18 @@ function PostSummaryInline(props: {
       {summary.mode === 'create-singles' && summary.failedCount > 0 ? (
         <span className="imp-bad-inline">
           {u3.importFlow.createdPartialWarning.replace('{failed}', String(summary.failedCount))}
+        </span>
+      ) : null}
+      {summary.titleSaveFailed === true ? (
+        <span className="imp-bad-inline" data-psb="import-series-title-warning" role="alert">
+          {copy.seriesTitleSaveFailed ?? extraDefaults.seriesTitleSaveFailed}
+        </span>
+      ) : null}
+      {!allSkippedAsDup && skippedDuplicates > 0 && summary.mode === 'create-series' ? (
+        <span className="imp-warn-inline" data-psb="import-series-dup-warning">
+          {interpolate(copy.seriesSkippedDuplicates ?? extraDefaults.seriesSkippedDuplicates, {
+            count: skippedDuplicates,
+          })}
         </span>
       ) : null}
       {summary.createdSeriesId !== null ? (

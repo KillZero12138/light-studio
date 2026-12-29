@@ -566,7 +566,9 @@ describe('自托管浏览器分片上传校验与队列工作区', () => {
     expect(html).toContain('data-psb="upload-queue"');
     expect(html).toContain('data-psb="upload-start"');
 
-    expect(html).toContain('<img alt="" src="blob:https://example.com/jpeg-1"/>');
+    expect(html).toContain(
+      '<img alt="" decoding="async" loading="lazy" src="blob:https://example.com/jpeg-1"/>',
+    );
     expect(html.match(/<img\b/g)).toHaveLength(1);
     expect(html).toContain('data-psb="upload-thumb-format-badge"');
     expect(html).toContain('>HEIC</span>');

@@ -208,4 +208,94 @@ describe('createImageStore', () => {
     expect(revoked).toHaveLength(1);
     expect(store.size).toBe(1);
   });
+
+  it('V-25 竞态：落表与微任务恢复之间若有另一方同步 acquire 并 release，不得提前吊销仍在等待中的租约', async () => {
+    const { store, assetImage, created, revoked } = setup();
+    let resolveLoad!: (value: Blob | null) => void;
+    assetImage.mockImplementationOnce(
+      () =>
+        new Promise<Blob | null>((settle) => {
+          resolveLoad = settle;
+        }),
+    );
+
+    const callerA = store.acquireAsset('race-1', 480);
+    resolveLoad(blob('shared-race'));
+
+    // 等待 load() 的 .then 写完 entries，但在同一轮抢先命中缓存并立即释放。
+    await Promise.resolve();
+    const callerB = await store.acquireAsset('race-1', 480);
+    expect(callerB?.url).toBe(created[0]);
+    callerB?.release();
+    // callerA 尚未领走租约，引用计数必须仍为 1，绝不可吊销。
+    expect(revoked).toEqual([]);
+
+    const leaseA = await callerA;
+    expect(leaseA?.url).toBe(created[0]);
+    expect(revoked).toEqual([]);
+
+    leaseA?.release();
+    expect(revoked).toEqual([created[0] as string]);
+    expect(store.size).toBe(0);
+  });
+
+  it('V-25 竞态：落表与恢复之间触发 invalidateAsset 时，释放旧预占并自动重拉最新像素，绝不返回已吊销 URL', async () => {
+    const { store, assetImage, created, revoked } = setup();
+    let resolveFirst!: (value: Blob | null) => void;
+    assetImage.mockImplementationOnce(
+      () =>
+        new Promise<Blob | null>((settle) => {
+          resolveFirst = settle;
+        }),
+    );
+
+    const callerA = store.acquireAsset('race-inv', 480);
+    resolveFirst(blob('v1'));
+    await Promise.resolve();
+
+    // 在 callerA 恢复前触发单素材失效：旧条目有预占 ref，先转 detached，callerA 恢复时自动重拉 v2。
+    store.invalidateAsset?.('race-inv');
+    const leaseA = await callerA;
+    expect(leaseA).not.toBeNull();
+    expect(leaseA?.url).toBe(created[1]);
+    expect(revoked).toContain(created[0] as string);
+    expect(revoked).not.toContain(created[1] as string);
+
+    leaseA?.release();
+    expect(revoked).toEqual([created[0] as string, created[1] as string]);
+  });
+
+  it('V-25 竞态：落表与恢复之间触发 clear 时，返回 null 绝不交出已吊销 blob URL', async () => {
+    const { store, assetImage, created, revoked } = setup();
+    let resolveLoad!: (value: Blob | null) => void;
+    assetImage.mockImplementationOnce(
+      () =>
+        new Promise<Blob | null>((settle) => {
+          resolveLoad = settle;
+        }),
+    );
+
+    const callerA = store.acquireAsset('race-clear', 480);
+    resolveLoad(blob('cleared'));
+    await Promise.resolve();
+    store.clear();
+
+    const leaseA = await callerA;
+    expect(leaseA).toBeNull();
+    expect(revoked).toEqual([created[0] as string]);
+    expect(store.size).toBe(0);
+  });
+
+  it('P3-02：acquireImportThumb 支持按 width 分档请求并独立缓存（灯箱 1440px vs 网格 128px）', async () => {
+    const { store, importThumb } = setup();
+    const thumbSmall = await store.acquireImportThumb('abc123');
+    const thumbLarge = await store.acquireImportThumb('abc123', 1440);
+    expect(importThumb).toHaveBeenNthCalledWith(1, 'abc123', undefined);
+    expect(importThumb).toHaveBeenNthCalledWith(2, 'abc123', 1440);
+    expect(thumbSmall?.url).not.toBe(thumbLarge?.url);
+    expect(store.size).toBe(2);
+    thumbSmall?.release();
+    thumbLarge?.release();
+    expect(store.size).toBe(0);
+  });
 });

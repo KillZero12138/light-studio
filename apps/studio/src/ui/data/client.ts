@@ -104,6 +104,7 @@ import type {
   StyleSwapRequest,
   StyleSwapRestorePayload,
   StyleSwapSnapshotPayload,
+  TaskStatusPayload,
   TimelinePayload,
   UpdatePageAddressRequest,
   UpdatePageStructureRequest,
@@ -151,9 +152,9 @@ export interface StudioClient {
   assetImage(id: string, width?: AssetImageWidth): Promise<Blob | null>;
   /**
    * 取导入候选缩略图（`GET /api/import/thumb/:sha`，B1 前置 P2）：
-   * sha 必须是最近一次成功扫描里出现过的；未命中返回 null。
+   * sha 必须是最近一次成功扫描里出现过的；未命中返回 null。可选 `width` 供灯箱请求高清预览。
    */
-  importThumb(sha: string): Promise<Blob | null>;
+  importThumb(sha: string, width?: number): Promise<Blob | null>;
   /**
    * 取板块真实静态缩略图（`GET /api/blocks/thumb/:familyId/:blockId/:version?variant=&tone=&origin=`，ADR-0099）：
    * 返回 WebP 二进制，界面经对象 URL 展示；未命中返回 null 以优雅回落线框示意。
@@ -325,9 +326,16 @@ export interface StudioClient {
     },
   ): () => void;
   /** 扫描一个目录，列出可导入的照片候选（只读，studio-http.md §3）。 */
-  importScan(input: { directory: string }): Promise<ApiResult<ImportScanPayload>>;
+  importScan(input: {
+    readonly directory: string;
+    readonly recursive?: boolean;
+    readonly append?: boolean;
+  }): Promise<ApiResult<ImportScanPayload>>;
   /** 把选中的候选导入项目（复制原件、写 assets.json 并记录正式历史；只导照片）。 */
-  importApply(input: ImportApplyRequest): Promise<ApiResult<ImportApplyPayload>>;
+  importApply(
+    input: ImportApplyRequest,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ApiResult<ImportApplyPayload>>;
   /** 补扫已导入素材的相机参数（POST /api/assets/rescan-exif）。 */
   rescanAssetsExif(): Promise<ApiResult<RescanExifPayload>>;
   /** 批量修改素材星级 / 旗标 / 地点 / 图注（POST /api/content/assets/batch）。 */
@@ -351,18 +359,29 @@ export interface StudioClient {
   /** 自托管空目录首次网页建站（POST /api/server/init-site）。 */
   initServerSite(request: ServerSiteInitRequest): Promise<ApiResult<ServerSiteInitPayload>>;
   /** 初始化浏览器分片上传会话（POST /api/upload/init）。 */
-  uploadInit(request: UploadInitRequest): Promise<ApiResult<UploadInitPayload>>;
+  uploadInit(
+    request: UploadInitRequest,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ApiResult<UploadInitPayload>>;
   /** 上传单个二进制分片（PUT /api/upload/:uploadId/chunk/:index）。 */
   uploadChunk(
     uploadId: string,
     index: number,
     chunk: Blob | ArrayBuffer | Uint8Array,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<ApiResult<{ readonly index: number; readonly bytes: number }>>;
   /** 提交分片上传并入库素材（POST /api/upload/:uploadId/commit）。 */
   uploadCommit(
     uploadId: string,
     request?: UploadCommitRequest,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<ApiResult<UploadCommitPayload>>;
+  /** 尽力取消未完成的分片上传会话（DELETE /api/upload/:uploadId；404 或网络失败静默忽略）。 */
+  cancelUpload?(
+    uploadId: string,
+  ): Promise<ApiResult<{ readonly uploadId: string; readonly cancelled: boolean }>>;
+  /** 查询构建/发布任务状态（GET /api/tasks/:taskId；SSE 重连后的可选补偿）。 */
+  taskStatus?(taskId: string): Promise<ApiResult<TaskStatusPayload>>;
   /** 服务器模式下回切上一或指定线上发布版本（POST /api/publish/rollback）。 */
   publishRollback(request?: PublishRollbackRequest): Promise<ApiResult<PublishRollbackPayload>>;
   /** 服务器模式下只读获取保留的最近 K 版线上历史列表（GET /api/publish/releases）。 */
@@ -443,6 +462,9 @@ export function createHttpClient(options: HttpClientOptions = {}): StudioClient 
     try {
       response = await doFetch(path, { credentials: 'same-origin', ...init, headers });
     } catch {
+      if (init?.signal?.aborted === true) {
+        return { ok: false, errorKind: 'env', reason: 'aborted' };
+      }
       // 连接被拒 / 服务没起：不是用户的错，也不是某条诊断，归环境错误。
       return failure('env');
     }
@@ -454,14 +476,19 @@ export function createHttpClient(options: HttpClientOptions = {}): StudioClient 
       }
       return body;
     }
-    return failure(statusToErrorKind(response.status));
+    return failureForStatus(response.status);
   }
 
-  function post<T>(path: string, payload: unknown): Promise<ApiResult<T>> {
+  function post<T>(
+    path: string,
+    payload: unknown,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ApiResult<T>> {
     return request<T>(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
     });
   }
 
@@ -509,7 +536,12 @@ export function createHttpClient(options: HttpClientOptions = {}): StudioClient 
       request<AssetDetailPayload>(`/api/content/asset/${encodeURIComponent(id)}`),
     assetImage: (id, width = 480) =>
       requestBinary(`/api/asset/${encodeURIComponent(id)}/image?width=${String(width)}`),
-    importThumb: (sha) => requestBinary(`/api/import/thumb/${encodeURIComponent(sha)}`),
+    importThumb: (sha, width) => {
+      const base = `/api/import/thumb/${encodeURIComponent(sha)}`;
+      return requestBinary(
+        width === undefined ? base : `${base}?width=${encodeURIComponent(String(width))}`,
+      );
+    },
     blockThumb: (input) => {
       const query = new URLSearchParams();
       if (input.variantId !== undefined && input.variantId !== '') {
@@ -576,11 +608,15 @@ export function createHttpClient(options: HttpClientOptions = {}): StudioClient 
     swapTemplate: (preset) => post<TemplateSwapPayload>('/api/template', { preset }),
     duplicateTemplate: (input) => post<TemplateDuplicatePayload>('/api/templates/duplicate', input),
     importScan: (input) => post<ImportScanPayload>('/api/import/scan', input),
-    importApply: (input) =>
-      post<ImportApplyPayload>('/api/import/apply', {
-        ...input,
-        files: [...input.files],
-      }),
+    importApply: (input, options) =>
+      post<ImportApplyPayload>(
+        '/api/import/apply',
+        {
+          ...input,
+          files: [...input.files],
+        },
+        options,
+      ),
     rescanAssetsExif: () => post<RescanExifPayload>('/api/assets/rescan-exif', {}),
     batchUpdateAssets: (input) =>
       post<BatchUpdateAssetsPayload>('/api/content/assets/batch', input),
@@ -595,8 +631,8 @@ export function createHttpClient(options: HttpClientOptions = {}): StudioClient 
     authLogin: (input) => post<{ readonly authenticated: true }>('/api/auth/login', input),
     authLogout: () => post<{ readonly authenticated: false }>('/api/auth/logout', {}),
     initServerSite: (input) => post<ServerSiteInitPayload>('/api/server/init-site', input),
-    uploadInit: (input) => post<UploadInitPayload>('/api/upload/init', input),
-    uploadChunk: async (uploadId, index, chunk) => {
+    uploadInit: (input, options) => post<UploadInitPayload>('/api/upload/init', input, options),
+    uploadChunk: async (uploadId, index, chunk, options) => {
       const headers = new Headers({ 'content-type': 'application/octet-stream' });
       if (token !== undefined) {
         headers.set('x-psb-token', token);
@@ -610,19 +646,51 @@ export function createHttpClient(options: HttpClientOptions = {}): StudioClient 
             credentials: 'same-origin',
             headers,
             body: chunk as unknown as BodyInit,
+            ...(options?.signal === undefined ? {} : { signal: options.signal }),
           },
         );
       } catch {
+        if (options?.signal?.aborted === true) {
+          return { ok: false, errorKind: 'env', reason: 'aborted' };
+        }
         return failure('env');
       }
       const body: unknown = await readJson(response);
       if (isEnvelope<{ readonly index: number; readonly bytes: number }>(body)) {
         return body;
       }
-      return failure(statusToErrorKind(response.status));
+      return failureForStatus(response.status);
     },
-    uploadCommit: (uploadId, input) =>
-      post<UploadCommitPayload>(`/api/upload/${encodeURIComponent(uploadId)}/commit`, input ?? {}),
+    uploadCommit: (uploadId, input, options) =>
+      post<UploadCommitPayload>(
+        `/api/upload/${encodeURIComponent(uploadId)}/commit`,
+        input ?? {},
+        options,
+      ),
+    cancelUpload: async (uploadId) => {
+      const headers = new Headers();
+      if (token !== undefined) {
+        headers.set('x-psb-token', token);
+      }
+      try {
+        const response = await doFetch(`/api/upload/${encodeURIComponent(uploadId)}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers,
+        });
+        if (response.status === 404) {
+          return { ok: true, value: { uploadId, cancelled: false } };
+        }
+        const body: unknown = await readJson(response);
+        if (isEnvelope<{ readonly uploadId: string; readonly cancelled: boolean }>(body)) {
+          return body;
+        }
+        return { ok: true, value: { uploadId, cancelled: response.ok } };
+      } catch {
+        return { ok: true, value: { uploadId, cancelled: false } };
+      }
+    },
+    taskStatus: (taskId) => request<TaskStatusPayload>(`/api/tasks/${encodeURIComponent(taskId)}`),
     publishRollback: (input) => post<PublishRollbackPayload>('/api/publish/rollback', input ?? {}),
     publishReleases: () => request<PublishReleasesPayload>('/api/publish/releases'),
     downloadBackupArchive: async (input) => {
@@ -944,6 +1012,9 @@ function readEnvelopeToken(envelope: ApiResult<unknown>): string | undefined {
 }
 
 function statusToErrorKind(status: number): ApiFailure['errorKind'] {
+  if (status === 423) {
+    return 'locked';
+  }
   if (status === 401 || status === 403 || status === 429) {
     return 'precondition';
   }
@@ -951,6 +1022,26 @@ function statusToErrorKind(status: number): ApiFailure['errorKind'] {
     return 'usage';
   }
   return 'internal';
+}
+
+function failureForStatus(status: number): ApiFailure {
+  const errorKind = statusToErrorKind(status);
+  if (status === 413) {
+    return { ok: false, errorKind, reason: 'payload-too-large' };
+  }
+  if (status === 423) {
+    return { ok: false, errorKind, reason: 'locked' };
+  }
+  if (status === 401) {
+    return { ok: false, errorKind, reason: 'unauthorized' };
+  }
+  if (status === 403) {
+    return { ok: false, errorKind, reason: 'forbidden' };
+  }
+  if (status === 429) {
+    return { ok: false, errorKind, reason: 'rate-limited' };
+  }
+  return failure(errorKind);
 }
 
 function failure(errorKind: ApiFailure['errorKind']): ApiFailure {
@@ -976,14 +1067,28 @@ function parseContentDispositionFilename(header: string | null): string | undefi
  * 浏览器端计算文件 SHA-256 十六进制串（用于自托管分片上传秒传去重）。
  * 在非安全上下文（如纯 HTTP 局域网）`crypto.subtle` 不可用时优雅返回 `undefined`。
  */
-export async function computeFileSha256(file: Blob): Promise<string | undefined> {
+export async function computeFileSha256(
+  file: Blob,
+  options?: { readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+  const signal = options?.signal;
+  const isAborted = (): boolean => signal?.aborted === true;
+  if (isAborted()) {
+    return undefined;
+  }
   const subtle = typeof globalThis.crypto === 'object' ? globalThis.crypto?.subtle : undefined;
   if (subtle === undefined || typeof subtle.digest !== 'function') {
     return undefined;
   }
   try {
     const buffer = await file.arrayBuffer();
+    if (isAborted()) {
+      return undefined;
+    }
     const digest = await subtle.digest('SHA-256', buffer);
+    if (isAborted()) {
+      return undefined;
+    }
     return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(
       '',
     );

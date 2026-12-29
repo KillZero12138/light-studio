@@ -2,7 +2,7 @@
  * 路径校验（D-148 / D-152 单测面）：isInside 的根内/根外/边界，resolveImportPaths
  * 的目录收敛（临时目录，不起任何进程）。
  */
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -144,5 +144,57 @@ describe('resolveImportPaths（拖拽路径 → 支持项目内外文件与多�
       files: [file, second],
       hasDirectories: false,
     });
+  });
+
+  it('P2-10：仅拖入非照片文件返回 unsupported；与合法照片混拖时自动忽略非照片附属文件', async () => {
+    const sidecar = join(photos, 'IMG_0001.xmp');
+    const note = join(photos, 'notes.txt');
+    await writeFile(sidecar, '<xmp/>');
+    await writeFile(note, 'hello');
+
+    expect(await resolveImportPaths(root, [sidecar, note])).toEqual({
+      ok: false,
+      reason: 'unsupported',
+    });
+    expect(await resolveImportPaths(root, [file, sidecar])).toEqual({
+      ok: true,
+      directory: photos,
+      directories: [photos],
+      explicitDirectories: [],
+      looseFiles: [file],
+      files: [file],
+      hasDirectories: false,
+    });
+  });
+
+  it('P2-10：符号链接文件与目录经 lstat 拒绝返回 symlink（权限不足时跳过建链步骤）', async () => {
+    const linkFile = join(baseDir, 'link-photo.png');
+    const linkDir = join(baseDir, 'link-dir');
+    let createdLink = false;
+    try {
+      await symlink(file, linkFile);
+      createdLink = true;
+    } catch {
+      // 无符号链接权限的 Windows 环境允许跳过文件符号链接。
+    }
+    if (createdLink) {
+      expect(await resolveImportPaths(root, [linkFile])).toEqual({
+        ok: false,
+        reason: 'symlink',
+      });
+    }
+    let createdDirLink = false;
+    try {
+      await symlink(photos, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      createdDirLink = true;
+    } catch {
+      // ignore if restricted
+    }
+    if (createdDirLink) {
+      expect(await resolveImportPaths(root, [linkDir])).toEqual({
+        ok: false,
+        reason: 'symlink',
+      });
+    }
   });
 });

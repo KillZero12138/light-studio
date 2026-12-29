@@ -232,6 +232,7 @@ const AUTH_EXEMPT_METHODS = new Set<keyof StudioClient>([
   'authLogout',
   'assetImage',
   'importThumb',
+  'cancelUpload',
   'probePreview',
   'previewBuild',
   'subscribe',
@@ -1110,7 +1111,29 @@ export function StudioApp(props: StudioAppProps): ReactElement {
 
     const unsubscribe = client.subscribe(
       (event) => {
-        const sseEvent = event as { readonly type: string; readonly path?: string };
+        const sseEvent = event as {
+          readonly type: string;
+          readonly path?: string;
+          readonly assetIds?: readonly string[];
+          readonly assetId?: string;
+        };
+        if (sseEvent.type === 'assets.variants_ready') {
+          const ids: string[] = [];
+          if (Array.isArray(sseEvent.assetIds)) {
+            for (const id of sseEvent.assetIds) {
+              if (typeof id === 'string' && id.length > 0) {
+                ids.push(id);
+              }
+            }
+          }
+          if (typeof sseEvent.assetId === 'string' && sseEvent.assetId.length > 0) {
+            ids.push(sseEvent.assetId);
+          }
+          for (const id of ids) {
+            imageStoreRef.current?.invalidateAsset?.(id);
+          }
+          return;
+        }
         if (
           sseEvent.type === 'file.changed' ||
           sseEvent.type === 'state.changed' ||
@@ -1156,6 +1179,33 @@ export function StudioApp(props: StudioAppProps): ReactElement {
           setSseStatus(nextStatus);
           if (prevStatus === 'reconnecting' && nextStatus === 'connected') {
             void fetchSnapshot();
+            const activeBuildId = buildTaskRef.current?.id ?? null;
+            if (activeBuildId !== null && typeof client.taskStatus === 'function') {
+              void client
+                .taskStatus(activeBuildId)
+                .then((res) => {
+                  if (!aliveRef.current || !res.ok || buildTaskRef.current?.id !== activeBuildId) {
+                    return;
+                  }
+                  const info = res.value;
+                  if (info.status === 'done' && info.ok !== false) {
+                    buildTaskRef.current = null;
+                    setBuild({ status: 'done', buildId: info.buildId ?? null });
+                    refreshPreview();
+                  } else if (info.status === 'failed' || info.ok === false) {
+                    buildTaskRef.current = null;
+                    setBuild({ status: 'failed', errorKind: info.errorKind ?? 'internal' });
+                  } else if (info.status === 'running' || info.status === 'queued') {
+                    setBuild({
+                      status: 'running',
+                      phase: info.phase ?? 'write',
+                      done: info.done ?? 0,
+                      total: info.total ?? 1,
+                    });
+                  }
+                })
+                .catch(() => undefined);
+            }
           }
         },
       },
@@ -2255,7 +2305,11 @@ function MainArea(props: {
   }
   const collabCopy = pickText(COLLAB_TEXT, uiLang);
   const data = props.snapshot.data;
-  const isAiTakeoverLocked = data.lock !== null || props.collabStatus.state !== 'idle';
+  const isAiTakeoverLocked =
+    data.lock !== null ||
+    data.lockUnreadable === true ||
+    (data.problems ?? []).some((problem) => problem.path === '.lock') ||
+    props.collabStatus.state !== 'idle';
   const sseBanner =
     props.sseStatus === 'connected' ? null : (
       <div
@@ -2489,6 +2543,7 @@ function MainArea(props: {
             onImported={() => {
               void props.onImported();
             }}
+            readOnly={isAiTakeoverLocked}
           />
         </>
       );
@@ -2676,6 +2731,9 @@ function MainArea(props: {
           {banner}
           <SettingsPage
             onRestored={props.onRestored}
+            onAssetsChanged={() => {
+              void props.onImported();
+            }}
             restoreRevision={props.restoreRevision}
             site={data.project.site}
             schemaVersion={data.project.schemaVersion}

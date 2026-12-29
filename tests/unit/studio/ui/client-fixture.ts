@@ -1791,6 +1791,15 @@ export function createClientFixture(options?: ClientFixtureOptions): StudioClien
         } satisfies UploadCommitPayload,
       });
     },
+    cancelUpload: (uploadId) => {
+      const existed = uploadSessions.delete(uploadId);
+      return Promise.resolve({ ok: true as const, value: { uploadId, cancelled: existed } });
+    },
+    taskStatus: (taskId) =>
+      Promise.resolve({
+        ok: true as const,
+        value: { taskId, status: 'done' as const, ok: true, buildId: null },
+      }),
     publishRollback: (input) => {
       if (!fixturePublished) {
         return Promise.resolve({

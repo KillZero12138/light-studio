@@ -10,7 +10,7 @@ import type { KeyboardEvent, MouseEvent, ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon } from '@psb/ui-kit';
 
-import { useSafeImportThumbUrl } from '../library/use-safe-image.js';
+import { useSafeAssetImageUrl, useSafeImportThumbUrl } from '../library/use-safe-image.js';
 import { useRestoreOpenerFocus } from '../../hooks/use-dialog-focus.js';
 
 export interface ImportLightboxItem {
@@ -19,6 +19,7 @@ export interface ImportLightboxItem {
   readonly dimLabel: string;
   readonly formatLabel: string;
   readonly previewUrl?: string | null;
+  readonly assetId?: string | null;
   readonly thumbSha256?: string | null;
 }
 
@@ -73,8 +74,31 @@ function ImportLightboxDialog(props: {
   const { current, index, total, onIndexChange, onClose, labels } = props;
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const leasedThumb = useSafeImportThumbUrl(current.thumbSha256 ?? undefined);
-  const resolvedUrl = current.previewUrl ?? leasedThumb;
+  const needAssetPreview =
+    (current.previewUrl === null || current.previewUrl === undefined) &&
+    current.assetId !== null &&
+    current.assetId !== undefined &&
+    current.assetId !== '';
+  const leasedAsset = useSafeAssetImageUrl(needAssetPreview ? current.assetId : null, 1440);
+  const needImportHighRes =
+    (current.previewUrl === null || current.previewUrl === undefined) &&
+    !needAssetPreview &&
+    current.thumbSha256 !== null &&
+    current.thumbSha256 !== undefined &&
+    current.thumbSha256 !== '';
+  const leasedHighResThumb = useSafeImportThumbUrl(
+    needImportHighRes ? current.thumbSha256 : null,
+    1440,
+  );
+  const needFallbackThumb =
+    needImportHighRes && (leasedHighResThumb === null || failedUrl === leasedHighResThumb);
+  const leasedFallbackThumb = useSafeImportThumbUrl(needFallbackThumb ? current.thumbSha256 : null);
+  const resolvedUrl =
+    current.previewUrl ??
+    leasedAsset ??
+    (leasedHighResThumb !== null && failedUrl !== leasedHighResThumb
+      ? leasedHighResThumb
+      : leasedFallbackThumb);
 
   useRestoreOpenerFocus(true);
 

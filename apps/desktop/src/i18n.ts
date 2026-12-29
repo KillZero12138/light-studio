@@ -220,6 +220,10 @@ export interface DesktopMessages {
     readonly processRestartButton: string;
     readonly processOpenLogsButton: string;
     readonly processQuitButton: string;
+    readonly busySwitchTitle: string;
+    readonly busySwitchBody: string;
+    readonly busySwitchCancelButton: string;
+    readonly busySwitchForceButton: string;
   };
   readonly launcherErrors: {
     readonly invalidTemplate: string;
@@ -228,6 +232,7 @@ export interface DesktopMessages {
     readonly invalidSourceLocale: string;
     readonly invalidLocales: string;
     readonly invalidSeedDir: string;
+    readonly seedStageFailed: (detail: string) => string;
     readonly invalidRestorePayload: string;
     readonly invalidArchiveExtension: string;
     readonly notAProject: string;
@@ -432,6 +437,11 @@ const ZH_CN_MESSAGES: DesktopMessages = {
     processRestartButton: '重启服务',
     processOpenLogsButton: '打开日志目录',
     processQuitButton: '退出应用',
+    busySwitchTitle: '当前站点正在写入数据',
+    busySwitchBody:
+      '检测到当前站点正在导入照片或保存数据。现在切换站点可能会中断写入并留下锁文件，建议等当前操作完成后再切换。',
+    busySwitchCancelButton: '继续等待',
+    busySwitchForceButton: '仍要切换',
   },
   launcherErrors: {
     invalidTemplate: '请选择一个网站搭配。',
@@ -440,6 +450,7 @@ const ZH_CN_MESSAGES: DesktopMessages = {
     invalidSourceLocale: '网站语言设置格式无效。',
     invalidLocales: '网站语言列表格式无效。',
     invalidSeedDir: '所选的首批照片文件夹不存在或不可读取，请重新选择。',
+    seedStageFailed: (detail) => `准备首批照片临时副本失败，请检查磁盘空间后重试：${detail}`,
     invalidRestorePayload: '请先选择要恢复的备份包文件。',
     invalidArchiveExtension: '请选择有效的 .tar.gz 或 .tgz 站点备份包文件。',
     notAProject: '所选文件夹不是站点（缺少 project.json）。请选择由本工具创建的站点文件夹。',
@@ -700,6 +711,11 @@ const ZH_TW_MESSAGES: DesktopMessages = {
     processRestartButton: '重啟服務',
     processOpenLogsButton: '開啟日誌目錄',
     processQuitButton: '結束應用',
+    busySwitchTitle: '目前網站正在寫入資料',
+    busySwitchBody:
+      '偵測到目前網站正在匯入照片或儲存資料。現在切換網站可能會中斷寫入並留下鎖定檔案，建議等目前操作完成後再切換。',
+    busySwitchCancelButton: '繼續等待',
+    busySwitchForceButton: '仍要切換',
   },
   launcherErrors: {
     invalidTemplate: '請選擇一個網站搭配。',
@@ -708,6 +724,7 @@ const ZH_TW_MESSAGES: DesktopMessages = {
     invalidSourceLocale: '網站語言設定格式無效。',
     invalidLocales: '網站語言列表格式無效。',
     invalidSeedDir: '所選的首批照片資料夾不存在或無法讀取，請重新選擇。',
+    seedStageFailed: (detail) => `準備首批照片暫存副本失敗，請檢查磁碟空間後重試：${detail}`,
     invalidRestorePayload: '請先選擇要還原的備份檔案。',
     invalidArchiveExtension: '請選擇有效的 .tar.gz 或 .tgz 網站備份封存檔。',
     notAProject: '所選資料夾不是網站（缺少 project.json）。請選擇由本工具建立的網站資料夾。',
@@ -971,6 +988,11 @@ const EN_MESSAGES: DesktopMessages = {
     processRestartButton: 'Restart',
     processOpenLogsButton: 'Open Logs',
     processQuitButton: 'Quit',
+    busySwitchTitle: 'Site write in progress',
+    busySwitchBody:
+      'An import or write operation is currently running on this site. Switching sites now may interrupt it and leave a lock file behind.',
+    busySwitchCancelButton: 'Keep waiting',
+    busySwitchForceButton: 'Switch anyway',
   },
   launcherErrors: {
     invalidTemplate: 'Please select a starter kit.',
@@ -979,6 +1001,8 @@ const EN_MESSAGES: DesktopMessages = {
     invalidSourceLocale: 'Invalid site language setting.',
     invalidLocales: 'Invalid site language list.',
     invalidSeedDir: 'The selected photos folder does not exist or cannot be read.',
+    seedStageFailed: (detail) =>
+      `Failed to prepare temporary copies of seed photos (check free disk space): ${detail}`,
     invalidRestorePayload: 'Please choose a backup archive file first.',
     invalidArchiveExtension: 'Please choose a valid .tar.gz or .tgz site backup archive.',
     notAProject:
@@ -1270,6 +1294,11 @@ const JA_MESSAGES: DesktopMessages = {
     processRestartButton: '再起動',
     processOpenLogsButton: 'ログを開く',
     processQuitButton: '終了',
+    busySwitchTitle: '現在のサイトで書き込み処理が進行中です',
+    busySwitchBody:
+      '写真の取り込みまたは保存が進行中です。今サイトを切り替えると処理が中断され、ロックファイルが残る可能性があります。',
+    busySwitchCancelButton: '完了を待つ',
+    busySwitchForceButton: 'このまま切り替える',
   },
   launcherErrors: {
     invalidTemplate: 'スターターテンプレートを選択してください。',
@@ -1278,6 +1307,8 @@ const JA_MESSAGES: DesktopMessages = {
     invalidSourceLocale: 'サイト言語の設定形式が無効です。',
     invalidLocales: 'サイト言語リストの形式が無効です。',
     invalidSeedDir: '選択した写真フォルダーが存在しないか読み取れません。選び直してください。',
+    seedStageFailed: (detail) =>
+      `初期写真の一時コピー作成に失敗しました（ディスク空き容量を確認してください）：${detail}`,
     invalidRestorePayload: '先に復元するバックアップファイルを選択してください。',
     invalidArchiveExtension: '有効な .tar.gz または .tgz バックアップファイルを選択してください。',
     notAProject:

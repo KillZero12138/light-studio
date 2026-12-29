@@ -5,23 +5,27 @@
  * 真的起一棵会留下改名游离后代的进程树——这是唯一能证明「圈得住」的办法。机器上建不起
  * 圈护时（非 Windows，或系统策略不允许编译内嵌代码）这些用例跳过而不是误报失败。
  */
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import type { InitInvocation } from '../../../apps/desktop/src/create-project.js';
 import {
   SUPERVISOR_SCRIPT,
+  detectActiveWriteOperation,
+  gracefulStopProcess,
   launchSupervisedInit,
   packagedLayout,
   parseSupervisorReport,
   previewTokenFilterUrls,
   resolvePowershellPath,
   shouldAttachPreviewToken,
+  stageSeedFilesToTempDir,
   supervisorInvocation,
 } from '../../../apps/desktop/src/services.js';
 
@@ -405,5 +409,143 @@ describe.runIf(process.platform !== 'win32')('launchSupervisedInit（POSIX 进�
     if (launched.process.kernelPid !== undefined) {
       expect(alive(launched.process.kernelPid)).toBe(false);
     }
+  });
+});
+
+describe('P2-09：stageSeedFilesToTempDir 中途失败自动清理暂存目录', () => {
+  it('跨盘拷贝中途抛出 ENOSPC 时自动删除已建 psb-seed-stage-* 目录，不留残留', async () => {
+    const base = await tempRoot();
+    const srcDir = join(base, 'src');
+    const tempBase = join(base, 'tmp');
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(tempBase, { recursive: true });
+    const p1 = join(srcDir, 'a.jpg');
+    const p2 = join(srcDir, 'b.cr3');
+    const nonPhoto = join(srcDir, 'notes.txt');
+    await writeFile(p1, 'jpeg-bytes');
+    await writeFile(p2, 'raw-bytes');
+    await writeFile(nonPhoto, 'skip-me');
+
+    let copyCalls = 0;
+    await expect(
+      stageSeedFilesToTempDir([p1, nonPhoto, p2], {
+        tempBaseDir: tempBase,
+        linkFn: () => Promise.reject(Object.assign(new Error('EXDEV'), { code: 'EXDEV' })),
+        copyFileFn: (src, dest) => {
+          copyCalls += 1;
+          if (copyCalls === 2) {
+            return Promise.reject(
+              Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }),
+            );
+          }
+          copyFileSync(String(src), String(dest));
+          return Promise.resolve();
+        },
+      }),
+    ).rejects.toThrow(/no space left/);
+
+    const leftovers = await readdir(tempBase);
+    expect(leftovers.filter((name) => name.startsWith('psb-seed-stage-'))).toEqual([]);
+  });
+
+  it('全部合法照片成功暂存，且非照片文件被忽略', async () => {
+    const base = await tempRoot();
+    const srcDir = join(base, 'src');
+    const tempBase = join(base, 'tmp');
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(tempBase, { recursive: true });
+    const p1 = join(srcDir, 'first.png');
+    const note = join(srcDir, 'readme.md');
+    await writeFile(p1, 'png-bytes');
+    await writeFile(note, 'ignored');
+
+    const staged = await stageSeedFilesToTempDir([p1, note], { tempBaseDir: tempBase });
+    expect(staged).not.toBeNull();
+    const files = await readdir(staged!);
+    expect(files).toEqual(['first.png']);
+  });
+});
+
+describe('V-28：切换站点前的在途写入探测与温和停机', () => {
+  it('detectActiveWriteOperation 检测渲染进程导入标记、磁盘 .lock 与 /api/state 锁状态', async () => {
+    const siteDir = await tempRoot();
+    expect(await detectActiveWriteOperation({ root: siteDir, rendererImportBusy: true })).toEqual({
+      busy: true,
+      reason: 'renderer',
+    });
+
+    expect(await detectActiveWriteOperation({ root: siteDir, rendererImportBusy: false })).toEqual({
+      busy: false,
+    });
+
+    const lockPath = join(siteDir, '.lock');
+    await writeFile(lockPath, '{"pid":123}');
+    expect(await detectActiveWriteOperation({ root: siteDir })).toEqual({
+      busy: true,
+      reason: 'lock',
+    });
+    await rm(lockPath, { force: true });
+
+    const mockFetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true, value: { lock: { pid: 99 } } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    ) as unknown as typeof fetch;
+    expect(
+      await detectActiveWriteOperation({
+        root: siteDir,
+        apiBaseUrl: 'http://127.0.0.1:4318',
+        token: 'tok',
+        fetchImpl: mockFetch,
+      }),
+    ).toEqual({ busy: true, reason: 'lock' });
+  });
+
+  it('gracefulStopProcess 先温和退出并在优雅退出时跳过强杀，超时后才调用 killTreeFn', async () => {
+    const gracefulChild = Object.assign(new EventEmitter(), {
+      pid: 4242,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+    });
+    const killGraceful = vi.fn();
+    await gracefulStopProcess(gracefulChild as unknown as ChildProcess, {
+      timeoutMs: 200,
+      killTreeFn: killGraceful,
+      softTerminateFn: () => {
+        setTimeout(() => {
+          gracefulChild.exitCode = 0;
+          gracefulChild.emit('exit', 0, null);
+        }, 10);
+      },
+    });
+    expect(killGraceful).not.toHaveBeenCalled();
+
+    const stuckChild = Object.assign(new EventEmitter(), {
+      pid: 9999,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+    });
+    const killStuck = vi.fn();
+    await gracefulStopProcess(stuckChild as unknown as ChildProcess, {
+      timeoutMs: 30,
+      killTreeFn: killStuck,
+      softTerminateFn: () => undefined,
+    });
+    expect(killStuck).toHaveBeenCalledWith(9999);
+  });
+
+  it('main.ts 在 restartSession / enterSessionFromLauncher / handleSecondInstance 接入安全检查与 try/finally 暂存清理', () => {
+    const mainSource = readFileSync(
+      join(process.cwd(), 'apps', 'desktop', 'src', 'main.ts'),
+      'utf8',
+    );
+    expect(mainSource).toContain('confirmSwitchIfWriteBusy');
+    expect(mainSource).toContain('gracefulStopProcessPair');
+    expect(mainSource).toContain('!booting && !restartingSession');
+    expect(mainSource).toMatch(/handleSecondInstance[\s\S]*closeLauncher\(\)/);
+    expect(mainSource).toMatch(/try\s*\{[\s\S]*stageSeedFilesToTempDir[\s\S]*finally/);
   });
 });

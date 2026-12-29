@@ -18,13 +18,14 @@ interface LoadedLease {
 function useOptionalLeasedImage(
   request:
     | Readonly<{ kind: 'asset'; id: string; width: AssetImageWidth }>
-    | Readonly<{ kind: 'thumb'; sha: string }>
+    | Readonly<{ kind: 'thumb'; sha: string; width?: number }>
     | null,
 ): string | null {
   const store = useContext(ImageStoreContext);
   const id = request?.kind === 'asset' ? request.id : null;
   const sha = request?.kind === 'thumb' ? request.sha : null;
   const width: AssetImageWidth = request?.kind === 'asset' ? request.width : 480;
+  const thumbWidth = request?.kind === 'thumb' ? request.width : undefined;
   const [, bumpTick] = useState(0);
 
   useEffect(() => {
@@ -45,7 +46,9 @@ function useOptionalLeasedImage(
       ? null
       : request.kind === 'asset'
         ? `asset:${request.id}:${String(request.width)}:r${String(assetRev)}`
-        : `thumb:${request.sha}`;
+        : thumbWidth === undefined
+          ? `thumb:${request.sha}`
+          : `thumb:${request.sha}:${String(thumbWidth)}`;
   const [loaded, setLoaded] = useState<LoadedLease | null>(null);
 
   useEffect(() => {
@@ -58,7 +61,7 @@ function useOptionalLeasedImage(
       id !== null
         ? store.acquireAsset(id, width)
         : sha !== null
-          ? store.acquireImportThumb(sha)
+          ? store.acquireImportThumb(sha, thumbWidth)
           : Promise.resolve(null);
     void pending.then((next) => {
       if (cancelled) {
@@ -72,7 +75,7 @@ function useOptionalLeasedImage(
       cancelled = true;
       lease?.release();
     };
-  }, [store, key, id, sha, width]);
+  }, [store, key, id, sha, width, thumbWidth]);
 
   if (store === null || key === null || loaded === null) {
     return null;
@@ -91,10 +94,15 @@ export function useSafeAssetImageUrl(
   );
 }
 
-export function useSafeImportThumbUrl(sha256: string | null | undefined): string | null {
+export function useSafeImportThumbUrl(
+  sha256: string | null | undefined,
+  width?: number,
+): string | null {
   return useOptionalLeasedImage(
     sha256 === null || sha256 === undefined || sha256 === ''
       ? null
-      : { kind: 'thumb', sha: sha256 },
+      : width === undefined
+        ? { kind: 'thumb', sha: sha256 }
+        : { kind: 'thumb', sha: sha256, width },
   );
 }

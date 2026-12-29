@@ -7,11 +7,21 @@
  * 根内、收敛到**一个**来源目录）；通过后把目录回调给导入页——扫描与导入仍走
  * 既有 `importScan` / `importApply`（D-148：壳只转交路径，不读文件内容）。
  */
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DragEvent, ReactElement } from 'react';
 
 import { messages, useUiLanguage } from '../../app/messages.js';
 import { useRuntimeContext } from '../../data/runtime-context.js';
+
+export type DropFailureReason =
+  | 'no-project'
+  | 'outside-root'
+  | 'expect-one-directory'
+  | 'empty'
+  | 'not-found'
+  | 'symlink'
+  | 'unsupported'
+  | 'bridge';
 
 type DropState =
   | Readonly<{ phase: 'idle' }>
@@ -19,7 +29,7 @@ type DropState =
   | Readonly<{ phase: 'busy' }>
   | Readonly<{
       phase: 'failed';
-      reason: 'no-project' | 'outside-root' | 'expect-one-directory' | 'bridge';
+      reason: DropFailureReason;
     }>;
 
 export interface DropZoneProps {
@@ -31,6 +41,14 @@ export function DropZone(props: DropZoneProps): ReactElement | null {
   useUiLanguage();
   const { runtimeMode } = useRuntimeContext();
   const [state, setState] = useState<DropState>({ phase: 'idle' });
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const handleDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
@@ -47,14 +65,25 @@ export function DropZone(props: DropZoneProps): ReactElement | null {
         setState({ phase: 'failed', reason: 'bridge' });
         return;
       }
-      void bridge.importPaths(paths).then((result) => {
-        if (result.ok) {
-          setState({ phase: 'idle' });
-          props.onDirectory(result.directory);
-        } else {
-          setState({ phase: 'failed', reason: result.reason });
-        }
-      });
+      void bridge
+        .importPaths(paths)
+        .then((result) => {
+          if (!aliveRef.current) {
+            return;
+          }
+          if (result.ok) {
+            setState({ phase: 'idle' });
+            props.onDirectory(result.directory);
+          } else {
+            setState({ phase: 'failed', reason: result.reason });
+          }
+        })
+        .catch(() => {
+          if (!aliveRef.current) {
+            return;
+          }
+          setState({ phase: 'failed', reason: 'bridge' });
+        });
     },
     [props],
   );
@@ -102,9 +131,7 @@ export function DropZone(props: DropZoneProps): ReactElement | null {
 }
 
 /** 主进程的拒收原因码（kebab）→ 文案键（驼峰）的显式映射。 */
-function failureText(
-  reason: 'no-project' | 'outside-root' | 'expect-one-directory' | 'bridge',
-): string {
+function failureText(reason: DropFailureReason): string {
   switch (reason) {
     case 'no-project':
       return messages.import.drop.failures.noProject;
@@ -112,6 +139,14 @@ function failureText(
       return messages.import.drop.failures.outsideRoot;
     case 'expect-one-directory':
       return messages.import.drop.failures.expectOneDirectory;
+    case 'empty':
+      return messages.import.drop.failures.empty;
+    case 'not-found':
+      return messages.import.drop.failures.notFound;
+    case 'symlink':
+      return messages.import.drop.failures.symlink;
+    case 'unsupported':
+      return messages.import.drop.failures.unsupported;
     case 'bridge':
       return messages.import.drop.failures.bridge;
   }

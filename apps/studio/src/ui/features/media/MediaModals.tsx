@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, MouseEvent, ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, PhotoIcon } from '@psb/ui-kit';
@@ -12,6 +12,7 @@ import {
   type Locale,
 } from '../../app/messages.js';
 import type { AssetImageWidth } from '../../data/client.js';
+import { ImageStoreContext } from '../../data/image-context.js';
 import type { AssetSummaryView, SaveAssetPatch } from '../../data/types.js';
 import { fileNameOf } from '../library/library-filter.js';
 import { u3Copy } from '../library/u3-copy.js';
@@ -108,8 +109,12 @@ export function MediaThumbImage(props: {
   readonly iconSize?: number;
   readonly objectPosition?: string | undefined;
 }): ReactElement {
+  const store = useContext(ImageStoreContext);
   const url = useSafeAssetImageUrl(props.assetId ?? null, props.width ?? 480);
-  if (url === null) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const retriedAssetKeyRef = useRef<string | null>(null);
+
+  if (url === null || failedUrl === url) {
     return (
       <span aria-hidden="true" className="media-card-placeholder">
         <PhotoIcon size={props.iconSize ?? 20} />
@@ -118,7 +123,34 @@ export function MediaThumbImage(props: {
   }
   const style: CSSProperties | undefined =
     props.objectPosition !== undefined ? { objectPosition: props.objectPosition } : undefined;
-  return <img alt={props.alt} draggable={false} loading="lazy" src={url} style={style} />;
+  return (
+    <img
+      alt={props.alt}
+      decoding="async"
+      draggable={false}
+      loading="lazy"
+      onError={() => {
+        setFailedUrl(url);
+        const id = props.assetId;
+        if (
+          id !== null &&
+          id !== undefined &&
+          id !== '' &&
+          store !== null &&
+          typeof store.invalidateAsset === 'function'
+        ) {
+          const rev = store.getAssetRevision?.(id) ?? 0;
+          const retryKey = `${id}:${String(rev)}`;
+          if (retriedAssetKeyRef.current !== retryKey) {
+            retriedAssetKeyRef.current = retryKey;
+            store.invalidateAsset(id);
+          }
+        }
+      }}
+      src={url}
+      style={style}
+    />
+  );
 }
 
 export interface LightboxPhotoEntry {

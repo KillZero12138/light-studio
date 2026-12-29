@@ -42,13 +42,31 @@ interface PsbDesktopBridge {
   revealInFolder(target: string): Promise<boolean>;
   /** 拖入的 File 的绝对路径（Electron webUtils；浏览器无此能力）。 */
   getPathForFile(file: File): string;
-  /** 拖入路径 → 校验并收敛到一个可扫描的来源目录。 */
-  importPaths(
-    paths: readonly string[],
-  ): Promise<
-    | { ok: true; directory: string }
-    | { ok: false; reason: 'no-project' | 'outside-root' | 'expect-one-directory' }
+  /** 拖入路径 → 校验并收敛到可扫描的来源目录与文件集合。 */
+  importPaths(paths: readonly string[]): Promise<
+    | {
+        readonly ok: true;
+        readonly directory: string;
+        readonly directories?: readonly string[];
+        readonly explicitDirectories?: readonly string[];
+        readonly looseFiles?: readonly string[];
+        readonly files?: readonly string[];
+        readonly hasDirectories?: boolean;
+      }
+    | {
+        readonly ok: false;
+        readonly reason:
+          | 'no-project'
+          | 'outside-root'
+          | 'expect-one-directory'
+          | 'empty'
+          | 'not-found'
+          | 'symlink'
+          | 'unsupported';
+      }
   >;
+  /** 通知主进程当前页面是否正在执行导入/写入，用于切换站点前安全确认。 */
+  setImportBusy?: (busy: boolean) => void;
   /** 构建任务成功完成：主进程在窗口不可见时发系统通知，返回是否发出。 */
   notifyBuildDone(): Promise<boolean>;
   /**

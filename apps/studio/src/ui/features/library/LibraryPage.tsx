@@ -5,7 +5,7 @@
  * - 原生 `.lightbox-dialog` 查看大图 / 键盘左右切换 / 只读 EXIF（绝不输出 GPS 经纬度）/ 建单作 / 补扫 EXIF；
  * - 保留真实 `useSafeAssetImageUrl`、只读 `.lock` 保护与可编辑文字地点/图注详情。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent, KeyboardEvent, MouseEvent, ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -36,6 +36,7 @@ import {
 import type { StudioLang } from '../../app/messages.js';
 import { mediaRouteHash, routeToHash, workEditorHash } from '../../app/router.js';
 import type { StudioClient } from '../../data/client.js';
+import { ImageStoreContext } from '../../data/image-context.js';
 import { useRuntimeContext } from '../../data/runtime-context.js';
 import type {
   ApiResult,
@@ -1387,8 +1388,12 @@ function ContactThumb(props: {
 }): ReactElement {
   const lang = useUiLanguage();
   const extra = pickText(EXTRA_TEXT, lang);
+  const store = useContext(ImageStoreContext);
   const isVideo = props.asset.mime.startsWith('video/');
   const url = useSafeAssetImageUrl(isVideo ? null : props.asset.id, 480);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const retriedAssetKeyRef = useRef<string | null>(null);
+
   if (isVideo) {
     return (
       <span className="media-card-placeholder" data-image="video">
@@ -1399,14 +1404,32 @@ function ContactThumb(props: {
       </span>
     );
   }
-  if (url === null) {
+  if (url === null || failedUrl === url) {
     return (
       <span className="media-card-placeholder" data-image="placeholder">
         <PhotoIcon size={20} />
       </span>
     );
   }
-  return <img alt={props.title} loading="lazy" src={url} />;
+  return (
+    <img
+      alt={props.title}
+      decoding="async"
+      loading="lazy"
+      onError={() => {
+        setFailedUrl(url);
+        if (store !== null && typeof store.invalidateAsset === 'function') {
+          const rev = store.getAssetRevision?.(props.asset.id) ?? 0;
+          const retryKey = `${props.asset.id}:${String(rev)}`;
+          if (retriedAssetKeyRef.current !== retryKey) {
+            retriedAssetKeyRef.current = retryKey;
+            store.invalidateAsset(props.asset.id);
+          }
+        }
+      }}
+      src={url}
+    />
+  );
 }
 
 function LibraryInspectorPane(props: {

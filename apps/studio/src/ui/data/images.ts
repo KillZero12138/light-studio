@@ -21,7 +21,7 @@ export interface ImageLease {
 
 export interface ImageStore {
   acquireAsset(id: string, width?: AssetImageWidth): Promise<ImageLease | null>;
-  acquireImportThumb(sha: string): Promise<ImageLease | null>;
+  acquireImportThumb(sha: string, width?: number): Promise<ImageLease | null>;
   /** 使单张素材的所有宽度档缓存失效并通知订阅者立即重新拉取（ADR-0104 旋转即时刷新）。 */
   invalidateAsset?(id: string): void;
   /** 读取单张素材当前的缓存修订号（初始为 0，每次 invalidateAsset 递增）。 */
@@ -47,6 +47,13 @@ interface CacheEntry {
   revoked: boolean;
 }
 
+interface PendingLoad {
+  readonly task: Promise<CacheEntry | null>;
+  readonly startedIn: number;
+  readonly startedAssetRev: number;
+  waiters: number;
+}
+
 export function createImageStore(client: ImageClient, options: ImageStoreOptions = {}): ImageStore {
   const createObjectUrl =
     options.createObjectUrl ?? ((blob: Blob): string => URL.createObjectURL(blob));
@@ -55,7 +62,7 @@ export function createImageStore(client: ImageClient, options: ImageStoreOptions
 
   const entries = new Map<string, CacheEntry>();
   const detached = new Set<CacheEntry>();
-  const pending = new Map<string, Promise<CacheEntry | null>>();
+  const pending = new Map<string, PendingLoad>();
   const assetRevisions = new Map<string, number>();
   const listeners = new Set<() => void>();
   let generation = 0;
@@ -75,8 +82,22 @@ export function createImageStore(client: ImageClient, options: ImageStoreOptions
     revokeObjectUrl(entry.url);
   };
 
-  const makeLease = (key: string, entry: CacheEntry): ImageLease => {
-    entry.refs += 1;
+  const releaseReservedRef = (key: string, entry: CacheEntry): void => {
+    if (entry.revoked) {
+      return;
+    }
+    entry.refs -= 1;
+    if (entry.refs > 0) {
+      return;
+    }
+    if (entries.get(key) === entry) {
+      entries.delete(key);
+    }
+    revokeEntry(entry);
+  };
+
+  /** 由调用方已经预占 1 个引用计数的条目构造租约，避免未建租约的 refs===0 窗口被提前吊销。 */
+  const makeLeaseFromReserved = (key: string, entry: CacheEntry): ImageLease => {
     let released = false;
     return {
       url: entry.url,
@@ -85,14 +106,7 @@ export function createImageStore(client: ImageClient, options: ImageStoreOptions
           return;
         }
         released = true;
-        entry.refs -= 1;
-        if (entry.refs > 0) {
-          return;
-        }
-        if (entries.get(key) === entry) {
-          entries.delete(key);
-        }
-        revokeEntry(entry);
+        releaseReservedRef(key, entry);
       },
     };
   };
@@ -101,49 +115,87 @@ export function createImageStore(client: ImageClient, options: ImageStoreOptions
     key: string,
     load: () => Promise<Blob | null>,
     assetId?: string,
+    attempt = 0,
   ): Promise<ImageLease | null> => {
     const cached = entries.get(key);
-    if (cached !== undefined) {
-      return makeLease(key, cached);
+    if (cached !== undefined && !cached.revoked) {
+      cached.refs += 1;
+      return makeLeaseFromReserved(key, cached);
     }
 
     let shared = pending.get(key);
     if (shared === undefined) {
       const startedIn = generation;
       const startedAssetRev = assetId === undefined ? 0 : (assetRevisions.get(assetId) ?? 0);
+      const record: PendingLoad = {
+        startedIn,
+        startedAssetRev,
+        waiters: 0,
+        task: Promise.resolve(null),
+      };
       const task: Promise<CacheEntry | null> = load()
         .then((blob) => {
+          // 在冻结 waiters 与写 entries 前先摘除 pending，防止后续新调用方继续递增 waiters。
+          if (pending.get(key) === record) {
+            pending.delete(key);
+          }
           if (blob === null) {
             return null;
           }
-          const entry: CacheEntry = { url: createObjectUrl(blob), refs: 0, revoked: false };
+          const entry: CacheEntry = {
+            url: createObjectUrl(blob),
+            refs: Math.max(1, record.waiters),
+            revoked: false,
+          };
           const currentAssetRev = assetId === undefined ? 0 : (assetRevisions.get(assetId) ?? 0);
           if (startedIn !== generation || startedAssetRev !== currentAssetRev) {
             // clear() 或 invalidateAsset() 发生在请求途中：旧结果不再需要，立即吊销。
+            entry.refs = 0;
             revokeEntry(entry);
             return null;
           }
           entries.set(key, entry);
           return entry;
         })
-        .catch(() => null)
-        .finally(() => {
-          if (pending.get(key) === task) {
+        .catch(() => {
+          if (pending.get(key) === record) {
             pending.delete(key);
           }
+          return null;
         });
-      shared = task;
-      pending.set(key, task);
+      (record as { task: Promise<CacheEntry | null> }).task = task;
+      shared = record;
+      pending.set(key, record);
     }
 
-    const entry = await shared;
-    return entry === null ? null : makeLease(key, entry);
+    shared.waiters += 1;
+    const entry = await shared.task;
+    if (entry === null) {
+      return null;
+    }
+    if (entry.revoked || shared.startedIn !== generation) {
+      // clear() 发生在落表与恢复之间：绝不交出已吊销的 blob URL。
+      releaseReservedRef(key, entry);
+      return null;
+    }
+    if (assetId !== undefined && shared.startedAssetRev !== (assetRevisions.get(assetId) ?? 0)) {
+      // invalidateAsset() 发生在落表与恢复之间：释放旧预占引用并自动拉取最新像素。
+      releaseReservedRef(key, entry);
+      if (attempt < 2) {
+        return acquire(key, load, assetId, attempt + 1);
+      }
+      return null;
+    }
+    return makeLeaseFromReserved(key, entry);
   };
 
   return {
     acquireAsset: (id, width = 480) =>
       acquire(`asset:${id}:${String(width)}`, () => client.assetImage(id, width), id),
-    acquireImportThumb: (sha) => acquire(`thumb:${sha}`, () => client.importThumb(sha)),
+    acquireImportThumb: (sha, width) =>
+      acquire(width === undefined ? `thumb:${sha}` : `thumb:${sha}:${String(width)}`, () =>
+        client.importThumb(sha, width),
+      ),
     invalidateAsset: (id: string) => {
       if (id.length === 0) {
         return;

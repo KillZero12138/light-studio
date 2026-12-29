@@ -17,21 +17,9 @@
  * 显示窗口 / 打开最近项目 / 退出；构建任务成功完成且窗口不可见时发系统通知，
  * 点击唤回窗口。托盘与通知的失败一律只记日志，不阻断主流程。
  */
-import { constants as fsConstants, existsSync, realpathSync } from 'node:fs';
-import {
-  appendFile,
-  copyFile,
-  link,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  stat,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { basename, extname, join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { appendFile, lstat, mkdir, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -80,14 +68,18 @@ import { isAllowedBackupFileName, restoreProjectArchive } from './restore-projec
 
 import { startOffscreenCaptureServer, type OffscreenCaptureServer } from './offscreen-capture.js';
 import {
+  detectActiveWriteOperation,
+  gracefulStopProcessPair,
   isInside,
   isProjectRootDir,
+  isSupportedPhotoPath,
   killTree,
   pickFreePort,
   previewTokenFilterUrls,
   removeDesktopCapturePointerSync,
   resolveImportPaths,
   shouldAttachPreviewToken,
+  stageSeedFilesToTempDir,
   startApi,
   startPackagedApi,
   startUi,
@@ -217,6 +209,8 @@ let crashDialogOpen = false;
 let generation = 0;
 /** 起会话进行中（防重入：openProject 与启动流程并发时后者直接拒绝）。 */
 let booting = false;
+/** 渲染进程导入页通过 `psb:import:busy` 上报的在途导入标记。 */
+let rendererImportBusy = false;
 /** 托盘：创建失败保持 null，此时关窗走「关窗即退出」。 */
 let tray: Tray | null = null;
 /** 首启启动页（W16 F1-03）：只在没有可自动打开的项目时存在。 */
@@ -424,6 +418,12 @@ ipcMain.handle('psb:reveal', (event, target: unknown) => {
 ipcMain.handle('psb:import:paths', (event, paths: unknown) => {
   assertTrustedIpc(event);
   return resolveImportPathsForSession(paths);
+});
+ipcMain.on('psb:import:busy', (event, busy: unknown) => {
+  if (!isTrustedIpcEvent(event, { allowLauncher: false })) {
+    return;
+  }
+  rendererImportBusy = busy === true;
 });
 ipcMain.handle('psb:notify:build-done', (event) => {
   assertTrustedIpc(event);
@@ -813,9 +813,41 @@ async function openProjectOnServer(
   }
 }
 
-/** 打开/切换项目（菜单「打开项目…」与 `openProject` IPC 共用）：杀旧树、关旧窗、重开。 */
+/** 切换或重启会话前检查在途导入/写锁，命中时弹出确认对话框防止强杀破坏数据。 */
+async function confirmSwitchIfWriteBusy(): Promise<boolean> {
+  if (running === null && !rendererImportBusy) {
+    return true;
+  }
+  const active = await detectActiveWriteOperation({
+    root: state.projectRoot,
+    apiBaseUrl: session !== null ? `http://127.0.0.1:${String(session.apiPort)}` : null,
+    token: session?.token ?? null,
+    rendererImportBusy,
+  });
+  if (!active.busy) {
+    return true;
+  }
+  const m = getDesktopMessages(getActiveLocale()).errors;
+  const parent = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed());
+  const boxOptions = {
+    type: 'warning' as const,
+    title: 'Light Studio',
+    message: m.busySwitchTitle,
+    detail: m.busySwitchBody,
+    buttons: [m.busySwitchCancelButton, m.busySwitchForceButton],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+  const choice = await (parent === undefined
+    ? dialog.showMessageBox(boxOptions)
+    : dialog.showMessageBox(parent, boxOptions));
+  return choice.response === 1;
+}
+
+/** 打开/切换项目（菜单「打开项目…」与 `openProject` IPC 共用）：检查在途写入、温和停旧树、关旧窗、重开。 */
 async function openProject(root: unknown): Promise<{ ok: boolean }> {
-  if (booting) {
+  if (booting || restartingSession) {
     return { ok: false };
   }
   let target: string | null;
@@ -828,14 +860,20 @@ async function openProject(root: unknown): Promise<{ ok: boolean }> {
   if (target === null) {
     return { ok: false };
   }
-  await restartSession(target);
-  return { ok: true };
+  const switched = await restartSession(target);
+  return { ok: switched };
 }
 
-async function restartSession(projectRoot: string): Promise<void> {
+async function restartSession(projectRoot: string): Promise<boolean> {
+  if (booting || restartingSession) {
+    return false;
+  }
+  if (!(await confirmSwitchIfWriteBusy())) {
+    return false;
+  }
   restartingSession = true;
   try {
-    stopRunning();
+    await stopRunningGracefully();
     session = null;
     for (const win of BrowserWindow.getAllWindows()) {
       if (win !== launcherWindow && !win.isDestroyed()) {
@@ -854,8 +892,10 @@ async function restartSession(projectRoot: string): Promise<void> {
       }
     }
     await startSession(projectRoot);
+    return true;
   } catch (error: unknown) {
     failStartup(error);
+    return false;
   } finally {
     restartingSession = false;
   }
@@ -988,7 +1028,7 @@ async function switchProject(
   root: unknown,
 ): Promise<{ ok: boolean; message?: string }> {
   const m = getDesktopMessages(getActiveLocale()).errors;
-  if (booting) {
+  if (booting || restartingSession) {
     return { ok: false, message: m.switchingSiteBusy };
   }
   if (typeof root !== 'string' || root.trim().length === 0) {
@@ -1017,7 +1057,10 @@ async function switchProject(
       message: result.canceled ? m.actionCanceled : result.message,
     };
   }
-  await restartSession(abs);
+  const switched = await restartSession(abs);
+  if (!switched) {
+    return { ok: false, message: m.actionCanceled };
+  }
   if (fromLauncher) {
     closeLauncher();
   }
@@ -1043,25 +1086,6 @@ function closeLauncher(): void {
   win?.destroy();
 }
 
-const SUPPORTED_PHOTO_EXTENSIONS = new Set([
-  '.jpg',
-  '.jpeg',
-  '.png',
-  '.webp',
-  '.tif',
-  '.tiff',
-  '.heic',
-  '.heif',
-  '.dng',
-  '.cr2',
-  '.cr3',
-  '.nef',
-  '.arw',
-  '.raf',
-  '.orf',
-  '.rw2',
-]);
-
 const PHOTO_DIALOG_EXTENSIONS = [
   'jpg',
   'jpeg',
@@ -1080,10 +1104,6 @@ const PHOTO_DIALOG_EXTENSIONS = [
   'orf',
   'rw2',
 ];
-
-function isSupportedPhotoPath(filePath: string): boolean {
-  return SUPPORTED_PHOTO_EXTENSIONS.has(extname(filePath).toLowerCase());
-}
 
 async function countSupportedPhotosInDir(dirPath: string, limit: number = 5000): Promise<number> {
   let count = 0;
@@ -1269,46 +1289,6 @@ async function pickBackupArchiveForLauncher(event: IpcMainInvokeEvent): Promise<
   return { canceled: false, path: abs, name: basename(abs), bytes: info.size };
 }
 
-async function stageSeedFilesToTempDir(filePaths: readonly string[]): Promise<string | null> {
-  const validFiles: string[] = [];
-  for (const rawPath of filePaths) {
-    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
-      continue;
-    }
-    const abs = resolve(rawPath);
-    if (!isSupportedPhotoPath(abs)) {
-      continue;
-    }
-    const info = await lstat(abs).catch(() => null);
-    if (info !== null && !info.isSymbolicLink() && info.isFile()) {
-      validFiles.push(abs);
-    }
-  }
-  if (validFiles.length === 0) {
-    return null;
-  }
-  const stageDir = await mkdtemp(join(tmpdir(), 'psb-seed-stage-'));
-  const usedNames = new Set<string>();
-  for (let i = 0; i < validFiles.length; i += 1) {
-    const src = validFiles[i]!;
-    const baseName = basename(src);
-    let fileName = baseName;
-    let suffix = 1;
-    while (usedNames.has(fileName.toLowerCase())) {
-      suffix += 1;
-      fileName = `${String(suffix)}-${baseName}`;
-    }
-    usedNames.add(fileName.toLowerCase());
-    const dest = join(stageDir, fileName);
-    try {
-      await link(src, dest);
-    } catch {
-      await copyFile(src, dest, fsConstants.COPYFILE_EXCL);
-    }
-  }
-  return stageDir;
-}
-
 interface ParsedLauncherCreatePayload {
   readonly siteTemplate: string;
   readonly hasExplicitName: boolean;
@@ -1434,27 +1414,37 @@ async function createSiteFromLauncher(
 
   let stagedSeedDir: string | null = null;
   let assetsDir: string | undefined;
-  if (payload.seedDirectory !== undefined) {
-    const absSeed = resolve(payload.seedDirectory);
-    const seedInfo = await stat(absSeed).catch(() => null);
-    if (seedInfo === null || !seedInfo.isDirectory()) {
-      return {
-        ok: false,
-        canceled: false,
-        code: 'invalid-seed-dir',
-        message: m.launcherErrors.invalidSeedDir,
-      };
-    }
-    assetsDir = absSeed;
-  } else if (payload.seedFiles !== undefined && payload.seedFiles.length > 0) {
-    stagedSeedDir = await stageSeedFilesToTempDir(payload.seedFiles);
-    if (stagedSeedDir !== null) {
-      assetsDir = stagedSeedDir;
-    }
-  }
-
   let result: CreateSiteResult;
   try {
+    if (payload.seedDirectory !== undefined) {
+      const absSeed = resolve(payload.seedDirectory);
+      const seedInfo = await stat(absSeed).catch(() => null);
+      if (seedInfo === null || !seedInfo.isDirectory()) {
+        return {
+          ok: false,
+          canceled: false,
+          code: 'invalid-seed-dir',
+          message: m.launcherErrors.invalidSeedDir,
+        };
+      }
+      assetsDir = absSeed;
+    } else if (payload.seedFiles !== undefined && payload.seedFiles.length > 0) {
+      try {
+        stagedSeedDir = await stageSeedFilesToTempDir(payload.seedFiles);
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          ok: false,
+          canceled: false,
+          code: 'seed-stage-failed',
+          message: m.launcherErrors.seedStageFailed(detail),
+        };
+      }
+      if (stagedSeedDir !== null) {
+        assetsDir = stagedSeedDir;
+      }
+    }
+
     result = await runCreateSite({
       root,
       siteTemplate: payload.siteTemplate,
@@ -1583,7 +1573,7 @@ async function enterSessionFromLauncher(root: string): Promise<CreateSiteResult>
     showMainWindow();
     return { ok: true, projectRoot: root };
   }
-  if (booting) {
+  if (booting || restartingSession) {
     const m = getDesktopMessages(getActiveLocale());
     return {
       ok: false,
@@ -1591,6 +1581,9 @@ async function enterSessionFromLauncher(root: string): Promise<CreateSiteResult>
       code: 'editor-start-failed',
       message: m.launcherErrors.editorStartFailed(root, m.errors.bootAlreadyRunning),
     };
+  }
+  if (running !== null && !(await confirmSwitchIfWriteBusy())) {
+    return { ok: false, canceled: true };
   }
   booting = true;
   let started: StartedSession | null = null;
@@ -1694,7 +1687,8 @@ async function enterSessionFromLauncher(root: string): Promise<CreateSiteResult>
         win.destroy();
       }
     }
-    killProcessPair(prevRunning);
+    rendererImportBusy = false;
+    await gracefulStopProcessPair(prevRunning);
     createTray();
     void recordRecent(root).then(() => refreshTrayMenu());
     closeLauncher();
@@ -1792,20 +1786,43 @@ function watchForCrash(
   });
 }
 
-/** 杀当前两棵树并使它们的崩溃监听失效（重启与退出共用）。 */
+/** 杀当前两棵树并使它们的崩溃监听失效（退出兜底共用）。 */
 function stopRunning(): void {
   generation += 1;
+  rendererImportBusy = false;
   killProcessPair(running);
   running = null;
 }
 
+/** 温和停当前两棵树：先发温和退出信号并短暂等待，超时再强制 `killTree`（重启/切站共用）。 */
+async function stopRunningGracefully(): Promise<void> {
+  generation += 1;
+  rendererImportBusy = false;
+  const target = running;
+  running = null;
+  await gracefulStopProcessPair(target);
+}
+
 async function handleSecondInstance(argv: readonly string[]): Promise<void> {
   const project = argValue(argv, '--project');
-  if (project !== undefined && !booting) {
+  if (project !== undefined && !booting && !restartingSession) {
     const abs = resolve(project);
     if (await isProjectRootDir(abs)) {
-      state.projectRoot = abs;
-      await restartSession(abs);
+      if (
+        state.projectRoot !== null &&
+        isSameProjectRoot(state.projectRoot, abs) &&
+        running !== null
+      ) {
+        closeLauncher();
+        showMainWindow();
+        return;
+      }
+      const switched = await restartSession(abs);
+      if (switched) {
+        closeLauncher();
+        return;
+      }
+      showMainWindow();
       return;
     }
   }

@@ -15,6 +15,7 @@ export type AssetReferenceKindView =
   | 'single-work'
   | 'series-member'
   | 'series-cover'
+  | 'series-scene-note'
   | 'page-catalog'
   | 'page-block-binding'
   | 'watermark-logo';

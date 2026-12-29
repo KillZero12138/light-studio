@@ -129,6 +129,8 @@ type UpdateView =
 
 export interface SettingsPageProps {
   readonly onRestored?: () => void;
+  /** 回收站恢复/清理等素材集合变更后同步刷新全局快照（SSE 断开时 #/media 也能立即更新）。 */
+  readonly onAssetsChanged?: () => void;
   readonly restoreRevision?: number;
   readonly site: SiteView;
   readonly schemaVersion?: number;
@@ -2319,6 +2321,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   readOnly={readOnly}
                   onChanged={() => {
                     void refreshAssetsOnly();
+                    props.onAssetsChanged?.();
                   }}
                   {...(props.restoreRevision === undefined
                     ? {}

@@ -713,6 +713,7 @@ export interface StatePayload {
   readonly root: string;
   readonly project: ProjectView;
   readonly lock: LockSnapshotView | null;
+  readonly lockUnreadable?: boolean;
   readonly counts: CountsPayload;
   readonly works?: readonly WorkSummaryView[];
   readonly pages?: readonly PageSummaryView[];
@@ -1125,6 +1126,20 @@ export interface UploadCommitPayload {
   readonly sha256: string;
   readonly originalPath: string;
   readonly workId: string | null;
+  readonly duplicate?: boolean;
+}
+
+/** `GET /api/tasks/:taskId` 成功载荷（SSE 断线重连后的可选任务状态对账）。 */
+export interface TaskStatusPayload {
+  readonly taskId: string;
+  readonly kind?: string;
+  readonly status: 'queued' | 'running' | 'done' | 'failed';
+  readonly phase?: 'queued' | 'precheck' | 'write';
+  readonly done?: number;
+  readonly total?: number;
+  readonly ok?: boolean;
+  readonly errorKind?: string;
+  readonly buildId?: string | null;
 }
 
 /** `POST /api/publish/rollback` 请求。 */

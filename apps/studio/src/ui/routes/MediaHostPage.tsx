@@ -275,6 +275,7 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
       'single-work': '单图作品',
       'series-member': '组照成员',
       'series-cover': '组照封面',
+      'series-scene-note': '组照场景图注',
       'page-catalog': '页面目录',
       'page-block-binding': '页面板块',
       'watermark-logo': '水印徽标',
@@ -358,6 +359,7 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
       'single-work': '單圖作品',
       'series-member': '組照成員',
       'series-cover': '組照封面',
+      'series-scene-note': '組照場景圖註',
       'page-catalog': '頁面目錄',
       'page-block-binding': '頁面板塊',
       'watermark-logo': '浮水印徽標',
@@ -441,6 +443,7 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
       'single-work': 'Single work',
       'series-member': 'Series member',
       'series-cover': 'Series cover',
+      'series-scene-note': 'Series scene note',
       'page-catalog': 'Page catalog',
       'page-block-binding': 'Page block',
       'watermark-logo': 'Watermark logo',
@@ -524,6 +527,7 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
       'single-work': '単写真作品',
       'series-member': '組写真メンバー',
       'series-cover': '組写真カバー',
+      'series-scene-note': '組写真シーン注記',
       'page-catalog': 'ページ目録',
       'page-block-binding': 'ページブロック',
       'watermark-logo': '透かしロゴ',
@@ -2776,7 +2780,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                   <ul className="psb-ref-list" data-psb="media-raw-trash-refs">
                     {trashTarget.references.map((ref) => (
                       <li className="psb-ref-item" key={`${ref.kind}:${ref.id}`}>
-                        <span>{text.trashRefKinds[ref.kind]}</span>
+                        <span>{text.trashRefKinds[ref.kind] ?? ref.kind}</span>
                         <span className="num">{ref.id}</span>
                       </li>
                     ))}

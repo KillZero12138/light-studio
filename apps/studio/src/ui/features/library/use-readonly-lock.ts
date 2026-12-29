@@ -10,15 +10,23 @@ import { useCallback, useContext, useEffect, useState } from 'react';
 import { pickText, type Locale } from '../../app/messages.js';
 import type { StudioClient } from '../../data/client.js';
 import { StudioClientContext } from '../../data/context.js';
-import type { ApiFailure, LockSnapshotView } from '../../data/types.js';
+import type { ApiFailure, LockSnapshotView, StatePayload } from '../../data/types.js';
 
 export interface ReadOnlyLockState {
   readonly locked: boolean;
   readonly lock: LockSnapshotView | null;
+  readonly lockUnreadable?: boolean;
   readonly refreshLock: () => Promise<LockSnapshotView | null>;
 }
 
-/** 探测项目是否被其它进程锁定（`.lock` 存在即只读，写操作一律禁止）。 */
+function isCorruptLockState(state: StatePayload): boolean {
+  if (state.lockUnreadable === true) {
+    return true;
+  }
+  return (state.problems ?? []).some((problem) => problem.path === '.lock');
+}
+
+/** 探测项目是否被其它进程锁定（`.lock` 存在或损坏不可读即只读，写操作一律禁止）。 */
 export function useReadOnlyLock(
   clientOverride?: StudioClient | null,
   externalReadOnly = false,
@@ -26,6 +34,7 @@ export function useReadOnlyLock(
   const contextClient = useContext(StudioClientContext);
   const client = clientOverride === undefined ? contextClient : clientOverride;
   const [lock, setLock] = useState<LockSnapshotView | null>(null);
+  const [lockUnreadable, setLockUnreadable] = useState(false);
 
   const refreshLock = useCallback(async (): Promise<LockSnapshotView | null> => {
     if (client === null) {
@@ -33,10 +42,14 @@ export function useReadOnlyLock(
     }
     const result = await client.state();
     if (!result.ok) {
+      if (result.errorKind === 'locked' || result.errorKind === 'readonly') {
+        setLockUnreadable(true);
+      }
       return null;
     }
     const nextLock = result.value.lock ?? null;
     setLock(nextLock);
+    setLockUnreadable(isCorruptLockState(result.value));
     return nextLock;
   }, [client]);
 
@@ -45,19 +58,24 @@ export function useReadOnlyLock(
       return;
     }
     let cancelled = false;
-    void client.state().then((result) => {
-      if (cancelled || !result.ok) {
-        return;
-      }
-      setLock(result.value.lock ?? null);
-    });
-    const onStateChanged = (): void => {
+    const sync = (): void => {
       void client.state().then((result) => {
-        if (cancelled || !result.ok) {
+        if (cancelled) {
+          return;
+        }
+        if (!result.ok) {
+          if (result.errorKind === 'locked' || result.errorKind === 'readonly') {
+            setLockUnreadable(true);
+          }
           return;
         }
         setLock(result.value.lock ?? null);
+        setLockUnreadable(isCorruptLockState(result.value));
       });
+    };
+    sync();
+    const onStateChanged = (): void => {
+      sync();
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('psb:state-changed', onStateChanged);
@@ -70,7 +88,7 @@ export function useReadOnlyLock(
     };
   }, [client]);
 
-  const hasLocalLock = client !== null && lock !== null && !externalReadOnly;
+  const hasLocalLock = client !== null && (lock !== null || lockUnreadable) && !externalReadOnly;
   useEffect(() => {
     if (!hasLocalLock || typeof window === 'undefined') {
       return;
@@ -84,9 +102,11 @@ export function useReadOnlyLock(
   }, [hasLocalLock, refreshLock]);
 
   const effectiveLock = client === null ? null : lock;
+  const effectiveUnreadable = client === null ? false : lockUnreadable;
   return {
-    locked: externalReadOnly || effectiveLock !== null,
+    locked: externalReadOnly || effectiveLock !== null || effectiveUnreadable,
     lock: effectiveLock,
+    lockUnreadable: effectiveUnreadable,
     refreshLock,
   };
 }
