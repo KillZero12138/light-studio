@@ -284,8 +284,9 @@ it('keeps topic membership and published links consistent through lock, bad refe
   expect(
     await assignTopic(root, { ...selection, mode: 'works', ids: [workId] }, studioDeps),
   ).toMatchObject({
-    ok: true,
-    value: { workIds: [workId] },
+    ok: false,
+    errorKind: 'precondition',
+    precondition: { reason: 'not-found', path: 'content/works' },
   });
   expect(await publish(), out.at(-1) ?? err.at(-1)).toBe(0);
   expect(await readFile(street, 'utf8')).not.toContain('Topic sample');
