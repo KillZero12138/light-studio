@@ -616,6 +616,8 @@ export class ServerAuthManager {
   private cachedSessionsStamp: FileStamp | null = null;
   private cachedSessions: SessionsFileRecord = { version: 1, sessions: [] };
   private setupChain: Promise<void> = Promise.resolve();
+  private loginChain: Promise<void> = Promise.resolve();
+  private pendingLogins = 0;
 
   constructor(private readonly options: ServerAuthOptions) {
     this.studioDir = join(options.root, '.studio');
@@ -1014,53 +1016,98 @@ export class ServerAuthManager {
     }
 
     const ip = extractTrustedClientIp(req);
-    const nowMs = this.options.now().getTime();
-    const activeLockSec = this.currentLockRetryAfterSec(ip, nowMs);
-    if (activeLockSec !== undefined) {
-      return this.lockedResponse(activeLockSec);
+    const fastLockSec = this.currentLockRetryAfterSec(ip, this.options.now().getTime());
+    if (fastLockSec !== undefined) {
+      return this.lockedResponse(fastLockSec);
     }
 
-    const credential = await this.readAuthRecord();
-    if (credential === null) {
-      return {
-        status: 403,
-        envelope: {
-          ok: false,
-          errorKind: 'precondition',
-          precondition: { reason: 'auth-not-initialized' },
+    const MAX_PENDING_LOGINS = 64;
+    if (this.pendingLogins >= MAX_PENDING_LOGINS) {
+      return this.lockedResponse(5);
+    }
+
+    this.pendingLogins += 1;
+    let outcome: { readonly response: AuthActionResponse; readonly delayMs?: number };
+    try {
+      outcome = await this.runLoginSerialized(
+        async (): Promise<{
+          readonly response: AuthActionResponse;
+          readonly delayMs?: number;
+        }> => {
+          const nowMs = this.options.now().getTime();
+          const activeLockSec = this.currentLockRetryAfterSec(ip, nowMs);
+          if (activeLockSec !== undefined) {
+            return { response: this.lockedResponse(activeLockSec) };
+          }
+
+          const credential = await this.readAuthRecord();
+          if (credential === null) {
+            return {
+              response: {
+                status: 403,
+                envelope: {
+                  ok: false,
+                  errorKind: 'precondition',
+                  precondition: { reason: 'auth-not-initialized' },
+                },
+              },
+            };
+          }
+
+          const cookieSecurity = this.resolveCookieSecurity(req);
+          if (!cookieSecurity.ok) {
+            return { response: this.httpsRequiredResponse() };
+          }
+
+          if (!(await verifyScryptPasswordAsync(password, credential))) {
+            const { retryAfterSec, delayMs } = this.recordFailureAndGetDelay(ip, nowMs);
+            if (retryAfterSec !== undefined) {
+              return { response: this.lockedResponse(retryAfterSec), delayMs };
+            }
+            return {
+              response: {
+                status: 401,
+                envelope: {
+                  ok: false,
+                  errorKind: 'precondition',
+                  precondition: { reason: 'invalid-credentials' },
+                },
+              },
+              delayMs,
+            };
+          }
+
+          this.resetFailureBuckets(ip);
+          const cookieHeader = await this.runSetupSerialized(() =>
+            this.issueSessionCookie(credential, nowMs, cookieSecurity.secure),
+          );
+          return {
+            response: {
+              status: 200,
+              envelope: { ok: true, value: { authenticated: true } },
+              headers: { 'set-cookie': cookieHeader },
+            },
+          };
         },
-      };
+      );
+    } finally {
+      this.pendingLogins -= 1;
     }
 
-    const cookieSecurity = this.resolveCookieSecurity(req);
-    if (!cookieSecurity.ok) {
-      return this.httpsRequiredResponse();
+    // 退避等待移出串行队列，避免失败请求占住登录队列阻塞合法登录或快速 429 拦截。
+    if (outcome.delayMs !== undefined && outcome.delayMs > 0) {
+      await sleepMs(outcome.delayMs);
     }
+    return outcome.response;
+  }
 
-    if (!(await verifyScryptPasswordAsync(password, credential))) {
-      const retryAfterSec = await this.recordFailureAndBackoff(ip, nowMs);
-      if (retryAfterSec !== undefined) {
-        return this.lockedResponse(retryAfterSec);
-      }
-      return {
-        status: 401,
-        envelope: {
-          ok: false,
-          errorKind: 'precondition',
-          precondition: { reason: 'invalid-credentials' },
-        },
-      };
-    }
-
-    this.resetFailureBuckets(ip);
-    const cookieHeader = await this.runSetupSerialized(() =>
-      this.issueSessionCookie(credential, nowMs, cookieSecurity.secure),
+  private runLoginSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.loginChain.then(task, task);
+    this.loginChain = next.then(
+      () => undefined,
+      () => undefined,
     );
-    return {
-      status: 200,
-      envelope: { ok: true, value: { authenticated: true } },
-      headers: { 'set-cookie': cookieHeader },
-    };
+    return next;
   }
 
   async logout(req: IncomingMessage): Promise<AuthActionResponse> {
@@ -1485,14 +1532,6 @@ export class ServerAuthManager {
       delayMs = this.failDelaysMs[idx] ?? 0;
     }
     return { retryAfterSec: this.currentLockRetryAfterSec(ip, nowMs), delayMs };
-  }
-
-  private async recordFailureAndBackoff(ip: string, nowMs: number): Promise<number | undefined> {
-    const { retryAfterSec, delayMs } = this.recordFailureAndGetDelay(ip, nowMs);
-    if (delayMs > 0) {
-      await sleepMs(delayMs);
-    }
-    return retryAfterSec;
   }
 
   private resetFailureBuckets(ip: string): void {

@@ -46,6 +46,15 @@ export interface TaskDoneEvent {
   readonly ok: boolean;
   readonly artifacts?: readonly string[];
   readonly errorKind?: string;
+  readonly diagnostics?: readonly unknown[];
+  readonly reason?: string;
+  readonly stderrTail?: string;
+  readonly lock?: unknown;
+}
+
+export interface AssetsVariantsReadyEvent {
+  readonly type: 'assets.variants_ready';
+  readonly assetIds: readonly string[];
 }
 
 export interface PreviewReadyEvent {
@@ -101,6 +110,7 @@ export type StudioEvent =
   | TaskDoneEvent
   | PreviewReadyEvent
   | FileChangedEvent
+  | AssetsVariantsReadyEvent
   | SessionLockedEvent
   | SessionReleasedEvent
   | ProposalCreatedEvent
@@ -195,6 +205,25 @@ export interface UploadCommitPayload {
   readonly sha256: string;
   readonly originalPath: string;
   readonly workId: string | null;
+  readonly duplicate?: boolean;
+}
+
+/** `GET /api/tasks/:taskId` 成功载荷（SSE 断线重连后的任务状态对账）。 */
+export interface TaskStatusPayload {
+  readonly taskId: string;
+  readonly kind: string;
+  readonly status: 'queued' | 'running' | 'done' | 'failed';
+  readonly phase?: string;
+  readonly done?: number;
+  readonly total?: number;
+  readonly ok?: boolean;
+  readonly errorKind?: string;
+  readonly buildId?: string | null;
+  readonly artifacts?: readonly string[];
+  readonly diagnostics?: readonly unknown[];
+  readonly reason?: string;
+  readonly stderrTail?: string;
+  readonly lock?: unknown;
 }
 
 /** `POST /api/publish/rollback` 请求。 */

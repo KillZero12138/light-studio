@@ -28,6 +28,8 @@ import {
   readLockInfo,
   readProjectDocument,
   renameWithRetry,
+  rmWithRetry,
+  unlinkWithRetry,
   withProjectLock,
 } from '@psb/project-io';
 import { toLockSnapshot } from '@psb/skill-cli';
@@ -52,10 +54,15 @@ import {
   readJsonObject,
   streamChunkToPartFile,
   verifyChunkPartsComplete,
+  waitForStreamClose,
   writeJsonAtomic,
   type ChunkWriteOutcome,
 } from './chunk-store.js';
-import { scheduleVariantCompletion, type ImportedAsset } from './import.js';
+import {
+  scheduleVariantCompletion,
+  type ImportedAsset,
+  type VariantCompletionManager,
+} from './import.js';
 import {
   DEFAULT_PROJECT_GITATTRIBUTES,
   DEFAULT_PROJECT_GITIGNORE,
@@ -104,7 +111,7 @@ export interface BackupRestoreManagerOptions {
   readonly maxRestoreExtractedBytes?: number;
   readonly getAvailableDiskBytes?: (dir: string) => Promise<number>;
   readonly orphanMaxAgeMs?: number;
-  readonly onBeforeSwap?: () => void;
+  readonly onBeforeSwap?: () => void | Promise<void>;
   readonly onAfterSwap?: (root: string, restored: boolean) => void | Promise<void>;
 }
 
@@ -433,12 +440,41 @@ class TarStreamReader {
 
   async pipeExactToFile(n: number, outPath: string): Promise<void> {
     const out = createWriteStream(outPath);
-    const outError = new Promise<never>((_resolve, reject) => {
-      out.once('error', reject);
+    const errState: { outErr: Error | null; onOutErr: ((err: Error) => void) | null } = {
+      outErr: null,
+      onOutErr: null,
+    };
+    out.once('error', (err: unknown) => {
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      errState.outErr = normalized;
+      errState.onOutErr?.(normalized);
     });
+    const waitDrain = (): Promise<void> =>
+      new Promise<void>((resolveDrain, rejectDrain) => {
+        if (errState.outErr !== null) {
+          rejectDrain(errState.outErr);
+          return;
+        }
+        const handleDrain = (): void => {
+          errState.onOutErr = null;
+          resolveDrain();
+        };
+        errState.onOutErr = (err: Error) => {
+          out.off('drain', handleDrain);
+          rejectDrain(err);
+        };
+        out.once('drain', handleDrain);
+      });
+    const throwIfOutError = (): void => {
+      const err = errState.outErr;
+      if (err !== null) {
+        throw err;
+      }
+    };
     let remaining = n;
-    const writeBody = async (): Promise<void> => {
+    try {
       while (remaining > 0) {
+        throwIfOutError();
         if (this.bufferedLen === 0) {
           const ok = await this.pullMore();
           if (!ok) {
@@ -448,23 +484,28 @@ class TarStreamReader {
         const piece = this.consumeFromQueue(remaining);
         remaining -= piece.length;
         if (!out.write(piece)) {
-          await Promise.race([
-            new Promise<void>((resDrain) => {
-              out.once('drain', resDrain);
-            }),
-            outError,
-          ]);
+          await waitDrain();
         }
       }
+      throwIfOutError();
       await new Promise<void>((resolveEnd, rejectEnd) => {
-        out.once('error', rejectEnd);
-        out.end(() => resolveEnd());
+        if (errState.outErr !== null) {
+          rejectEnd(errState.outErr);
+          return;
+        }
+        errState.onOutErr = rejectEnd;
+        out.end(() => {
+          errState.onOutErr = null;
+          resolveEnd();
+        });
       });
-    };
-    try {
-      await Promise.race([writeBody(), outError]);
+      await waitForStreamClose(out);
+      throwIfOutError();
     } catch (error) {
-      out.destroy();
+      if (!out.closed) {
+        out.destroy();
+        await waitForStreamClose(out);
+      }
       throw error;
     }
   }
@@ -615,6 +656,7 @@ async function extractSafeTarGz(
   } finally {
     fileStream.destroy();
     gunzip.destroy();
+    await waitForStreamClose(fileStream);
   }
 
   return { restoredFiles };
@@ -782,12 +824,13 @@ export class BackupRestoreManager {
     }
 
     return this.runInitSerialized(async () => {
+      const nowMs = this.options.now().getTime();
       const baseDir = restoreUploadsDirPath(options.root);
       const active = await inspectActiveSessionDirs(
         baseDir,
         (dir) => this.readSessionMeta(dir),
         this.orphanMaxAgeMs,
-        this.options.now().getTime(),
+        nowMs,
       );
       if (active.count >= MAX_ACTIVE_RESTORE_SESSIONS) {
         return failureOf({
@@ -796,15 +839,44 @@ export class BackupRestoreManager {
         });
       }
 
-      await mkdir(options.root, { recursive: true });
+      const peerUploads = await inspectActiveSessionDirs(
+        join(options.root, '.studio', 'uploads'),
+        async (dir) => {
+          const raw = await readJsonObject(join(dir, 'meta.json'));
+          if (
+            raw === null ||
+            typeof raw['bytes'] !== 'number' ||
+            typeof raw['chunkSize'] !== 'number' ||
+            typeof raw['totalChunks'] !== 'number' ||
+            typeof raw['updatedAtMs'] !== 'number'
+          ) {
+            return null;
+          }
+          return {
+            bytes: raw['bytes'],
+            chunkSize: raw['chunkSize'],
+            totalChunks: raw['totalChunks'],
+            updatedAtMs: raw['updatedAtMs'],
+          };
+        },
+        this.orphanMaxAgeMs,
+        nowMs,
+      );
+
       let availableBytes: number;
       try {
+        await mkdir(options.root, { recursive: true });
         availableBytes = await this.getAvailableDiskBytes(options.root);
       } catch (error) {
         return ioFailure(error);
       }
       const minRequired = Math.max(bytes * 3, MIN_RESTORE_RESERVE_DISK_BYTES);
-      if (availableBytes - active.reservedBytes - bytes < minRequired) {
+      const reservedDisk =
+        active.diskReservedBytes +
+        active.orphanDiskBytes +
+        peerUploads.diskReservedBytes +
+        peerUploads.orphanDiskBytes;
+      if (availableBytes - reservedDisk - bytes < minRequired) {
         return failureOf({
           errorKind: 'precondition',
           precondition: { reason: 'insufficient-disk-space' },
@@ -812,9 +884,7 @@ export class BackupRestoreManager {
       }
 
       const restoreId = randomBytes(16).toString('hex');
-      const nowMs = this.options.now().getTime();
       const sessionDir = join(baseDir, restoreId);
-      await mkdir(sessionDir, { recursive: true });
       const meta: RestoreSessionMeta = {
         version: 1,
         status: 'uploading',
@@ -827,7 +897,13 @@ export class BackupRestoreManager {
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       };
-      await writeJsonAtomic(join(sessionDir, 'meta.json'), meta);
+      try {
+        await mkdir(sessionDir, { recursive: true });
+        await writeJsonAtomic(join(sessionDir, 'meta.json'), meta);
+      } catch (error) {
+        await rmWithRetry(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+        return ioFailure(error);
+      }
 
       return {
         ok: true,
@@ -877,6 +953,7 @@ export class BackupRestoreManager {
     readonly service: StudioService;
     readonly hub: EventHub;
     readonly mutex: ServerLifecycleMutex;
+    readonly variantCompletion?: VariantCompletionManager;
   }): Promise<ServiceResult<BackupRestoreCommitPayload>> {
     let confirmReplace = false;
     if (options.body !== undefined) {
@@ -922,16 +999,33 @@ export class BackupRestoreManager {
     }
 
     const sessionDir = join(restoreUploadsDirPath(options.root), options.restoreId);
-    const meta = await this.readSessionMeta(sessionDir);
-    if (meta === null) {
-      return failureOf({
-        errorKind: 'precondition',
-        precondition: { reason: 'restore-not-found' },
-      });
-    }
-
+    // 在首个 await 前同步占位，彻底消除并发 commitRestore TOCTOU 窗口（V-30）。
     this.committing.add(options.restoreId);
+    let sessionExists = false;
+    let preserveSessionForRetry = false;
+    let archivePath: string | null = null;
+    let stagedDir: string | null = null;
     try {
+      let meta: RestoreSessionMeta | null;
+      try {
+        meta = await this.readSessionMeta(sessionDir);
+      } catch (error) {
+        return ioFailure(error);
+      }
+      if (meta === null) {
+        return failureOf({
+          errorKind: 'precondition',
+          precondition: { reason: 'restore-not-found' },
+        });
+      }
+      sessionExists = true;
+      if (this.options.now().getTime() - meta.updatedAtMs > this.orphanMaxAgeMs) {
+        return failureOf({
+          errorKind: 'precondition',
+          precondition: { reason: 'restore-not-found' },
+        });
+      }
+
       const verifiedParts = await verifyChunkPartsComplete(
         sessionDir,
         meta,
@@ -941,8 +1035,13 @@ export class BackupRestoreManager {
         return verifiedParts;
       }
 
-      const archivePath = join(sessionDir, 'archive.tar.gz');
-      const actualSha = await assembleChunksAndHash(sessionDir, meta.totalChunks, archivePath);
+      archivePath = join(sessionDir, 'archive.tar.gz');
+      let actualSha: string;
+      try {
+        actualSha = await assembleChunksAndHash(sessionDir, meta.totalChunks, archivePath);
+      } catch (error) {
+        return ioFailure(error);
+      }
       if (meta.sha256 !== undefined && actualSha !== meta.sha256) {
         return failureOf({
           errorKind: 'precondition',
@@ -950,7 +1049,8 @@ export class BackupRestoreManager {
         });
       }
 
-      const stagedDir = join(sessionDir, 'staged');
+      stagedDir = join(sessionDir, 'staged');
+      await rmWithRetry(stagedDir, { recursive: true, force: true }).catch(() => undefined);
       let restoredFiles = 0;
       try {
         const extracted = await extractSafeTarGz(
@@ -965,6 +1065,10 @@ export class BackupRestoreManager {
             errorKind: 'precondition',
             precondition: { reason: error.reason },
           });
+        }
+        const errCode = (error as NodeJS.ErrnoException).code;
+        if (errCode !== undefined) {
+          return ioFailure(error);
         }
         return failureOf({
           errorKind: 'precondition',
@@ -993,19 +1097,25 @@ export class BackupRestoreManager {
 
       return await options.mutex.run(async () => {
         if (options.service.runningTaskKind !== null) {
+          preserveSessionForRetry = true;
           return failureOf({ errorKind: 'locked', lock: null, lockReadable: false });
         }
 
         const hasExisting = (await isProjectRoot(options.root)) || options.service.root !== null;
         if (hasExisting && !confirmReplace) {
+          preserveSessionForRetry = true;
           return failureOf({
             errorKind: 'precondition',
             precondition: { reason: 'confirm-replace-required' },
           });
         }
 
-        await mkdir(options.root, { recursive: true });
-        this.options.onBeforeSwap?.();
+        try {
+          await mkdir(options.root, { recursive: true });
+        } catch (error) {
+          return ioFailure(error);
+        }
+        await this.options.onBeforeSwap?.();
         let restoreSucceeded = false;
         try {
           // 恢复时旧 project.json 可能已损坏，直接用原子 .lock 互斥（staged v2 已严格校验），避免被旧版本门死锁。
@@ -1056,7 +1166,9 @@ export class BackupRestoreManager {
               ): Promise<ServiceResult<never>> => {
                 const failures = await rollbackSwap();
                 if (failures.length === 0) {
-                  await rm(prevDir, { recursive: true, force: true }).catch(() => undefined);
+                  await rmWithRetry(prevDir, { recursive: true, force: true }).catch(
+                    () => undefined,
+                  );
                   return originalError;
                 }
                 return ioFailure(
@@ -1076,14 +1188,14 @@ export class BackupRestoreManager {
                   movedToPrev.push(entry);
                 }
 
-                const stagedEntries = (await readdir(stagedDir)).filter(
+                const stagedEntries = (await readdir(stagedDir!)).filter(
                   (name) => name !== '.studio' && name !== '.lock',
                 );
                 stagedEntries.sort((a, b) =>
                   a === '.git' ? 1 : b === '.git' ? -1 : a.localeCompare(b, 'en'),
                 );
                 for (const entry of stagedEntries) {
-                  await renameWithRetry(join(stagedDir, entry), join(options.root, entry));
+                  await renameWithRetry(join(stagedDir!, entry), join(options.root, entry));
                   addedToRoot.add(entry);
                 }
 
@@ -1165,7 +1277,7 @@ export class BackupRestoreManager {
                 }
 
                 swapSucceeded = true;
-                await rm(prevDir, { recursive: true, force: true }).catch(() => undefined);
+                await rmWithRetry(prevDir, { recursive: true, force: true }).catch(() => undefined);
                 const restoredAt = options.service.kernelDeps.now().toISOString();
                 return {
                   ok: true,
@@ -1187,6 +1299,7 @@ export class BackupRestoreManager {
           );
 
           if (!locked.ok) {
+            preserveSessionForRetry = true;
             const lockRead = await readLockInfo(options.root).catch(() => null);
             return failureOf({
               errorKind: 'locked',
@@ -1205,7 +1318,7 @@ export class BackupRestoreManager {
           if (options.service.backgroundDerivation) {
             const assets = await readImportedAssetsForDerivation(options.root);
             if (assets.length > 0) {
-              scheduleVariantCompletion(options.root, assets);
+              scheduleVariantCompletion(options.root, assets, options.variantCompletion);
             }
           }
           options.service.bumpRevision();
@@ -1217,12 +1330,22 @@ export class BackupRestoreManager {
         }
       });
     } finally {
-      await rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+      if (preserveSessionForRetry) {
+        // 遇到 confirm-replace-required 或瞬时 locked 时保留 meta.json 与全部 .part 供直接重试 /commit（V-11）。
+        if (stagedDir !== null) {
+          await rmWithRetry(stagedDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+        if (archivePath !== null) {
+          await unlinkWithRetry(archivePath).catch(() => undefined);
+        }
+      } else if (sessionExists) {
+        await rmWithRetry(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+      }
       this.committing.delete(options.restoreId);
     }
   }
 
-  /** 清理超过 24 小时的孤儿备份恢复会话目录。 */
+  /** 清理超过 24 小时的孤儿备份恢复会话目录（跳过正在提交或正在写入分片的会话，P2-15）。 */
   async cleanupOrphans(root: string): Promise<number> {
     return cleanupExpiredSessionDirs(
       restoreUploadsDirPath(root),
@@ -1230,6 +1353,7 @@ export class BackupRestoreManager {
       (dir) => this.readSessionMeta(dir),
       this.orphanMaxAgeMs,
       this.options.now().getTime(),
+      this.activeChunkWrites,
     );
   }
 

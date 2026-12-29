@@ -12,11 +12,13 @@
  * 值，避免源文件在 stat 与复制之间变化时索引字节数失真。
  */
 
+import { randomBytes } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { copyFile, mkdir, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { sha256File } from '@psb/media';
+import { renameWithRetry, unlinkWithRetry } from '@psb/project-io';
 
 import { ioFailure, preconditionFailure } from './state.js';
 import type { StudioFailure } from './types.js';
@@ -56,12 +58,15 @@ export async function ensureOriginal(
   try {
     await mkdir(input.originalsDir, { recursive: true });
 
-    const existing = await statOrNull(target);
+    const existing = await lstatOrNull(target);
     if (existing !== null) {
       return await reuseExisting(target, existing, input.sha256, input.relPath);
     }
 
-    const temp = join(input.originalsDir, `.${input.sha256}.importing`);
+    const temp = join(
+      input.originalsDir,
+      `.${input.sha256}.${process.pid}.${randomBytes(4).toString('hex')}.importing`,
+    );
     try {
       await copyFileImpl(input.sourcePath, temp);
     } catch (error) {
@@ -82,20 +87,23 @@ export async function ensureOriginal(
     }
 
     try {
-      await rename(temp, target);
+      await renameWithRetry(temp, target);
     } catch (error) {
       await removeQuietly(temp);
       if (!isRenameCollision(error)) {
         throw error;
       }
-      const raced = await statOrNull(target);
+      const raced = await lstatOrNull(target);
       if (raced !== null) {
         return await reuseExisting(target, raced, input.sha256, input.relPath);
       }
       throw error;
     }
 
-    const landed = await stat(target);
+    const landed = await lstat(target);
+    if (landed.isSymbolicLink() || !landed.isFile()) {
+      return preconditionFailure('invalid-state', input.relPath);
+    }
     const landedHash = await sha256File(target);
     if (landedHash !== input.sha256) {
       return preconditionFailure('invalid-state', input.relPath);
@@ -112,7 +120,7 @@ async function reuseExisting(
   sha256: string,
   relPath: string,
 ): Promise<OriginalCopyResult> {
-  if (!info.isFile()) {
+  if (info.isSymbolicLink() || !info.isFile()) {
     return preconditionFailure('invalid-state', relPath);
   }
   const actual = await sha256File(target);
@@ -122,9 +130,9 @@ async function reuseExisting(
   return { ok: true, value: { path: target, bytes: info.size, created: false } };
 }
 
-async function statOrNull(target: string): Promise<Stats | null> {
+async function lstatOrNull(target: string): Promise<Stats | null> {
   try {
-    return await stat(target);
+    return await lstat(target);
   } catch (error) {
     if (isMissingEntry(error)) {
       return null;
@@ -145,8 +153,8 @@ function isRenameCollision(error: unknown): boolean {
 
 async function removeQuietly(path: string): Promise<void> {
   try {
-    await rm(path, { force: true });
+    await unlinkWithRetry(path);
   } catch {
-    // 临时文件清理失败不改变失败结论；下一次导入会覆盖同名临时文件。
+    // 临时文件清理失败不改变失败结论；下一次导入使用独立随机临时文件名。
   }
 }

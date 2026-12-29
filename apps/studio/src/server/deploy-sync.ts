@@ -89,6 +89,10 @@ export class DeployTaskRegistry {
   get(taskId: string): DeployTaskStatusRecord | null {
     return this.items.get(taskId) ?? null;
   }
+
+  delete(taskId: string): void {
+    this.items.delete(taskId);
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -307,6 +311,7 @@ export function startDeploySyncForStudio(
       : undefined;
 
   const taskId = options.newId();
+  registry.set({ taskId, kind: 'sync', status: 'running' });
   const accepted = runner.submitCustom(taskId, 'deploy-sync', async (report) => {
     try {
       const res = await executeDeploySync(
@@ -356,12 +361,12 @@ export function startDeploySyncForStudio(
   });
 
   if (!accepted) {
+    registry.delete(taskId);
     if (runner.runningKind === 'deploy-sync') {
       return preErr('deploy-sync-in-progress');
     }
     return failureOf({ errorKind: 'locked', lock: null, lockReadable: false });
   }
-  registry.set({ taskId, kind: 'sync', status: 'running' });
   return { ok: true, value: { taskId } };
 }
 
@@ -406,6 +411,7 @@ export function startDeployRollbackForStudio(
   }
 
   const taskId = options.newId();
+  registry.set({ taskId, kind: 'rollback', status: 'running' });
   const accepted = runner.submitCustom(taskId, 'deploy-sync', async (report) => {
     try {
       const res = await rollbackDeploySync(
@@ -456,12 +462,12 @@ export function startDeployRollbackForStudio(
   });
 
   if (!accepted) {
+    registry.delete(taskId);
     if (runner.runningKind === 'deploy-sync') {
       return preErr('deploy-sync-in-progress');
     }
     return failureOf({ errorKind: 'locked', lock: null, lockReadable: false });
   }
-  registry.set({ taskId, kind: 'rollback', status: 'running' });
   return { ok: true, value: { taskId } };
 }
 

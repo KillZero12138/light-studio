@@ -10,7 +10,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rm, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import {
@@ -23,20 +23,24 @@ import {
   ID_PATTERN,
   assetsIndexFilePath,
   findAssetReferences,
+  isPathWithinRoot,
   listTrashedAssets,
   moveAssetToTrash,
+  publicDirPath,
   purgeTrashedAsset,
   readProjectDocument,
   renameWithRetry,
   resolveSafeOriginalPath,
   restoreAssetFromTrash,
+  rmWithRetry,
   trashManifestPath,
   writeTextAtomic,
 } from '@psb/project-io';
-import { withWriteLock } from '@psb/skill-cli';
+import { withWriteLock, writePendingHistory } from '@psb/skill-cli';
 
 import { handleContentTrashRoutes } from './content-trash-routes.js';
 import { isRecord, notFound, sendEnvelope, sendTransportFailure, usageFailure } from './http.js';
+import { scheduleVariantCompletion } from './import.js';
 import type { AiRouteContext } from './routes-ai/types.js';
 import { failureOf, ioFailure, preconditionFailure } from './state.js';
 import type { StudioEnvelope, StudioFailure } from './types.js';
@@ -201,14 +205,14 @@ async function commitAssetTrashHistory(
   changedPaths: readonly string[],
   command: string,
   summary: string,
-): Promise<void> {
+): Promise<string | null> {
   if (changedPaths.length === 0 || !existsSync(join(root, '.git'))) {
-    return;
+    return null;
   }
   const tempDir = join(root, '.txn', 'studio-asset-trash');
   const uniquePaths = Array.from(new Set(changedPaths));
   try {
-    await gitCommitPathsIsolated(root, {
+    const committed = await gitCommitPathsIsolated(root, {
       message: formatCommitMessage({
         command,
         summary,
@@ -217,14 +221,80 @@ async function commitAssetTrashHistory(
       paths: uniquePaths,
       indexFile: join(tempDir, 'git-index'),
     });
+    return committed.commitId;
   } catch (error) {
-    if (error instanceof GitIsolatedCommitError) {
-      throw error;
+    if (
+      error instanceof GitIsolatedCommitError &&
+      error.headUpdated &&
+      error.indexRefreshFailed &&
+      error.commitId !== null
+    ) {
+      const targetPath = uniquePaths[0] ?? 'content/assets.json';
+      const indexBefore = error.indexBefore?.[targetPath];
+      await writePendingHistory(root, {
+        commitId: error.commitId,
+        path: targetPath,
+        ...(indexBefore === undefined ? {} : { indexBefore }),
+      }).catch(() => undefined);
     }
     throw error;
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+async function readAssetShaFromIndex(root: string, assetId: string): Promise<string | null> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(assetsIndexFilePath(root), 'utf8'));
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    for (const item of parsed) {
+      if (
+        typeof item === 'object' &&
+        item !== null &&
+        (item as Record<string, unknown>)['id'] === assetId &&
+        typeof (item as Record<string, unknown>)['sha256'] === 'string'
+      ) {
+        return (item as Record<string, unknown>)['sha256'] as string;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function cleanupUnsharedPublicVariants(root: string, sha256: string): Promise<void> {
+  if (!/^[0-9a-f]{64}$/u.test(sha256)) {
+    return;
+  }
+  try {
+    const parsed: unknown = JSON.parse(await readFile(assetsIndexFilePath(root), 'utf8'));
+    if (
+      Array.isArray(parsed) &&
+      parsed.some(
+        (item) =>
+          typeof item === 'object' &&
+          item !== null &&
+          (item as Record<string, unknown>)['sha256'] === sha256,
+      )
+    ) {
+      return;
+    }
+  } catch {
+    return;
+  }
+  const publicRoot = publicDirPath(root);
+  const derivedDir = join(publicRoot, sha256);
+  if (!isPathWithinRoot(publicRoot, derivedDir)) {
+    return;
+  }
+  const info = await lstat(derivedDir).catch(() => null);
+  if (info === null || info.isSymbolicLink() || !info.isDirectory()) {
+    return;
+  }
+  await rmWithRetry(derivedDir, { recursive: true, force: true }).catch(() => undefined);
 }
 
 function decodeIdOrNull(raw: string | undefined): string | null {
@@ -328,6 +398,7 @@ export async function handleAssetTrashRoutes(ctx: AiRouteContext): Promise<boole
             readFileSnapshot(assetsIndexFilePath(root)),
             readFileSnapshot(trashManifestPath(root)),
           ]);
+          const deletedSha = await readAssetShaFromIndex(root, id);
           const moved = await moveAssetToTrash(root, id, {
             deletedAt: ctx.deps.service.importDeps.now().toISOString(),
           });
@@ -383,6 +454,10 @@ export async function handleAssetTrashRoutes(ctx: AiRouteContext): Promise<boole
               };
             }
             return { ok: false, failure: ioFailure(error) };
+          }
+          if (deletedSha !== null) {
+            // 移入回收站成功后清理不再被任何活体素材共享的派生图目录，防止重导时残留旧档位/旧摘要污染（V-05）。
+            await cleanupUnsharedPublicVariants(root, deletedSha);
           }
           return { ok: true, value: moved.record };
         },
@@ -472,10 +547,12 @@ export async function handleAssetTrashRoutes(ctx: AiRouteContext): Promise<boole
         LockTrashResult<{
           readonly asset: {
             readonly id: string;
+            readonly sha256: string;
             readonly title: string;
             readonly originalPath: string;
           };
           readonly changedPaths: readonly string[];
+          readonly commit: string | null;
         }>
       >(
         root,
@@ -534,8 +611,9 @@ export async function handleAssetTrashRoutes(ctx: AiRouteContext): Promise<boole
                 };
             }
           }
+          let commit: string | null;
           try {
-            await commitAssetTrashHistory(
+            commit = await commitAssetTrashHistory(
               root,
               restored.changedPaths,
               'asset restore',
@@ -562,7 +640,7 @@ export async function handleAssetTrashRoutes(ctx: AiRouteContext): Promise<boole
           }
           return {
             ok: true,
-            value: { asset: restored.asset, changedPaths: restored.changedPaths },
+            value: { asset: restored.asset, changedPaths: restored.changedPaths, commit },
           };
         },
       );
@@ -577,6 +655,20 @@ export async function handleAssetTrashRoutes(ctx: AiRouteContext): Promise<boole
       }
       ctx.deps.service.bumpRevision();
       ctx.deps.service.importDeps.onFilesWritten(inner.value.changedPaths);
+      if (ctx.deps.service.backgroundDerivation) {
+        scheduleVariantCompletion(
+          root,
+          [
+            {
+              assetId: inner.value.asset.id,
+              sha256: inner.value.asset.sha256,
+              originalPath: inner.value.asset.originalPath,
+              workId: null,
+            },
+          ],
+          ctx.deps.variantCompletion,
+        );
+      }
       broadcastStateChanged(ctx, 'asset.restored', inner.value.asset.id, 'content/assets.json');
       sendEnvelope(ctx.res, inner);
     });

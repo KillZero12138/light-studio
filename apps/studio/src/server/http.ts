@@ -12,6 +12,44 @@ import type { StudioEnvelope, TransportFailure } from './types.js';
 /** 请求体上限：保存补丁是结构化小对象，1 MiB 绰绰有余。 */
 export const MAX_BODY_BYTES = 1024 * 1024;
 
+/** 拒收带体请求时允许丢弃的最大字节数（2 MiB）：防无上限耗流，又尽量避免 Windows TCP RST 截断错误响应。 */
+export const MAX_DISCARD_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 有界排空被拒请求的未读请求体。
+ *
+ * 返回 `true` 表示请求体已知不超过上限（或已读完），可安全排空；
+ * 返回 `false` 表示声明体长超过上限（已暂停读取，调用方应附 `Connection: close`）。
+ */
+export function discardRequestBodyBounded(
+  req: IncomingMessage,
+  maxBytes = MAX_DISCARD_BYTES,
+): boolean {
+  if (req.complete || req.readableEnded || req.destroyed) {
+    return true;
+  }
+  const rawContentLength = req.headers['content-length'];
+  const declared =
+    typeof rawContentLength === 'string' && /^\d+$/u.test(rawContentLength.trim())
+      ? Number.parseInt(rawContentLength.trim(), 10)
+      : NaN;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    req.pause();
+    return false;
+  }
+  let discarded = 0;
+  const onDiscardData = (chunk: Buffer): void => {
+    discarded += chunk.length;
+    if (discarded > maxBytes) {
+      req.off('data', onDiscardData);
+      req.pause();
+    }
+  };
+  req.on('data', onDiscardData);
+  req.resume();
+  return true;
+}
+
 export type JsonBodyResult =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly reason: 'too-large' | 'not-json' };
@@ -31,30 +69,10 @@ export function readJsonBody(req: IncomingMessage): Promise<JsonBodyResult> {
       resolvePromise(result);
     };
 
-    let discarded = 0;
-    const MAX_DISCARD_BYTES = MAX_BODY_BYTES * 2;
-    const onDiscardData = (chunk: Buffer): void => {
-      discarded += chunk.length;
-      if (discarded > MAX_DISCARD_BYTES) {
-        req.off('data', onDiscardData);
-        req.pause();
-      }
-    };
     const abortOversized = (): void => {
       chunks.length = 0;
       req.off('data', onData);
-      const rawContentLength = req.headers['content-length'];
-      const declared =
-        typeof rawContentLength === 'string' && /^\d+$/u.test(rawContentLength.trim())
-          ? Number.parseInt(rawContentLength.trim(), 10)
-          : NaN;
-      if (Number.isFinite(declared) && declared > MAX_DISCARD_BYTES) {
-        req.pause();
-      } else {
-        // 仅零分配丢弃有界字节（<= 2 MiB），避免 Windows TCP 在未读完缓冲时发 RST 打断 413 响应。
-        req.on('data', onDiscardData);
-        req.resume();
-      }
+      discardRequestBodyBounded(req, MAX_DISCARD_BYTES);
       finish({ ok: false, reason: 'too-large' });
     };
 
@@ -146,8 +164,19 @@ export function sendEnvelopeWithHeaders(
   writeJson(res, status, envelope, headers);
 }
 
-export function sendTransportFailure(res: ServerResponse, failure: TransportFailure): void {
-  writeJson(res, failure.status, failure.body, failure.headers);
+export function sendTransportFailure(
+  res: ServerResponse,
+  failure: TransportFailure,
+  req?: IncomingMessage,
+): void {
+  let headers = failure.headers;
+  if (req !== undefined && !req.complete && (req.method === 'POST' || req.method === 'PUT')) {
+    const drained = discardRequestBodyBounded(req, MAX_DISCARD_BYTES);
+    if (!drained || failure.status === 401 || failure.status === 403 || failure.status === 429) {
+      headers = { ...(headers ?? {}), connection: 'close' };
+    }
+  }
+  writeJson(res, failure.status, failure.body, headers);
 }
 
 /** 路由未命中/方法不对（404）的统一响应体。 */

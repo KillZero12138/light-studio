@@ -76,6 +76,7 @@ import {
   systemDeps,
   toLockSnapshot,
   withWriteLock,
+  writePendingHistory,
   validateBlockPageDraft,
   type CommandContext,
   type EnvelopeConclusionSummary,
@@ -539,6 +540,7 @@ export class StudioService {
         root: string;
         project: unknown;
         lock: unknown;
+        lockUnreadable: boolean;
         counts: ProjectCounts;
         problems: readonly StateProblem[];
       } & StateSummaries
@@ -552,13 +554,15 @@ export class StudioService {
     if (!loaded.ok) {
       return loaded;
     }
+    const lockStatus = await this.lockState(root);
     return {
       ok: true,
       value: {
         ...layersPayload(loaded.value.layers, root),
         ...summariesPayload(loaded.value.layers),
         problems: loaded.value.issues,
-        lock: await this.lockSnapshot(root),
+        lock: lockStatus.lock,
+        lockUnreadable: lockStatus.lockUnreadable,
       },
     };
   }
@@ -732,6 +736,14 @@ export class StudioService {
     if (root === null) {
       return preconditionFailure('not-a-project');
     }
+    if (this.rollbackInFlight) {
+      return failureOf({ errorKind: 'locked', lock: null, lockReadable: false });
+    }
+    // 等待在途保存完成再读盘计算进度分母，避免与并发 save 竞态（P2-17）。
+    await this.saveQueue;
+    if (this.rollbackInFlight) {
+      return failureOf({ errorKind: 'locked', lock: null, lockReadable: false });
+    }
     // 进度 `total` 用声明语言数（v1/v2 兼容读取，见 readDeclaredLocaleTotal）；
     // 项目此刻读不出来就给 0——任务内的失败会原样上报。
     const total = await this.readDeclaredLocaleTotal(root);
@@ -747,6 +759,7 @@ export class StudioService {
     this.activeBuildPromise = buildDone;
     const accepted = this.options.runner.submit(taskId, total, 'build', async () => {
       try {
+        await this.saveQueue;
         const outcome = await runBuild(this.commandContext(), {
           global: { root, waitSeconds: 0, noCommit: true, quiet: true },
           build: { locales: [], preview: true, allowPartial },
@@ -760,7 +773,7 @@ export class StudioService {
             artifacts: value.artifacts.map((artifact) => artifact.dir),
           };
         }
-        return { ok: false, errorKind: outcome.failure?.errorKind ?? 'internal' };
+        return buildTaskFailure(outcome.failure, false);
       } finally {
         if (this.activeBuildPromise === buildDone) {
           this.activeBuildPromise = null;
@@ -792,6 +805,19 @@ export class StudioService {
     if (root === null) {
       return preconditionFailure('not-a-project');
     }
+    if (this.rollbackInFlight) {
+      return failureOf({
+        errorKind: 'precondition',
+        precondition: { reason: 'publish-in-progress' },
+      });
+    }
+    await this.saveQueue;
+    if (this.rollbackInFlight) {
+      return failureOf({
+        errorKind: 'precondition',
+        precondition: { reason: 'publish-in-progress' },
+      });
+    }
     const total = await this.readDeclaredLocaleTotal(root);
     const taskId = this.options.newId();
     // 先提交再分流：忙/闲的判定与提交之间没有 await，第二个请求拿到的分支由
@@ -802,34 +828,52 @@ export class StudioService {
         precondition: { reason: 'publish-in-progress' },
       });
     }
+    let resolvePublish: (() => void) | undefined;
+    const publishDone = new Promise<void>((resolve) => {
+      resolvePublish = resolve;
+    });
+    const previousBuildPromise = this.activeBuildPromise;
+    this.activeBuildPromise = publishDone;
     const accepted = this.options.runner.submit(taskId, total, 'publish', async () => {
-      const outcome = await runPublish(this.commandContext(), {
-        global: { root, waitSeconds: 0, noCommit: true, quiet: true },
-        publish: { locales: [], excludes: [] },
-      });
-      const value = outcome.value;
-      if (isPublishValue(value)) {
-        if (this.options.onPublished !== undefined) {
-          const synced = await this.options.onPublished({
-            root,
-            publishId: value.publishId,
-            locales: value.locales,
-          });
-          if (!synced.ok) {
-            return { ok: false, errorKind: synced.errorKind, publish: true };
+      try {
+        await this.saveQueue;
+        const outcome = await runPublish(this.commandContext(), {
+          global: { root, waitSeconds: 0, noCommit: true, quiet: true },
+          publish: { locales: [], excludes: [] },
+        });
+        const value = outcome.value;
+        if (isPublishValue(value)) {
+          if (this.options.onPublished !== undefined) {
+            const synced = await this.options.onPublished({
+              root,
+              publishId: value.publishId,
+              locales: value.locales,
+            });
+            if (!synced.ok) {
+              return { ok: false, errorKind: synced.errorKind, publish: true };
+            }
           }
+          return {
+            ok: true,
+            publish: true,
+            buildId: value.buildId,
+            locales: value.locales,
+            artifacts: value.artifacts.map((artifact) => artifact.dir),
+          };
         }
-        return {
-          ok: true,
-          publish: true,
-          buildId: value.buildId,
-          locales: value.locales,
-          artifacts: value.artifacts.map((artifact) => artifact.dir),
-        };
+        return buildTaskFailure(outcome.failure, true);
+      } finally {
+        if (this.activeBuildPromise === publishDone) {
+          this.activeBuildPromise = null;
+        }
+        resolvePublish?.();
       }
-      return { ok: false, errorKind: outcome.failure?.errorKind ?? 'internal', publish: true };
     });
     if (!accepted) {
+      if (this.activeBuildPromise === publishDone) {
+        this.activeBuildPromise = previousBuildPromise;
+      }
+      resolvePublish?.();
       // 发布已在跑：同一时刻最多一个发布任务（「当前状态不接受第二次发布」→ precondition）。
       // 占着执行槽的是构建时回 locked（另一个任务占槽，与 build 同款）。
       if (this.options.runner.runningKind === 'publish') {
@@ -877,16 +921,21 @@ export class StudioService {
     );
   }
 
-  /** 锁快照只读：读不出来就是 `null`，不伪造 pid/host（ADR-0019 / D-098）。 */
-  private async lockSnapshot(root: string): Promise<unknown> {
+  /** 锁快照只读：读不出来时显式标记 `lockUnreadable: true` 而不伪造 pid/host（ADR-0019 / V-29）。 */
+  private async lockState(
+    root: string,
+  ): Promise<{ readonly lock: unknown; readonly lockUnreadable: boolean }> {
     const read = await readLockInfo(root);
-    if (!read.ok || read.value === null) {
-      return null;
+    if (!read.ok) {
+      return { lock: null, lockUnreadable: true };
+    }
+    if (read.value === null) {
+      return { lock: null, lockUnreadable: false };
     }
     if (this.isOwnTransientSaveLock(read.value)) {
-      return null;
+      return { lock: null, lockUnreadable: false };
     }
-    return toLockSnapshot(read.value);
+    return { lock: toLockSnapshot(read.value), lockUnreadable: false };
   }
 
   private async applyPatch(root: string, input: SaveInput): Promise<ServiceResult<SaveValue>> {
@@ -1306,6 +1355,14 @@ export class StudioService {
         patch: patchFields,
         merged,
       });
+      // 更新组照成员时自动剔除已移除成员在 sceneNotes / sceneNotesLocalized 中的残留键（V-20）。
+      if (
+        'members' in patchFields &&
+        merged['kind'] === 'series' &&
+        Array.isArray(merged['members'])
+      ) {
+        pruneOrphanSeriesSceneNotes(merged);
+      }
     }
     const parsed =
       kind === 'work'
@@ -1665,6 +1722,7 @@ export class StudioService {
               ? content.value.assets.map((item) => (item.id === nextAsset.id ? nextAsset : item))
               : [nextAsset];
           const allWorks = content !== null ? content.value.works : [];
+          this.options.onFilesWritten([`assets/public/${nextAsset.sha256}`]);
           await renderSingleAssetPublicVariants(
             root,
             doc.value.value,
@@ -1678,6 +1736,7 @@ export class StudioService {
 
     const previousAssetsText = await readFile(file, 'utf8').catch(() => null);
     list[index] = nextAsset;
+    this.options.onFilesWritten([relativePath]);
     await writeTextAtomic(file, canonicalJson(list));
     if (existsSync(join(root, '.git'))) {
       const tempDir = join(root, '.txn', 'studio-asset-save');
@@ -1699,6 +1758,19 @@ export class StudioService {
           // 空仓库（尚无首个提交）或无效 .git 占位跳过历史提交，不阻断首次保存
         } else {
           const headUpdated = error instanceof GitIsolatedCommitError ? error.headUpdated : false;
+          if (
+            error instanceof GitIsolatedCommitError &&
+            error.headUpdated &&
+            error.indexRefreshFailed &&
+            error.commitId !== null
+          ) {
+            const indexBefore = error.indexBefore?.[relativePath];
+            await writePendingHistory(root, {
+              commitId: error.commitId,
+              path: relativePath,
+              ...(indexBefore === undefined ? {} : { indexBefore }),
+            }).catch(() => undefined);
+          }
           if (!headUpdated && previousAssetsText !== null) {
             await writeTextAtomic(file, previousAssetsText).catch(() => undefined);
           }
@@ -2370,6 +2442,75 @@ function syncPrimaryWithLocalized(options: {
       delete merged[localizedKey];
     } else {
       merged[localizedKey] = nextLocalized;
+    }
+  }
+}
+
+function buildTaskFailure(
+  failure: Failure | undefined,
+  publish: boolean,
+): {
+  readonly ok: false;
+  readonly errorKind: string;
+  readonly publish?: boolean;
+  readonly diagnostics?: readonly unknown[];
+  readonly reason?: string;
+  readonly stderrTail?: string;
+  readonly lock?: unknown;
+} {
+  const errorKind = failure?.errorKind ?? 'internal';
+  const rec = failure as unknown as Record<string, unknown> | undefined;
+  const diagnostics = Array.isArray(rec?.['diagnostics'])
+    ? (rec['diagnostics'] as readonly unknown[])
+    : undefined;
+  const precondition = isPlainRecord(rec?.['precondition']) ? rec['precondition'] : undefined;
+  const params = isPlainRecord(rec?.['params']) ? rec['params'] : undefined;
+  const reason =
+    typeof precondition?.['reason'] === 'string'
+      ? precondition['reason']
+      : typeof params?.['reason'] === 'string'
+        ? params['reason']
+        : undefined;
+  const stderrTail = typeof params?.['stderrTail'] === 'string' ? params['stderrTail'] : undefined;
+  const lock = rec !== undefined && 'lock' in rec ? rec['lock'] : undefined;
+  return {
+    ok: false,
+    errorKind,
+    ...(publish ? { publish: true } : {}),
+    ...(diagnostics === undefined ? {} : { diagnostics }),
+    ...(reason === undefined ? {} : { reason }),
+    ...(stderrTail === undefined ? {} : { stderrTail }),
+    ...(lock === undefined ? {} : { lock }),
+  };
+}
+
+/** 清理组照中已不在 `members` 列表里的残留 `sceneNotes` 与 `sceneNotesLocalized` 键（V-20）。 */
+function pruneOrphanSeriesSceneNotes(merged: Record<string, unknown>): void {
+  const members = merged['members'];
+  if (!Array.isArray(members)) {
+    return;
+  }
+  const memberSet = new Set(members.filter((item): item is string => typeof item === 'string'));
+  if (isPlainRecord(merged['sceneNotes'])) {
+    const nextNotes: Record<string, unknown> = {};
+    for (const [assetId, note] of Object.entries(merged['sceneNotes'])) {
+      if (memberSet.has(assetId)) {
+        nextNotes[assetId] = note;
+      }
+    }
+    merged['sceneNotes'] = nextNotes;
+  }
+  if (isPlainRecord(merged['sceneNotesLocalized'])) {
+    const nextLocalized: Record<string, unknown> = {};
+    for (const [assetId, locMap] of Object.entries(merged['sceneNotesLocalized'])) {
+      if (memberSet.has(assetId)) {
+        nextLocalized[assetId] = locMap;
+      }
+    }
+    if (Object.keys(nextLocalized).length === 0) {
+      delete merged['sceneNotesLocalized'];
+    } else {
+      merged['sceneNotesLocalized'] = nextLocalized;
     }
   }
 }

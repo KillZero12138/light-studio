@@ -109,6 +109,14 @@ export function checkAuth(headers: IncomingHttpHeaders, token: string): Transpor
   return null;
 }
 
+function parseMediaType(contentType: string | undefined): string | null {
+  if (typeof contentType !== 'string') {
+    return null;
+  }
+  const primary = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return primary.length > 0 ? primary : null;
+}
+
 /**
  * 写操作只接受 POST + `Content-Type: application/json`（studio-http.md §1）。
  *
@@ -129,10 +137,7 @@ export function isJsonWriteRequest(
     };
   }
   const contentType = headers['content-type'];
-  if (
-    typeof contentType !== 'string' ||
-    !contentType.toLowerCase().startsWith('application/json')
-  ) {
+  if (parseMediaType(contentType) !== 'application/json') {
     return {
       status: 404,
       body: {
@@ -171,10 +176,7 @@ export function checkBinaryChunkCsrf(
     };
   }
   const contentType = headers['content-type'];
-  if (
-    typeof contentType !== 'string' ||
-    !contentType.toLowerCase().startsWith('application/octet-stream')
-  ) {
+  if (parseMediaType(contentType) !== 'application/octet-stream') {
     return {
       status: 404,
       body: {

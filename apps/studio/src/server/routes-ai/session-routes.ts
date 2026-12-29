@@ -34,7 +34,15 @@ import {
 } from '@psb/project-io';
 import { toLockSnapshot } from '@psb/skill-cli';
 
-import { isRecord, notFound, sendEnvelope, sendTransportFailure, usageFailure } from '../http.js';
+import {
+  discardRequestBodyBounded,
+  isRecord,
+  MAX_DISCARD_BYTES,
+  notFound,
+  sendEnvelope,
+  sendTransportFailure,
+  usageFailure,
+} from '../http.js';
 import { getRemoteMcpSessionStore } from '../mcp-sessions.js';
 import type { AiRouteContext } from './types.js';
 
@@ -567,15 +575,25 @@ export async function handleSessionRoutes(ctx: AiRouteContext): Promise<boolean>
     if ((ctx.method === 'POST' || ctx.method === 'PUT') && !isExcludedFrom423Guard(ctx.pathname)) {
       const lockRead = await readLockInfo(ctx.deps.service.root);
       if (lockRead.ok && lockRead.value !== null && lockRead.value.mode === 'session') {
-        ctx.sendJson(
-          {
+        const drained = discardRequestBodyBounded(ctx.req, MAX_DISCARD_BYTES);
+        const bytes = Buffer.from(
+          JSON.stringify({
             ok: false,
             errorKind: 'locked',
             lock: toLockSnapshot(lockRead.value),
             lockReadable: true,
-          },
-          423,
+          }),
+          'utf8',
         );
+        if (!ctx.res.writableEnded) {
+          ctx.res.writeHead(423, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': bytes.length,
+            'cache-control': 'no-store',
+            ...(!drained || !ctx.req.complete ? { connection: 'close' } : {}),
+          });
+          ctx.res.end(bytes);
+        }
         return true;
       }
     }

@@ -11,12 +11,13 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, stat } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 
 import {
+  MEDIA_ERROR_CODES,
   MediaError,
   RAW_IMAGE_FORMATS,
   VARIANT_ENCODER_VERSION,
@@ -25,6 +26,7 @@ import {
   type ImageMeta,
   type VariantPlan,
 } from '@psb/media';
+import { isPathWithinRoot, rmWithRetry, unlinkWithRetry } from '@psb/project-io';
 
 import {
   DEFAULT_ORPHAN_MAX_AGE_MS,
@@ -42,17 +44,21 @@ import {
   verifyChunkPartsComplete,
   writeJsonAtomic,
   type ChunkWriteOutcome,
+  type InspectedSessionDirs,
 } from './chunk-store.js';
 import {
+  DERIVE_POOL,
   applyImport,
   findVerifiedIndexedAssetBySha,
+  getFailureMediaErrorCode,
   scheduleVariantCompletion,
   titleFromFileName,
   type ImportApplyValue,
   type ImportDeps,
   type ImportResult,
+  type VariantCompletionManager,
 } from './import.js';
-import { failureOf, ioFailure, usageFailureOf } from './state.js';
+import { failureOf, ioFailure, preconditionFailure, usageFailureOf } from './state.js';
 import type { TransportFailure, UploadCommitPayload, UploadInitPayload } from './types.js';
 
 export const DEFAULT_MAX_UPLOAD_FILE_BYTES = 104_857_600; // 100 MiB
@@ -60,6 +66,7 @@ export const UPLOAD_CHUNK_SIZE = 4_194_304; // 4 MiB
 export const UPLOAD_MAX_CONCURRENCY = 3;
 export const MIN_FREE_DISK_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const MAX_ACTIVE_UPLOAD_SESSIONS = 100;
+const DEFAULT_COMMIT_LOCK_WAIT_SECONDS = 3;
 export { DEFAULT_ORPHAN_MAX_AGE_MS };
 
 const ALLOWED_EXT_MIME = new Map<string, string>([
@@ -108,17 +115,46 @@ const FORMAT_MIME: Readonly<Record<ImageMeta['format'], string>> = {
 
 const VERIFY_DECODE_WIDTH = 128;
 
+const INPUT_LOADER_CAUSE_RE =
+  /pngload|libpng|idat|crc|jpegload|webpload|tiffload|heifload|bad seek|premature end|corrupt|truncated|decompression/iu;
+
+function isMediaDecodeErrorCode(code: unknown): boolean {
+  return code === MEDIA_ERROR_CODES.decodeFailed || code === MEDIA_ERROR_CODES.unsupportedFormat;
+}
+
+function isCorruptImageMediaError(error: MediaError): boolean {
+  if (isMediaDecodeErrorCode(error.code)) {
+    return true;
+  }
+  if (error.code !== MEDIA_ERROR_CODES.encodeFailed) {
+    return false;
+  }
+  const cause = (error as { readonly cause?: unknown }).cause;
+  if (
+    typeof cause === 'object' &&
+    cause !== null &&
+    typeof (cause as { code?: unknown }).code === 'string'
+  ) {
+    return false;
+  }
+  const causeMsg = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '';
+  return INPUT_LOADER_CAUSE_RE.test(causeMsg);
+}
+
 function isMediaDecodeFailure(failure: ImportResult<unknown>): boolean {
   if (failure.ok || failure.errorKind !== 'env') {
     return false;
+  }
+  const structuredCode = getFailureMediaErrorCode(failure);
+  if (structuredCode !== undefined) {
+    return isMediaDecodeErrorCode(structuredCode);
   }
   const detail = failure.params?.['stderrTail'];
   if (typeof detail !== 'string') {
     return false;
   }
-  return /无法解码图片|不支持的图片格式|派生图失败|unsupported image format|corrupt|hevc|libheif|libde255/iu.test(
-    detail,
-  );
+  // 兜底兼容非结构化解码文案，但绝不把编码/磁盘 I/O 的“派生图失败”误判成 invalid-image（V-10）。
+  return /无法解码图片|不支持的图片格式|unsupported image format/iu.test(detail);
 }
 
 interface UploadSessionMeta {
@@ -142,12 +178,47 @@ export interface UploadManagerOptions {
   readonly maxStorageBytes?: number;
   readonly getAvailableDiskBytes?: (dir: string) => Promise<number>;
   readonly orphanMaxAgeMs?: number;
+  readonly commitLockWaitSeconds?: number;
 }
 
 export type { ChunkWriteOutcome };
 
 function uploadsDirPath(root: string): string {
   return join(root, '.studio', 'uploads');
+}
+
+function restoreUploadsDirPath(root: string): string {
+  return join(root, '.studio', 'restore-uploads');
+}
+
+async function inspectPeerRestoreReservations(
+  root: string,
+  orphanMaxAgeMs: number,
+  nowMs: number,
+): Promise<InspectedSessionDirs> {
+  return inspectActiveSessionDirs(
+    restoreUploadsDirPath(root),
+    async (sessionDir) => {
+      const raw = await readJsonObject(join(sessionDir, 'meta.json'));
+      if (
+        raw === null ||
+        typeof raw['bytes'] !== 'number' ||
+        typeof raw['chunkSize'] !== 'number' ||
+        typeof raw['totalChunks'] !== 'number' ||
+        typeof raw['updatedAtMs'] !== 'number'
+      ) {
+        return null;
+      }
+      return {
+        bytes: raw['bytes'],
+        chunkSize: raw['chunkSize'],
+        totalChunks: raw['totalChunks'],
+        updatedAtMs: raw['updatedAtMs'],
+      };
+    },
+    orphanMaxAgeMs,
+    nowMs,
+  );
 }
 
 async function computeProjectUsedBytes(root: string): Promise<number> {
@@ -161,8 +232,8 @@ async function computeProjectUsedBytes(root: string): Promise<number> {
     }
     for (const entry of entries) {
       const rel = relPrefix === '' ? entry.name : `${relPrefix}/${entry.name}`;
-      if (rel === '.studio/uploads') {
-        continue; // 临时上传会话由 reservedBytes 单独计算，不重复计入。
+      if (rel === '.studio/uploads' || rel === '.studio/restore-uploads') {
+        continue; // 临时上传与恢复会话由 reservedBytes + orphanDiskBytes 统一计算，不重复计入。
       }
       const full = join(dir, entry.name);
       if (entry.isSymbolicLink()) {
@@ -207,8 +278,10 @@ export class UploadManager {
   private readonly maxStorageBytes: number | undefined;
   private readonly getAvailableDiskBytes: (dir: string) => Promise<number>;
   private readonly orphanMaxAgeMs: number;
+  private readonly commitLockWaitSeconds: number;
   private readonly committing = new Set<string>();
   private initChain: Promise<void> = Promise.resolve();
+  private commitChain: Promise<void> = Promise.resolve();
   private readonly activeChunkWrites = new Map<string, number>();
 
   constructor(private readonly options: UploadManagerOptions) {
@@ -216,6 +289,7 @@ export class UploadManager {
     this.maxStorageBytes = options.maxStorageBytes;
     this.getAvailableDiskBytes = options.getAvailableDiskBytes ?? defaultAvailableDiskBytes;
     this.orphanMaxAgeMs = options.orphanMaxAgeMs ?? DEFAULT_ORPHAN_MAX_AGE_MS;
+    this.commitLockWaitSeconds = options.commitLockWaitSeconds ?? DEFAULT_COMMIT_LOCK_WAIT_SECONDS;
   }
 
   async initUpload(root: string, body: unknown): Promise<ImportResult<UploadInitPayload>> {
@@ -303,7 +377,8 @@ export class UploadManager {
     }
 
     return this.runInitSerialized(async () => {
-      const active = await this.inspectActiveSessions(root);
+      const nowMs = this.options.now().getTime();
+      const active = await this.inspectActiveSessions(root, nowMs);
       if (active.count >= MAX_ACTIVE_UPLOAD_SESSIONS) {
         return failureOf({
           errorKind: 'precondition',
@@ -311,9 +386,17 @@ export class UploadManager {
         });
       }
 
+      const peerRestores = await inspectPeerRestoreReservations(root, this.orphanMaxAgeMs, nowMs);
+
       if (this.maxStorageBytes !== undefined) {
         const usedBytes = await computeProjectUsedBytes(root);
-        if (usedBytes + active.reservedBytes + bytes > this.maxStorageBytes) {
+        const totalPendingStorage =
+          usedBytes +
+          active.reservedBytes +
+          active.orphanDiskBytes +
+          peerRestores.reservedBytes +
+          peerRestores.orphanDiskBytes;
+        if (totalPendingStorage + bytes > this.maxStorageBytes) {
           return failureOf({
             errorKind: 'precondition',
             precondition: { reason: 'storage-quota-exceeded' },
@@ -327,7 +410,14 @@ export class UploadManager {
       } catch (error) {
         return ioFailure(error);
       }
-      if (availableBytes - active.reservedBytes - bytes < MIN_FREE_DISK_BYTES) {
+      // 合并峰值占 3× 体积（分片 1× + 拼接临时文件 1× + 落盘原件 1×），并纳入过期未清理目录与恢复会话占用（P2-15）。
+      const totalDiskReserved =
+        active.diskReservedBytes +
+        active.orphanDiskBytes +
+        peerRestores.diskReservedBytes +
+        peerRestores.orphanDiskBytes +
+        bytes * 3;
+      if (availableBytes - totalDiskReserved < MIN_FREE_DISK_BYTES) {
         return failureOf({
           errorKind: 'precondition',
           precondition: { reason: 'insufficient-disk-space' },
@@ -335,9 +425,7 @@ export class UploadManager {
       }
 
       const uploadId = randomBytes(16).toString('hex');
-      const nowMs = this.options.now().getTime();
       const sessionDir = join(uploadsDirPath(root), uploadId);
-      await mkdir(sessionDir, { recursive: true });
       const meta: UploadSessionMeta = {
         version: 1,
         status: 'uploading',
@@ -352,7 +440,13 @@ export class UploadManager {
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       };
-      await writeJsonAtomic(join(sessionDir, 'meta.json'), meta);
+      try {
+        await mkdir(sessionDir, { recursive: true });
+        await writeJsonAtomic(join(sessionDir, 'meta.json'), meta);
+      } catch (error) {
+        await rmWithRetry(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+        return ioFailure(error);
+      }
 
       return {
         ok: true,
@@ -373,6 +467,46 @@ export class UploadManager {
       () => undefined,
     );
     return next;
+  }
+
+  private runCommitSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.commitChain.then(task, task);
+    this.commitChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /** `DELETE /api/upload/:uploadId`：取消未提交的分片会话并安全清理临时目录（V-24）。 */
+  async cancelUpload(
+    root: string,
+    uploadId: string,
+  ): Promise<ImportResult<{ readonly uploadId: string; readonly cancelled: boolean }>> {
+    if (!UPLOAD_ID_PATTERN.test(uploadId)) {
+      return { ok: true, value: { uploadId, cancelled: false } };
+    }
+    if (this.committing.has(uploadId) || (this.activeChunkWrites.get(uploadId) ?? 0) > 0) {
+      return failureOf({
+        errorKind: 'precondition',
+        precondition: { reason: 'upload-commit-in-progress' },
+      });
+    }
+    const baseDir = uploadsDirPath(root);
+    const sessionDir = join(baseDir, uploadId);
+    if (!isPathWithinRoot(baseDir, sessionDir)) {
+      return { ok: true, value: { uploadId, cancelled: false } };
+    }
+    const info = await stat(sessionDir).catch(() => null);
+    if (info === null || !info.isDirectory()) {
+      return { ok: true, value: { uploadId, cancelled: false } };
+    }
+    try {
+      await rmWithRetry(sessionDir, { recursive: true, force: true });
+    } catch (error) {
+      return ioFailure(error);
+    }
+    return { ok: true, value: { uploadId, cancelled: true } };
   }
 
   async writeChunk(
@@ -402,6 +536,7 @@ export class UploadManager {
     body: unknown,
     importDeps: ImportDeps,
     backgroundDerivation: boolean,
+    variantCompletion?: VariantCompletionManager,
   ): Promise<ImportResult<UploadCommitPayload>> {
     if (body !== undefined) {
       if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -431,178 +566,260 @@ export class UploadManager {
     }
 
     const sessionDir = join(uploadsDirPath(root), uploadId);
-    // 在首个 await 前占坑，避免并发 commit 同时读到 meta 后重复入库与互相删目录。
+    // 在首个 await 前占坑，避免并发同 uploadId commit 重复入库；不同 uploadId 通过 commitChain 串行排队（V-11）。
     this.committing.add(uploadId);
     let sessionExists = false;
+    let preserveSessionForRetry = false;
+    let assembledPath: string | null = null;
     try {
-      const meta = await this.readSessionMeta(sessionDir);
-      if (meta === null) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'upload-not-found' },
-        });
-      }
-      sessionExists = true;
-      // 1. 核验分片齐全且总字节数一致
-      const verifiedParts = await verifyChunkPartsComplete(sessionDir, meta, `upload:${uploadId}`);
-      if (!verifiedParts.ok) {
-        return verifiedParts;
-      }
-
-      // 2. 流式拼接并计算最终 SHA-256（禁止整图入内存）
-      const assembledFileName = `assembled${meta.ext}`;
-      const assembledPath = join(sessionDir, assembledFileName);
-      const actualSha256 = await assembleChunksAndHash(sessionDir, meta.totalChunks, assembledPath);
-
-      if (meta.sha256 !== undefined && actualSha256 !== meta.sha256) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'sha256-mismatch' },
-        });
-      }
-
-      // 3. 真解码校验：拦截改后缀伪造图片或损坏文件
-      const assembledBytes = await readFile(assembledPath);
-      let decodedMeta: ImageMeta;
-      try {
-        decodedMeta = await readImageMeta(assembledPath, { sourceBuffer: assembledBytes });
-      } catch {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'invalid-image' },
-        });
-      }
-      if (
-        !ALLOWED_DECODED_FORMATS.has(decodedMeta.format) ||
-        FORMAT_MIME[decodedMeta.format] !== meta.mime
-      ) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'invalid-image' },
-        });
-      }
-
-      // 3.5. 全格式实测可解码出缩略像素（含损坏 JPEG/PNG/WebP/HEVC/TIFF 及无预览 RAW）
-      if (ALLOWED_DECODED_FORMATS.has(decodedMeta.format)) {
-        let verifyDir: string | null = null;
-        try {
-          if (decodedMeta.width <= 0 || decodedMeta.height <= 0) {
-            throw new Error('invalid image dimensions');
+      return await this.runCommitSerialized(
+        async (): Promise<ImportResult<UploadCommitPayload>> => {
+          let meta: UploadSessionMeta | null;
+          try {
+            meta = await this.readSessionMeta(sessionDir);
+          } catch (error) {
+            return ioFailure(error);
           }
-          const verifyWidth = Math.max(
-            1,
-            Math.min(Math.floor(decodedMeta.width), VERIFY_DECODE_WIDTH),
-          );
-          const verifyPlan: VariantPlan = {
-            sourceWidth: decodedMeta.width,
-            sourceHeight: decodedMeta.height,
-            widths: [verifyWidth],
-            formats: ['webp'],
-            maxWidth: verifyWidth,
-            encoderVersion: VARIANT_ENCODER_VERSION,
-          };
-          verifyDir = await mkdtemp(join(tmpdir(), 'psb-upload-verify-'));
-          await renderVariants(
-            {
-              absPath: assembledPath,
-              sha256: actualSha256,
-              outDir: verifyDir,
-              naming: 'public',
-              sourceBuffer: assembledBytes,
-            },
-            verifyPlan,
-          );
-        } catch {
-          return failureOf({
-            errorKind: 'precondition',
-            precondition: { reason: 'invalid-image' },
-          });
-        } finally {
-          if (verifyDir !== null) {
-            await rm(verifyDir, { recursive: true, force: true }).catch(() => undefined);
+          if (meta === null) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'upload-not-found' },
+            });
           }
-        }
-      }
+          sessionExists = true;
+          if (this.options.now().getTime() - meta.updatedAtMs > this.orphanMaxAgeMs) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'upload-not-found' },
+            });
+          }
 
-      // 4. 在 `.lock` 内走标准 `applyImport` 同款入库逻辑（含 EXIF 提取与隔离 Git 记录）
-      let applied: ImportResult<ImportApplyValue>;
-      try {
-        applied = await applyImport(
-          root,
-          {
-            directory: sessionDir,
-            files: [assembledFileName],
-            titleOverrides: new Map([[assembledPath, titleFromFileName(meta.fileName)]]),
-          },
-          importDeps,
-        );
-      } catch (error) {
-        if (error instanceof MediaError) {
-          return failureOf({
-            errorKind: 'precondition',
-            precondition: { reason: 'invalid-image' },
-          });
-        }
-        return ioFailure(error);
-      }
-      if (!applied.ok) {
-        if (isMediaDecodeFailure(applied)) {
-          return failureOf({
-            errorKind: 'precondition',
-            precondition: { reason: 'invalid-image' },
-          });
-        }
-        return applied;
-      }
-      const imported = applied.value.imported[0];
-      if (imported !== undefined) {
-        if (backgroundDerivation) {
-          scheduleVariantCompletion(root, applied.value.imported);
-        }
-        return {
-          ok: true,
-          value: {
-            assetId: imported.assetId,
-            sha256: imported.sha256,
-            originalPath: imported.originalPath,
-            workId: imported.workId,
-          },
-        };
-      }
+          // 1. 核验分片齐全且总字节数一致
+          const verifiedParts = await verifyChunkPartsComplete(
+            sessionDir,
+            meta,
+            `upload:${uploadId}`,
+          );
+          if (!verifiedParts.ok) {
+            return verifiedParts;
+          }
 
-      const skipped = applied.value.skipped[0];
-      if (skipped?.reason === 'duplicate') {
-        const existing = await findVerifiedIndexedAssetBySha(root, actualSha256);
-        if (!existing.ok) {
-          return existing;
-        }
-        if (existing.value !== null) {
-          return {
-            ok: true,
-            value: {
-              assetId: existing.value.id,
-              sha256: existing.value.sha256,
-              originalPath: existing.value.originalPath,
-              workId: null,
-            },
+          // 2. 流式拼接并计算最终 SHA-256（禁止整图入内存）
+          const assembledFileName = `assembled${meta.ext}`;
+          assembledPath = join(sessionDir, assembledFileName);
+          let actualSha256: string;
+          try {
+            actualSha256 = await assembleChunksAndHash(sessionDir, meta.totalChunks, assembledPath);
+          } catch (error) {
+            return ioFailure(error);
+          }
+
+          if (meta.sha256 !== undefined && actualSha256 !== meta.sha256) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'sha256-mismatch' },
+            });
+          }
+
+          // 3. 真解码校验：不持有整图常驻缓冲，走 readImageMeta 流式/头探测 + DERIVE_POOL 校验解码（V-15）。
+          let decodedMeta: ImageMeta;
+          try {
+            decodedMeta = await readImageMeta(assembledPath);
+          } catch (error) {
+            if (error instanceof MediaError && !isMediaDecodeErrorCode(error.code)) {
+              return ioFailure(error);
+            }
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'invalid-image' },
+            });
+          }
+          if (
+            !ALLOWED_DECODED_FORMATS.has(decodedMeta.format) ||
+            FORMAT_MIME[decodedMeta.format] !== meta.mime
+          ) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'invalid-image' },
+            });
+          }
+
+          // 3.5. 全格式实测可解码出缩略像素（经共享 DERIVE_POOL，严格区分解码失败与磁盘/编码 I/O 失败，V-10 / V-15）
+          if (ALLOWED_DECODED_FORMATS.has(decodedMeta.format)) {
+            let verifyDir: string | null = null;
+            try {
+              if (decodedMeta.width <= 0 || decodedMeta.height <= 0) {
+                return failureOf({
+                  errorKind: 'precondition',
+                  precondition: { reason: 'invalid-image' },
+                });
+              }
+              const verifyWidth = Math.max(
+                1,
+                Math.min(Math.floor(decodedMeta.width), VERIFY_DECODE_WIDTH),
+              );
+              const verifyPlan: VariantPlan = {
+                sourceWidth: decodedMeta.width,
+                sourceHeight: decodedMeta.height,
+                widths: [verifyWidth],
+                formats: ['webp'],
+                maxWidth: verifyWidth,
+                encoderVersion: VARIANT_ENCODER_VERSION,
+              };
+              verifyDir = await mkdtemp(join(tmpdir(), 'psb-upload-verify-'));
+              await renderVariants(
+                {
+                  absPath: assembledPath,
+                  sha256: actualSha256,
+                  outDir: verifyDir,
+                  naming: 'public',
+                },
+                verifyPlan,
+                DERIVE_POOL,
+              );
+            } catch (error) {
+              if (error instanceof MediaError && !isCorruptImageMediaError(error)) {
+                return ioFailure(error);
+              }
+              if (!(error instanceof MediaError)) {
+                const errCode = (error as NodeJS.ErrnoException).code;
+                if (errCode !== undefined) {
+                  return ioFailure(error);
+                }
+              }
+              return failureOf({
+                errorKind: 'precondition',
+                precondition: { reason: 'invalid-image' },
+              });
+            } finally {
+              if (verifyDir !== null) {
+                await rmWithRetry(verifyDir, { recursive: true, force: true }).catch(
+                  () => undefined,
+                );
+              }
+            }
+          }
+
+          // 4. 在 `.lock` 内走标准 `applyImport`（带有限等待，避免瞬时保存/提交撞锁直接失败，V-11）
+          const runApply = async (): Promise<ImportResult<ImportApplyValue>> => {
+            try {
+              return await applyImport(
+                root,
+                {
+                  directory: sessionDir,
+                  files: [assembledFileName],
+                  titleOverrides: new Map([[assembledPath!, titleFromFileName(meta.fileName)]]),
+                  waitSeconds: this.commitLockWaitSeconds,
+                },
+                importDeps,
+              );
+            } catch (error) {
+              if (error instanceof MediaError && isMediaDecodeErrorCode(error.code)) {
+                return failureOf({
+                  errorKind: 'precondition',
+                  precondition: { reason: 'invalid-image' },
+                });
+              }
+              return ioFailure(error);
+            }
           };
-        }
-      }
 
-      return failureOf({
-        errorKind: 'precondition',
-        precondition: { reason: 'invalid-image' },
-      });
+          let applied = await runApply();
+          if (!applied.ok) {
+            if (applied.errorKind === 'locked') {
+              preserveSessionForRetry = true;
+              return applied;
+            }
+            if (isMediaDecodeFailure(applied)) {
+              return failureOf({
+                errorKind: 'precondition',
+                precondition: { reason: 'invalid-image' },
+              });
+            }
+            return applied;
+          }
+          const imported = applied.value.imported[0];
+          if (imported !== undefined) {
+            if (backgroundDerivation) {
+              scheduleVariantCompletion(root, applied.value.imported, variantCompletion);
+            }
+            return {
+              ok: true,
+              value: {
+                assetId: imported.assetId,
+                sha256: imported.sha256,
+                originalPath: imported.originalPath,
+                workId: imported.workId,
+                duplicate: false,
+              },
+            };
+          }
+
+          const skipped = applied.value.skipped[0];
+          if (skipped?.reason === 'duplicate') {
+            const existing = await findVerifiedIndexedAssetBySha(root, actualSha256);
+            if (!existing.ok) {
+              return existing;
+            }
+            if (existing.value !== null) {
+              return {
+                ok: true,
+                value: {
+                  assetId: existing.value.id,
+                  sha256: existing.value.sha256,
+                  originalPath: existing.value.originalPath,
+                  workId: null,
+                  duplicate: true,
+                },
+              };
+            }
+            // 锁释放与回查间重复素材被并发移除：尝试补导一次，避免误报 invalid-image（V-10）。
+            applied = await runApply();
+            if (!applied.ok) {
+              if (applied.errorKind === 'locked') {
+                preserveSessionForRetry = true;
+              }
+              return applied;
+            }
+            const retryImported = applied.value.imported[0];
+            if (retryImported !== undefined) {
+              if (backgroundDerivation) {
+                scheduleVariantCompletion(root, applied.value.imported, variantCompletion);
+              }
+              return {
+                ok: true,
+                value: {
+                  assetId: retryImported.assetId,
+                  sha256: retryImported.sha256,
+                  originalPath: retryImported.originalPath,
+                  workId: retryImported.workId,
+                  duplicate: false,
+                },
+              };
+            }
+            return preconditionFailure('invalid-state', 'content/assets.json');
+          }
+
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'invalid-image' },
+          });
+        },
+      );
     } finally {
-      // 无论成功、解码失败还是写锁失败，仅在会话真实存在时清理临时分片目录。
-      if (sessionExists) {
-        await rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+      if (preserveSessionForRetry) {
+        // 瞬时 locked 保留 meta.json 与全部 .part 供客户端直接重试 /commit，只清理临时拼接文件（V-11）。
+        if (assembledPath !== null) {
+          await unlinkWithRetry(assembledPath).catch(() => undefined);
+        }
+      } else if (sessionExists) {
+        await rmWithRetry(sessionDir, { recursive: true, force: true }).catch(() => undefined);
       }
       this.committing.delete(uploadId);
     }
   }
 
-  /** 清理超过 24 小时未更新的孤儿上传目录。 */
+  /** 清理超过 24 小时未更新的孤儿上传目录（跳过正在提交或正在写入分片的会话，P2-15）。 */
   async cleanupOrphans(root: string): Promise<number> {
     return cleanupExpiredSessionDirs(
       uploadsDirPath(root),
@@ -610,17 +827,16 @@ export class UploadManager {
       (dir) => this.readSessionMeta(dir),
       this.orphanMaxAgeMs,
       this.options.now().getTime(),
+      this.activeChunkWrites,
     );
   }
 
-  private async inspectActiveSessions(
-    root: string,
-  ): Promise<{ readonly count: number; readonly reservedBytes: number }> {
+  private async inspectActiveSessions(root: string, nowMs: number): Promise<InspectedSessionDirs> {
     return inspectActiveSessionDirs(
       uploadsDirPath(root),
       (dir) => this.readSessionMeta(dir),
       this.orphanMaxAgeMs,
-      this.options.now().getTime(),
+      nowMs,
     );
   }
 

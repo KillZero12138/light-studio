@@ -1021,7 +1021,11 @@ describe('HEIC 与相机 RAW 全端导入、分片上传、预览回退与 EXIF 
     });
     expect(up.commitJson).toMatchObject({
       ok: true,
-      value: { sha256: heicSha, originalPath: `assets/originals/${heicSha}.heif` },
+      value: {
+        sha256: heicSha,
+        originalPath: `assets/originals/${heicSha}.heic`,
+        duplicate: false,
+      },
     });
     const heicId = (up.commitJson?.['value'] as { assetId: string }).assetId;
 

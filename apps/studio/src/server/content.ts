@@ -3136,7 +3136,7 @@ export async function removeWorksFromCollection(
 /** —— POST /api/media-protection/reapply：按当前配置重绘 assets/public 派生图（原片只读不改）—— */
 export async function reapplyProjectMediaProtection(
   root: string | null,
-  deps: Pick<ImportDeps, 'appVersion'>,
+  deps: Pick<ImportDeps, 'appVersion'> & Partial<Pick<ImportDeps, 'onFilesWritten'>>,
 ): Promise<ContentResult<ReapplyProtectionSummary>> {
   if (root === null) {
     return preconditionFailure('not-a-project');
@@ -3156,6 +3156,7 @@ export async function reapplyProjectMediaProtection(
       }
       try {
         const content = await loadContentTolerant(root, { skipPages: true });
+        deps.onFilesWritten?.(content.value.assets.map((asset) => `assets/public/${asset.sha256}`));
         const summary = await ensureProjectProtectedVariants(
           root,
           document.value.value,

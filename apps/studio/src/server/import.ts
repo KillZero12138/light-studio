@@ -14,7 +14,8 @@
  * 文本走 project-io 的原子写；原件落盘与字节校验见 `import-original.ts`。
  */
 
-import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { lstat, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import type { Dirent } from 'node:fs';
 
@@ -30,11 +31,18 @@ import {
   extractAmbientColors,
   extractImageExif,
   planVariants,
+  protectionParamsDigest,
   readImageMeta,
   renderVariants,
   sha256File,
 } from '@psb/media';
-import type { ImageMeta, MediaWorkerPool, VariantPlan, VariantProtectionConfig } from '@psb/media';
+import type {
+  ImageMeta,
+  MediaErrorCode,
+  MediaWorkerPool,
+  VariantPlan,
+  VariantProtectionConfig,
+} from '@psb/media';
 import {
   formatCommitMessage,
   gitCommitPathsIsolated,
@@ -44,15 +52,20 @@ import {
 import {
   assetsIndexFilePath,
   canonicalJson,
+  isPathWithinRoot,
   originalsDirPath,
   publicDirPath,
   readProjectDocument,
+  reconcileReimportedAssetTrash,
   resolveSafeOriginalPath,
+  rmWithRetry,
+  unlinkWithRetry,
   writeTextAtomic,
 } from '@psb/project-io';
 import {
   loadContentTolerant,
   reconcilePendingHistory,
+  renderSingleAssetPublicVariants,
   resolveProjectAssetProtection,
   withWriteLock,
   writePendingHistory,
@@ -154,22 +167,38 @@ const FORMAT_MIME: Readonly<Record<ImageMeta['format'], Asset['mime']>> = {
   rw2: 'image/x-panasonic-rw2',
 };
 
-/** 允许落盘的规范扩展名（首项为伪造扩展名纠偏后的标准扩展名，同时保留合法别名）。 */
-const FORMAT_ALLOWED_EXTENSIONS: Readonly<Record<ImageMeta['format'], readonly string[]>> = {
-  jpeg: ['.jpg', '.jpeg'],
-  png: ['.png'],
-  webp: ['.webp'],
-  tiff: ['.tiff', '.tif'],
-  heic: ['.heic', '.heif'],
-  dng: ['.dng'],
-  cr2: ['.cr2'],
-  cr3: ['.cr3'],
-  nef: ['.nef'],
-  arw: ['.arw'],
-  raf: ['.raf'],
-  orf: ['.orf'],
-  rw2: ['.rw2'],
+/** 统一落盘的规范扩展名（与 CLI `init.ts` / MCP `media.ts` 完全对齐，避免同指纹双扩展名并存）。 */
+const FORMAT_CANONICAL_EXTENSION: Readonly<Record<ImageMeta['format'], string>> = {
+  jpeg: '.jpg',
+  png: '.png',
+  webp: '.webp',
+  tiff: '.tif',
+  heic: '.heic',
+  dng: '.dng',
+  cr2: '.cr2',
+  cr3: '.cr3',
+  nef: '.nef',
+  arw: '.arw',
+  raf: '.raf',
+  orf: '.orf',
+  rw2: '.rw2',
 };
+
+const TITLE_MAX_GRAPHEMES = 20;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+function sliceGraphemes(text: string, maxGraphemes: number): string {
+  let count = 0;
+  let end = 0;
+  for (const segment of GRAPHEME_SEGMENTER.segment(text)) {
+    if (count >= maxGraphemes) {
+      break;
+    }
+    count += 1;
+    end = segment.index + segment.segment.length;
+  }
+  return text.slice(0, end);
+}
 
 /** 扫描目录：默认只看直接子文件；`recursive: true` 时安全递归子目录（跳过符号链接与循环）。 */
 export async function scanDirectory(
@@ -382,6 +411,7 @@ export async function applyImport(
     readonly directory: string;
     readonly files: readonly string[];
     readonly titleOverrides?: ReadonlyMap<string, string>;
+    readonly waitSeconds?: number;
   },
   deps: ImportDeps,
 ): Promise<ImportResult<ImportApplyValue>> {
@@ -394,11 +424,17 @@ export async function applyImport(
   } catch (error) {
     return ioFailure(error);
   }
+  const waitSeconds =
+    typeof input.waitSeconds === 'number' &&
+    Number.isFinite(input.waitSeconds) &&
+    input.waitSeconds >= 0
+      ? input.waitSeconds
+      : 0;
   const outcome = await withWriteLock(
     root,
     { appVersion: deps.appVersion },
     {
-      waitSeconds: 0,
+      waitSeconds,
       ...(document.ok && document.value.kind === 'v2' ? { purpose: 'block-project' as const } : {}),
     },
     () => applyInsideLock(root, input, deps),
@@ -444,15 +480,38 @@ async function applyInsideLock(
   const imported: { readonly asset: Asset; readonly sourcePath: string }[] = [];
   const skipped: { path: string; reason: ImportSkipReason }[] = [];
   const originalsDir = originalsDirPath(root);
+  const baseDir = resolve(input.directory);
+  const realBaseDir = await realpath(baseDir).catch(() => baseDir);
+
+  const createdOriginalPaths: string[] = [];
+  const createdPublicDirs: string[] = [];
+  const cleanupCreatedFiles = async (): Promise<void> => {
+    for (const dirPath of createdPublicDirs) {
+      await rmWithRetry(dirPath, { recursive: true, force: true }).catch(() => undefined);
+    }
+    for (const filePath of createdOriginalPaths) {
+      await unlinkWithRetry(filePath).catch(() => undefined);
+    }
+  };
 
   for (const file of input.files) {
-    const absPath = resolve(input.directory, file);
+    const absPath = resolve(baseDir, file);
+    if (!isPathWithinRoot(baseDir, absPath)) {
+      skipped.push({ path: absPath, reason: 'unsupported' });
+      continue;
+    }
     const statOutcome = await statOrSkip(absPath, skipped);
     if (!statOutcome.ok) {
+      await cleanupCreatedFiles();
       return statOutcome;
     }
     const fileStat = statOutcome.value;
     if (fileStat === null) {
+      continue;
+    }
+    const realFilePath = await realpath(absPath).catch(() => null);
+    if (realFilePath === null || !isPathWithinRoot(realBaseDir, realFilePath)) {
+      skipped.push({ path: absPath, reason: 'unsupported' });
       continue;
     }
     const extension = extensionOf(absPath);
@@ -475,6 +534,7 @@ async function applyInsideLock(
       if (existingAsset !== undefined) {
         const verified = await verifyIndexedOriginal(root, existingAsset);
         if (verified !== null) {
+          await cleanupCreatedFiles();
           return verified;
         }
       }
@@ -494,11 +554,9 @@ async function applyInsideLock(
       continue;
     }
 
-    const allowedExtensions = FORMAT_ALLOWED_EXTENSIONS[meta.format];
-    const storedExtension = allowedExtensions.includes(extension)
-      ? extension
-      : (allowedExtensions[0] ?? extension);
+    const storedExtension = FORMAT_CANONICAL_EXTENSION[meta.format] ?? extension;
     const originalRel = toPosix(relative(root, join(originalsDir, `${sha256}${storedExtension}`)));
+    deps.onFilesWritten([originalRel]);
     const copyOutcome = await ensureOriginal({
       originalsDir,
       sha256,
@@ -507,23 +565,28 @@ async function applyInsideLock(
       relPath: originalRel,
     });
     if (!copyOutcome.ok) {
+      await cleanupCreatedFiles();
       return copyOutcome;
     }
-    // S5 / D-094（assetFiles 接线）：原图落地后生成派生图，落到 assets/public/<sha>/<w>.webp|avif。
-    // 构建侧 `loadAssetFiles` 只扫这个目录，于是 manifest 的 `assets[].files` 才有值；
-    // 派生目录可重建（project-layout.md §5），失败按 env 报，已复制的原件留着不脏。
-    // 性能批（站长 2026-10-26 拍板，w11 手记 §9）：导入期**只出最小档缩略图**（B-01
-    // 口径：用户等的是「条目进列表、缩略图可显示」）；完整派生档由路由层锁外后台
-    // 补全（completePublicVariants）——补齐前构建可开站（只带低档），补齐后下次构建
-    // 自然齐全，最终档位与 D-094 原语义一致。
+    if (copyOutcome.value.created) {
+      createdOriginalPaths.push(copyOutcome.value.path);
+    }
+
     // 只读一次已校验落盘的副本字节，供 EXIF、氛围色与派生图共享（保留 TOCTOU 安全边界）。
-    const copiedBytes = await readFile(copyOutcome.value.path);
+    let copiedBytes: Buffer;
+    try {
+      copiedBytes = await readFile(copyOutcome.value.path);
+    } catch (error) {
+      await cleanupCreatedFiles();
+      return ioFailure(error);
+    }
     const extractedExif = await extractImageExif(copyOutcome.value.path, {
       sourceBuffer: copiedBytes,
     });
     const ambientColors = await extractAmbientColors(copyOutcome.value.path, {
       sourceBuffer: copiedBytes,
     }).catch(() => undefined);
+    const rawTitle = input.titleOverrides?.get(absPath) ?? titleFromFileName(absPath);
     const asset: Asset = {
       id: deps.newId(),
       sha256,
@@ -533,7 +596,7 @@ async function applyInsideLock(
       height: meta.height,
       originalPath: toPosix(relative(root, copyOutcome.value.path)),
       importedAt: deps.now().toISOString(),
-      title: (input.titleOverrides?.get(absPath) ?? titleFromFileName(absPath)).slice(0, 200),
+      title: sliceGraphemes(rawTitle, TITLE_MAX_GRAPHEMES),
       text: {},
       exif: extractedExif.exif,
       params: [...extractedExif.params],
@@ -548,6 +611,8 @@ async function applyInsideLock(
     } catch {
       protection = undefined;
     }
+    const publicShaDir = join(publicDirPath(root), sha256);
+    const publicDirExistedBefore = existsSync(publicShaDir);
     const variantsOutcome = await writePublicVariants(
       root,
       copyOutcome.value.path,
@@ -556,17 +621,16 @@ async function applyInsideLock(
       protection,
       copiedBytes,
     );
+    if (!publicDirExistedBefore && existsSync(publicShaDir)) {
+      createdPublicDirs.push(publicShaDir);
+    }
     if (!variantsOutcome.ok) {
-      if (copyOutcome.value.created && variantsOutcome.removeOrphanOriginal) {
-        await rm(copyOutcome.value.path, { force: true }).catch(() => undefined);
-      }
+      await cleanupCreatedFiles();
       return variantsOutcome.failure;
     }
     const parsed = AssetSchema.safeParse(asset);
     if (!parsed.success) {
-      if (copyOutcome.value.created) {
-        await rm(copyOutcome.value.path, { force: true }).catch(() => undefined);
-      }
+      await cleanupCreatedFiles();
       return schemaFailure(assetsRel, parsed.error);
     }
     assets.push(parsed.data);
@@ -580,6 +644,7 @@ async function applyInsideLock(
     // 写索引之前再跑一次同款预检（Git 边界 + 锁 + 四态），变化即拒绝，不覆盖用户字节。
     const recheck = await preflightImportHistory(root, assetsRel);
     if (recheck !== null) {
+      await cleanupCreatedFiles();
       return recheck;
     }
     let previousAssetsText: string | null = null;
@@ -587,17 +652,20 @@ async function applyInsideLock(
       previousAssetsText = await readFile(assetsFile, 'utf8');
     } catch (error) {
       if (!isMissingEntry(error)) {
+        await cleanupCreatedFiles();
         return ioFailure(error);
       }
     }
+    deps.onFilesWritten([assetsRel]);
     try {
       await writeTextAtomic(assetsFile, canonicalJson(assets));
     } catch (error) {
+      await cleanupCreatedFiles();
       return ioFailure(error);
     }
     // 自动记录（用户拍板）：只提交本次导入后的 assets 索引，不夹带原图、派生图或
     // 其他工作区改动。HEAD 更新前/后的失败分开处理：
-    // - 更新前失败（含 head-moved）：本次未进正式历史，把索引回滚到导入前字节再报 env；
+    // - 更新前失败（含 head-moved）：本次未进正式历史，把索引与新建原图/派生目录全部回滚再报 env；
     // - 更新后失败：提交已是 HEAD，**不回滚工作目录**，也**不按成功返回**；若真实
     //   index 尚未确认对齐，recordAssetsHistory 已留下待对齐标记，下一次导入在预检
     //   开头自愈（只对齐该路径），不需要用户手敲 Git。
@@ -605,6 +673,7 @@ async function applyInsideLock(
     if (history !== null) {
       if (!history.headUpdated) {
         const rollback = await restoreAssetsIndex(assetsFile, previousAssetsText);
+        await cleanupCreatedFiles();
         if (rollback !== null) {
           return rollback;
         }
@@ -612,9 +681,13 @@ async function applyInsideLock(
       }
       return history.failure;
     }
+
+    // 重导曾被移入回收站的同指纹照片时，自动清理对应回收站僵尸条目与冗余副本（V-05 / P2-03）。
+    for (const entry of imported) {
+      await reconcileReimportedAssetTrash(root, entry.asset.sha256).catch(() => undefined);
+    }
   }
 
-  const writtenPaths: string[] = imported.map((entry) => entry.asset.originalPath);
   const results: ImportedAsset[] = imported.map((entry) => ({
     assetId: entry.asset.id,
     sha256: entry.asset.sha256,
@@ -622,10 +695,6 @@ async function applyInsideLock(
     workId: null,
   }));
 
-  if (writtenPaths.length > 0) {
-    writtenPaths.push(assetsRel);
-    deps.onFilesWritten(writtenPaths);
-  }
   return { ok: true, value: { imported: results, skipped } };
 }
 
@@ -756,6 +825,7 @@ async function rescanExifInsideLock(
       return ioFailure(error);
     }
   }
+  deps.onFilesWritten([assetsRel]);
   try {
     await writeTextAtomic(assetsFile, canonicalJson(nextAssets));
   } catch (error) {
@@ -776,6 +846,34 @@ async function rescanExifInsideLock(
       return history.failure;
     }
     return history.failure;
+  }
+
+  // 若已开启 EXIF 相机参数底框保护，补扫到新 EXIF 后立即失效旧 `.psb-digest` 并重绘对应派生图（V-06）。
+  const docAfter = await readProjectDocument(root).catch(() => null);
+  if (
+    docAfter !== null &&
+    docAfter.ok &&
+    docAfter.value.kind === 'v2' &&
+    docAfter.value.value.settings.mediaProtection?.exifFrame?.enabled === true
+  ) {
+    const contentAfter = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
+    const updatedSet = new Set(updatedIds);
+    for (const asset of nextAssets) {
+      if (!updatedSet.has(asset.id)) {
+        continue;
+      }
+      const outDir = join(publicDirPath(root), asset.sha256);
+      deps.onFilesWritten([toPosix(relative(root, outDir))]);
+      await unlinkWithRetry(join(outDir, '.psb-digest')).catch(() => undefined);
+      await renderSingleAssetPublicVariants(
+        root,
+        docAfter.value.value,
+        asset,
+        nextAssets,
+        contentAfter?.value.works ?? [],
+        DERIVE_POOL,
+      ).catch(() => undefined);
+    }
   }
 
   deps.onFilesWritten([assetsRel]);
@@ -991,13 +1089,17 @@ async function readAssetsIndex(
   return { ok: true, value: assets };
 }
 
-/** stat 失败进 skipped：文件不在（或不是文件）按 `missing`（value: null），其他 I/O 错误按 `env` 挡住整批。 */
+/** lstat 失败进 skipped：符号链接归 unsupported，文件不在（或不是普通文件）按 missing，其他 I/O 错误按 env 挡住整批。 */
 async function statOrSkip(
   absPath: string,
   skipped: { path: string; reason: ImportSkipReason }[],
 ): Promise<ImportResult<{ size: number } | null>> {
   try {
-    const fileStat = await stat(absPath);
+    const fileStat = await lstat(absPath);
+    if (fileStat.isSymbolicLink()) {
+      skipped.push({ path: absPath, reason: 'unsupported' });
+      return { ok: true, value: null };
+    }
     if (!fileStat.isFile()) {
       skipped.push({ path: absPath, reason: 'missing' });
       return { ok: true, value: null };
@@ -1016,13 +1118,24 @@ async function statOrSkip(
  * 派生编码的进程内并发闸门（media pool：min(4, 核数-1)）。`renderVariants` 不传池是
  * 逐档串行编码——一张 24MP 全量档（≤4 宽 × webp+avif ≈ 8 次编码）串行 ≈ 3.9s 是
  * B-02 超预算的主因；接池后同张图多档并行（performance.md §3.2「并发度按实现默认值」）。
+ * 同时供上传校验与按需 WebP 回退共享，避免绕池并发引发 OOM（V-15）。
  */
-const DERIVE_POOL = createWorkerPool();
+export const DERIVE_POOL = createWorkerPool();
 
 /** 只保留最小宽度档的派生计划（导入期缩略图）：planVariants 恒有至少一档（cap 档）。 */
 function thumbnailPlan(plan: VariantPlan): VariantPlan {
   const [smallest] = plan.widths;
   return smallest === undefined ? plan : { ...plan, widths: [smallest] };
+}
+
+const mediaFailureCodes = new WeakMap<object, MediaErrorCode>();
+
+/** 读取由 `@psb/media` 错误生成的 `StudioFailure` 附带的结构化 `MediaErrorCode`（V-10）。 */
+export function getFailureMediaErrorCode(failure: unknown): MediaErrorCode | undefined {
+  if (typeof failure !== 'object' || failure === null) {
+    return undefined;
+  }
+  return mediaFailureCodes.get(failure);
 }
 
 /** 派生图写入（导入期）：只出最小档缩略图，`assets/public/<sha>/<w>.webp|avif`。 */
@@ -1033,10 +1146,7 @@ async function writePublicVariants(
   meta: ImageMeta,
   protection?: VariantProtectionConfig,
   sourceBuffer?: Buffer,
-): Promise<
-  | { readonly ok: true }
-  | { readonly ok: false; readonly failure: StudioFailure; readonly removeOrphanOriginal: boolean }
-> {
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly failure: StudioFailure }> {
   try {
     await renderVariants(
       {
@@ -1052,10 +1162,11 @@ async function writePublicVariants(
     );
     return { ok: true };
   } catch (error) {
-    const removeOrphanOriginal =
-      error instanceof MediaError &&
-      (error.code === 'MEDIA_DECODE_FAILED' || error.code === 'MEDIA_UNSUPPORTED_FORMAT');
-    return { ok: false, failure: ioFailure(error), removeOrphanOriginal };
+    const failure = ioFailure(error);
+    if (error instanceof MediaError) {
+      mediaFailureCodes.set(failure, error.code);
+    }
+    return { ok: false, failure };
   }
 }
 
@@ -1065,93 +1176,243 @@ export interface VariantCompletionSummary {
   readonly failed: number;
 }
 
+export interface CompletePublicVariantsOptions {
+  readonly signal?: AbortSignal;
+  readonly onAssetReady?: (assetIds: readonly string[]) => void;
+  readonly onFilesWritten?: (paths: readonly string[]) => void;
+}
+
+interface FreshAssetRenderContext {
+  readonly existsInIndex: boolean;
+  readonly rotation: Asset['rotation'];
+  readonly protection: VariantProtectionConfig | undefined;
+  readonly digest: string;
+}
+
+async function loadFreshAssetRenderContext(
+  root: string,
+  assetId: string,
+): Promise<FreshAssetRenderContext | null> {
+  const doc = await readProjectDocument(root).catch(() => null);
+  if (doc === null || !doc.ok) {
+    return null;
+  }
+  const content = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
+  if (content === null) {
+    return null;
+  }
+  const assetRecord = content.value.assets.find((item) => item.id === assetId);
+  if (assetRecord === undefined) {
+    return {
+      existsInIndex: false,
+      rotation: undefined,
+      protection: undefined,
+      digest: protectionParamsDigest(undefined, 0),
+    };
+  }
+  const rotation = assetRecord.rotation;
+  const protection = await resolveProjectAssetProtection(
+    root,
+    doc.value.value,
+    assetRecord,
+    content.value.assets,
+    content.value.works,
+  );
+  return {
+    existsInIndex: true,
+    rotation,
+    protection,
+    digest: protectionParamsDigest(protection, rotation ?? 0),
+  };
+}
+
 /**
  * 后台补全：为已导入素材补齐导入期未生成的完整派生档。已存在的档走缓存复用
  * （renderVariants 的 fresh 检查），只编码缺档；逐张串行、张内多档走池。
  *
- * 在**锁外**跑：派生目录可重建（project-layout.md §5）、media 写文件是临时名 +
- * rename，不碰任何内容文件，所以不需要 `.lock`；与下一次 applyImport 并发写同一
- * sha 目录时两端都是「算出同内容再原子换名」，最坏重复编码一次，无撕裂。
- * 失败按张计数、不抛——派生目录可重建，下次导入或重跑本函数即自愈（登记：暂无
- * 独立重试触发点，补齐前的低档中间态可正常开站）。
+ * 逐张渲染前实时重读最新 `project.json` + `content/assets.json`（跳过已删资产），
+ * 并在渲染后复核 `rotation` 与保护摘要是否变化——若期间用户刚旋转或调整水印，
+ * 立即按新参数重绘一次，绝不用旧快照覆写用户修改（V-08）。
  */
 export async function completePublicVariants(
   root: string,
   imported: readonly ImportedAsset[],
   pool: MediaWorkerPool = DERIVE_POOL,
+  options: CompletePublicVariantsOptions = {},
 ): Promise<VariantCompletionSummary> {
   let completed = 0;
   let failed = 0;
-  const doc = await readProjectDocument(root).catch(() => null);
-  const content =
-    doc !== null && doc.ok
-      ? await loadContentTolerant(root, { skipPages: true }).catch(() => null)
-      : null;
+  const signal = options.signal;
+  const isAborted = (): boolean => signal?.aborted === true;
 
   for (const entry of imported) {
+    if (isAborted()) {
+      break;
+    }
     try {
       const resolvedOriginal = await resolveSafeOriginalPath(root, entry.originalPath);
       if (!resolvedOriginal.ok) {
         failed += 1;
         continue;
       }
+      if (isAborted()) {
+        break;
+      }
+
+      const freshBefore = await loadFreshAssetRenderContext(root, entry.assetId);
+      if (freshBefore !== null && !freshBefore.existsInIndex) {
+        // 资产已在队列等待期间被移除/移入回收站，跳过避免重新写入僵尸派生目录。
+        continue;
+      }
+
       const realAssetPath = resolvedOriginal.realPath;
       const originalBytes = await readFile(realAssetPath);
+      if (isAborted()) {
+        break;
+      }
       const meta = await readImageMeta(realAssetPath, { sourceBuffer: originalBytes });
-      let protection: VariantProtectionConfig | undefined;
-      let rotation: Asset['rotation'];
-      if (doc !== null && doc.ok && content !== null) {
-        const assetRecord = content.value.assets.find((item) => item.id === entry.assetId);
-        if (assetRecord !== undefined) {
-          rotation = assetRecord.rotation;
-          protection = await resolveProjectAssetProtection(
-            root,
-            doc.value.value,
-            assetRecord,
-            content.value.assets,
-            content.value.works,
-          );
+      const outDir = join(publicDirPath(root), entry.sha256);
+      const publicRel = toPosix(relative(root, outDir));
+
+      const renderOnce = async (ctx: FreshAssetRenderContext | null): Promise<void> => {
+        const rotation = ctx?.rotation;
+        const protection = ctx?.protection;
+        const effective = effectiveAssetDimensions({
+          width: meta.width,
+          height: meta.height,
+          rotation,
+        });
+        options.onFilesWritten?.([publicRel]);
+        await renderVariants(
+          {
+            absPath: realAssetPath,
+            sha256: entry.sha256,
+            outDir,
+            naming: 'public',
+            sourceBuffer: originalBytes,
+            ...(protection === undefined ? {} : { protection }),
+            ...(rotation === undefined || rotation === 0 ? {} : { rotation }),
+          },
+          planVariants({ ...meta, width: effective.width, height: effective.height }),
+          pool,
+          signal,
+        );
+      };
+
+      await renderOnce(freshBefore);
+      if (isAborted()) {
+        break;
+      }
+
+      // 渲染后复核：防止渲染耗时期间用户刚做旋转/水印修改导致被旧快照覆盖。
+      const freshAfter = await loadFreshAssetRenderContext(root, entry.assetId);
+      if (freshAfter !== null) {
+        if (!freshAfter.existsInIndex) {
+          continue;
+        }
+        if (
+          freshBefore !== null &&
+          (freshAfter.digest !== freshBefore.digest || freshAfter.rotation !== freshBefore.rotation)
+        ) {
+          await renderOnce(freshAfter);
         }
       }
-      const effective = effectiveAssetDimensions({
-        width: meta.width,
-        height: meta.height,
-        rotation,
-      });
-      await renderVariants(
-        {
-          absPath: realAssetPath,
-          sha256: entry.sha256,
-          outDir: join(publicDirPath(root), entry.sha256),
-          naming: 'public',
-          sourceBuffer: originalBytes,
-          ...(protection === undefined ? {} : { protection }),
-          ...(rotation === undefined || rotation === 0 ? {} : { rotation }),
-        },
-        planVariants({ ...meta, width: effective.width, height: effective.height }),
-        pool,
-      );
+
       completed += 1;
+      options.onAssetReady?.([entry.assetId]);
     } catch {
+      if (isAborted()) {
+        break;
+      }
       failed += 1;
     }
   }
   return { completed, failed };
 }
 
-/** 路由层的触发口：导入成功后 fire-and-forget 补全，错误不进信封、不打断服务。 */
-export function scheduleVariantCompletion(root: string, imported: readonly ImportedAsset[]): void {
-  if (imported.length === 0) {
-    return;
+/**
+ * 受控、可取消、串行化的后台派生补齐管理器（V-08 / P2-11）。
+ *
+ * - 同一站点内的多次导入/恢复排入单一串行链，避免并行读取多张全量原图与互写同目录；
+ * - 切换站点、备份恢复替换盘面或关闭服务时调用 `cancelAndWait()` 中止并等待全部后台任务退出；
+ * - 每张补齐后通过回调触发 SSE `assets.variants_ready`，通知前端刷新降级 480px 灯箱缓存。
+ */
+export class VariantCompletionManager {
+  private chain: Promise<void> = Promise.resolve();
+  private generation = 0;
+  private activeController: AbortController | null = null;
+
+  constructor(
+    private readonly defaults: {
+      readonly onAssetReady?: (assetIds: readonly string[]) => void;
+      readonly onFilesWritten?: (paths: readonly string[]) => void;
+      readonly pool?: MediaWorkerPool;
+    } = {},
+  ) {}
+
+  schedule(
+    root: string,
+    imported: readonly ImportedAsset[],
+    overrides?: {
+      readonly onAssetReady?: (assetIds: readonly string[]) => void;
+      readonly onFilesWritten?: (paths: readonly string[]) => void;
+    },
+  ): void {
+    if (imported.length === 0) {
+      return;
+    }
+    const batch = [...imported];
+    const scheduledGen = this.generation;
+    const run = async (): Promise<void> => {
+      if (scheduledGen !== this.generation) {
+        return;
+      }
+      const controller = new AbortController();
+      this.activeController = controller;
+      try {
+        await completePublicVariants(root, batch, this.defaults.pool ?? DERIVE_POOL, {
+          signal: controller.signal,
+          ...((overrides?.onAssetReady ?? this.defaults.onAssetReady)
+            ? { onAssetReady: overrides?.onAssetReady ?? this.defaults.onAssetReady }
+            : {}),
+          ...((overrides?.onFilesWritten ?? this.defaults.onFilesWritten)
+            ? { onFilesWritten: overrides?.onFilesWritten ?? this.defaults.onFilesWritten }
+            : {}),
+        });
+      } catch {
+        // 后台补全失败不中断服务
+      } finally {
+        if (this.activeController === controller) {
+          this.activeController = null;
+        }
+      }
+    };
+    this.chain = this.chain.then(run, run);
   }
-  void completePublicVariants(root, imported).catch(() => undefined);
+
+  async cancelAndWait(): Promise<void> {
+    this.generation += 1;
+    this.activeController?.abort();
+    await this.chain;
+  }
+}
+
+const defaultVariantCompletionManager = new VariantCompletionManager();
+
+/** 路由层的兼容触发口：导入成功后入队补全，错误不进信封、不打断服务。 */
+export function scheduleVariantCompletion(
+  root: string,
+  imported: readonly ImportedAsset[],
+  manager: VariantCompletionManager = defaultVariantCompletionManager,
+): void {
+  manager.schedule(root, imported);
 }
 
 export function titleFromFileName(absPath: string): string {
   const base = absPath.split(/[\\/]/).pop() ?? absPath;
   const withoutExtension = base.replace(/\.[^.]+$/, '');
-  // schema 的 200 字符上限在这里兜住；显示字符 ≤20 是检查器（I-03）的事，不在 schema。
-  return withoutExtension.slice(0, 200);
+  // 默认标题按字素截断至 ≤20（与 CHK-04 LIMITS.titleMaxGraphemes 一致，V-02），避免常见手机/相机长文件名入库后阻断检查与发布。
+  return sliceGraphemes(withoutExtension, TITLE_MAX_GRAPHEMES);
 }
 
 function extensionOf(name: string): string {

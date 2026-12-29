@@ -22,6 +22,7 @@ import { BlockPreviewAssetStore } from './block-preview.js';
 import { CollabSyncTracker } from './collab-sync.js';
 import { DeployTaskRegistry } from './deploy-sync.js';
 import { sendEnvelope } from './http.js';
+import { VariantCompletionManager } from './import.js';
 import { getRemoteMcpSessionStore } from './mcp-sessions.js';
 import { MediaSession } from './media.js';
 import { handleRequest, type RouterDeps } from './routes.js';
@@ -138,12 +139,14 @@ export async function createStudioServer(options: StudioServerOptions): Promise<
     runtimeMode === 'server'
       ? new BackupRestoreManager({
           now,
-          onBeforeSwap: () => {
+          onBeforeSwap: async () => {
+            await variantCompletion.cancelAndWait();
             watcher.stop();
             collabSync.stop();
           },
           onAfterSwap: async (_restoredRoot, restored) => {
             if (restored) {
+              media.clear();
               getRemoteMcpSessionStore(service).clearSessions();
             }
             if (service.root !== null) {
@@ -202,6 +205,14 @@ export async function createStudioServer(options: StudioServerOptions): Promise<
     },
     reconcileSseSessions,
   );
+  const variantCompletion = new VariantCompletionManager({
+    onAssetReady: (assetIds) => {
+      hub.broadcast({ type: 'assets.variants_ready', assetIds: [...assetIds] });
+    },
+    onFilesWritten: (paths) => {
+      watcher.suppress(paths);
+    },
+  });
   const service = new StudioService({
     appVersion: options.appVersion ?? SERVICE_APP_VERSION,
     now,
@@ -279,6 +290,7 @@ export async function createStudioServer(options: StudioServerOptions): Promise<
       service,
       hub,
       media,
+      variantCompletion,
       blockPreviewAssets,
       startedAt,
       version: STUDIO_VERSION,
@@ -366,6 +378,7 @@ export async function createStudioServer(options: StudioServerOptions): Promise<
         return;
       }
       closed = true;
+      await variantCompletion.cancelAndWait();
       collabSync.stop();
       getRemoteMcpSessionStore(service).clear();
       await closeServer(server, watcher, hub, orphanTimer);

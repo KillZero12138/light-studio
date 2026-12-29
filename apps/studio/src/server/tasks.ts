@@ -12,11 +12,12 @@
 
 import type { ServerResponse } from 'node:http';
 
-import type { StudioEvent } from './types.js';
+import type { StudioEvent, TaskStatusPayload } from './types.js';
 
 const HEARTBEAT_MS = 15_000;
 const MAX_SSE_CLIENTS = 64;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024;
+const MAX_RETAINED_TASKS = 64;
 
 export interface SseClientMeta {
   readonly sid?: string;
@@ -46,6 +47,9 @@ export class EventHub {
 
   /** 响应头已由路由写好；这里只登记并挂断开清理。 */
   add(res: ServerResponse, meta: SseClientMeta = {}): boolean {
+    if (res.destroyed || res.writableEnded) {
+      return false;
+    }
     if (this.clients.size >= MAX_SSE_CLIENTS) {
       return false;
     }
@@ -193,7 +197,15 @@ export type BuildExecution =
       readonly artifacts: readonly string[];
       readonly publish?: boolean;
     }
-  | { readonly ok: false; readonly errorKind: string; readonly publish?: boolean };
+  | {
+      readonly ok: false;
+      readonly errorKind: string;
+      readonly publish?: boolean;
+      readonly diagnostics?: readonly unknown[];
+      readonly reason?: string;
+      readonly stderrTail?: string;
+      readonly lock?: unknown;
+    };
 
 /** 执行槽里正在跑的任务种类（同槽互斥是产品口径：构建、发布与同步都独占 dist）。 */
 export type TaskKind = 'build' | 'publish' | 'deploy-sync';
@@ -201,6 +213,7 @@ export type TaskKind = 'build' | 'publish' | 'deploy-sync';
 export class TaskRunner {
   private busy = false;
   private active: TaskKind | null = null;
+  private readonly history = new Map<string, TaskStatusPayload>();
 
   constructor(private readonly hub: EventHub) {}
 
@@ -211,6 +224,23 @@ export class TaskRunner {
   /** 正在跑的任务种类；空闲为 `null`（`/api/publish` 的并发拒绝按这个分流）。 */
   get runningKind(): TaskKind | null {
     return this.active;
+  }
+
+  /** 查询最近运行中或已结束任务的状态快照（供 `GET /api/tasks/:taskId` 断线对账）。 */
+  getTaskStatus(taskId: string): TaskStatusPayload | null {
+    return this.history.get(taskId) ?? null;
+  }
+
+  private recordTask(record: TaskStatusPayload): void {
+    this.history.delete(record.taskId);
+    this.history.set(record.taskId, record);
+    while (this.history.size > MAX_RETAINED_TASKS) {
+      const oldest = this.history.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.history.delete(oldest);
+    }
   }
 
   /**
@@ -231,12 +261,41 @@ export class TaskRunner {
     }
     this.busy = true;
     this.active = kind;
+    this.recordTask({
+      taskId,
+      kind,
+      status: 'queued',
+      phase: 'queued',
+      done: 0,
+      total,
+      buildId: null,
+    });
     this.hub.broadcast({ type: 'task.progress', taskId, phase: 'queued', done: 0, total });
     void (async () => {
       try {
+        this.recordTask({
+          taskId,
+          kind,
+          status: 'running',
+          phase: 'precheck',
+          done: 0,
+          total,
+          buildId: null,
+        });
         this.hub.broadcast({ type: 'task.progress', taskId, phase: 'precheck', done: 0, total });
         const outcome = await execute();
         if (outcome.ok) {
+          this.recordTask({
+            taskId,
+            kind,
+            status: 'done',
+            phase: 'write',
+            done: total,
+            total,
+            ok: true,
+            buildId: outcome.buildId,
+            artifacts: [...outcome.artifacts],
+          });
           this.hub.broadcast({
             type: 'task.progress',
             taskId,
@@ -258,16 +317,56 @@ export class TaskRunner {
             });
           }
         } else {
+          this.recordTask({
+            taskId,
+            kind,
+            status: 'failed',
+            phase: 'precheck',
+            done: 0,
+            total,
+            ok: false,
+            errorKind: outcome.errorKind,
+            buildId: null,
+            ...(outcome.diagnostics === undefined ? {} : { diagnostics: outcome.diagnostics }),
+            ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+            ...(outcome.stderrTail === undefined ? {} : { stderrTail: outcome.stderrTail }),
+            ...(outcome.lock === undefined ? {} : { lock: outcome.lock }),
+          });
           this.hub.broadcast({
             type: 'task.done',
             taskId,
             ok: false,
             errorKind: outcome.errorKind,
+            ...(outcome.diagnostics === undefined ? {} : { diagnostics: outcome.diagnostics }),
+            ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+            ...(outcome.stderrTail === undefined ? {} : { stderrTail: outcome.stderrTail }),
+            ...(outcome.lock === undefined ? {} : { lock: outcome.lock }),
           });
         }
-      } catch {
+      } catch (error) {
         // execute 里不该抛（runBuild/runPublish 自己返回值化失败）；抛了就是程序 bug（§3.4 internal）。
-        this.hub.broadcast({ type: 'task.done', taskId, ok: false, errorKind: 'internal' });
+        const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+        process.stderr.write(`light-studio: 后台任务 ${kind}/${taskId} 未捕获异常：${detail}\n`);
+        const stderrTail = error instanceof Error ? error.message : String(error);
+        this.recordTask({
+          taskId,
+          kind,
+          status: 'failed',
+          phase: 'precheck',
+          done: 0,
+          total,
+          ok: false,
+          errorKind: 'internal',
+          buildId: null,
+          stderrTail,
+        });
+        this.hub.broadcast({
+          type: 'task.done',
+          taskId,
+          ok: false,
+          errorKind: 'internal',
+          stderrTail,
+        });
       } finally {
         this.busy = false;
         this.active = null;
@@ -287,6 +386,8 @@ export class TaskRunner {
       readonly ok: boolean;
       readonly artifacts?: readonly string[];
       readonly errorKind?: string;
+      readonly reason?: string;
+      readonly stderrTail?: string;
     }>,
   ): boolean {
     if (this.busy) {
@@ -294,14 +395,42 @@ export class TaskRunner {
     }
     this.busy = true;
     this.active = kind;
+    this.recordTask({
+      taskId,
+      kind,
+      status: 'queued',
+      phase: 'queued',
+      done: 0,
+      total: 1,
+      buildId: null,
+    });
     this.hub.broadcast({ type: 'task.progress', taskId, phase: 'queued', done: 0, total: 1 });
     const report = (phase: string, done: number, total: number): void => {
+      this.recordTask({
+        taskId,
+        kind,
+        status: 'running',
+        phase,
+        done,
+        total,
+        buildId: null,
+      });
       this.hub.broadcast({ type: 'task.progress', taskId, phase, done, total });
     };
     void (async () => {
       try {
         const outcome = await execute(report);
         if (outcome.ok) {
+          this.recordTask({
+            taskId,
+            kind,
+            status: 'done',
+            done: 1,
+            total: 1,
+            ok: true,
+            buildId: null,
+            artifacts: [...(outcome.artifacts ?? [])],
+          });
           this.hub.broadcast({
             type: 'task.done',
             taskId,
@@ -309,15 +438,46 @@ export class TaskRunner {
             artifacts: [...(outcome.artifacts ?? [])],
           });
         } else {
+          const errorKind = outcome.errorKind ?? 'env';
+          this.recordTask({
+            taskId,
+            kind,
+            status: 'failed',
+            ok: false,
+            errorKind,
+            buildId: null,
+            ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+            ...(outcome.stderrTail === undefined ? {} : { stderrTail: outcome.stderrTail }),
+          });
           this.hub.broadcast({
             type: 'task.done',
             taskId,
             ok: false,
-            errorKind: outcome.errorKind ?? 'env',
+            errorKind,
+            ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+            ...(outcome.stderrTail === undefined ? {} : { stderrTail: outcome.stderrTail }),
           });
         }
-      } catch {
-        this.hub.broadcast({ type: 'task.done', taskId, ok: false, errorKind: 'internal' });
+      } catch (error) {
+        const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+        process.stderr.write(`light-studio: 后台任务 ${kind}/${taskId} 未捕获异常：${detail}\n`);
+        const stderrTail = error instanceof Error ? error.message : String(error);
+        this.recordTask({
+          taskId,
+          kind,
+          status: 'failed',
+          ok: false,
+          errorKind: 'internal',
+          buildId: null,
+          stderrTail,
+        });
+        this.hub.broadcast({
+          type: 'task.done',
+          taskId,
+          ok: false,
+          errorKind: 'internal',
+          stderrTail,
+        });
       } finally {
         this.busy = false;
         this.active = null;

@@ -60,7 +60,9 @@ import {
   startDeploySyncForStudio,
 } from './deploy-sync.js';
 import {
+  discardRequestBodyBounded,
   isRecord,
+  MAX_DISCARD_BYTES,
   notFound,
   readJsonBody,
   sendBinary,
@@ -75,12 +77,15 @@ import {
   rescanAssetsExif,
   scanDirectory,
   scheduleVariantCompletion,
+  type VariantCompletionManager,
 } from './import.js';
 import {
   isImageWidth,
+  isImportThumbWidth,
   readAssetImage,
   readImportThumb,
   type ImageWidth,
+  type ImportThumbWidth,
   type MediaSession,
   type ScanSessionEntry,
 } from './media.js';
@@ -144,6 +149,9 @@ function openEventStream(
   hub: EventHub,
   meta?: { readonly sid?: string },
 ): void {
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
   if (hub.isFull) {
     const payload = JSON.stringify({
       ok: false,
@@ -173,6 +181,8 @@ export interface RouterDeps {
   readonly hub: EventHub;
   /** 扫描会话与缩略图 LRU（studio-http.md §3 的 `/api/import/thumb/:sha`）。 */
   readonly media: MediaSession;
+  /** 受控后台派生补齐管理器（V-08 / P2-11）。 */
+  readonly variantCompletion?: VariantCompletionManager;
   /** 单块实时预览有界子资源 LRU（studio-http.md §3 的 `/api/blocks/preview-asset/:hash`）。 */
   readonly blockPreviewAssets?: BlockPreviewAssetStore;
   readonly startedAt: string;
@@ -256,36 +266,44 @@ export async function handleRequest(
 
   if (authMode === 'server-session') {
     if (deps.serverAuth === undefined) {
-      sendTransportFailure(res, {
-        status: 401,
-        body: { ok: false, errorKind: 'precondition', reason: 'session' },
-      });
+      sendTransportFailure(
+        res,
+        {
+          status: 401,
+          body: { ok: false, errorKind: 'precondition', reason: 'session' },
+        },
+        req,
+      );
       return;
     }
     const authFailure = await deps.serverAuth.checkRequestAuth(req, pathname, method);
     if (authFailure !== null) {
-      sendTransportFailure(res, authFailure);
+      sendTransportFailure(res, authFailure, req);
       return;
     }
   } else {
     const auth = checkAuth(req.headers, deps.token);
     if (auth !== null) {
-      sendTransportFailure(res, auth);
+      sendTransportFailure(res, auth, req);
       return;
     }
   }
 
   // 自托管模式下显式拦截 5 类桌面专属路由（鉴权后、业务分发前）。
   if (runtimeMode === 'server' && isDesktopOnlyRoute(pathname)) {
-    sendTransportFailure(res, {
-      status: 403,
-      body: {
-        ok: false,
-        errorKind: 'precondition',
-        reason: 'desktop-only',
-        precondition: { reason: 'desktop-only' },
+    sendTransportFailure(
+      res,
+      {
+        status: 403,
+        body: {
+          ok: false,
+          errorKind: 'precondition',
+          reason: 'desktop-only',
+          precondition: { reason: 'desktop-only' },
+        },
       },
-    });
+      req,
+    );
     return;
   }
 
@@ -501,6 +519,9 @@ export async function handleRequest(
     }
     if (authMode === 'server-session' && deps.serverAuth !== undefined) {
       const session = await deps.serverAuth.authenticateRequest(req);
+      if (res.destroyed || res.writableEnded) {
+        return;
+      }
       if (session === null) {
         sendTransportFailure(res, {
           status: 401,
@@ -848,7 +869,7 @@ export async function handleRequest(
   }
 
   // GET /api/import/thumb/:sha（studio-http.md §3）：只认本次扫描会话出现过的 sha，
-  // 不接受任何路径参数；渲染与 LRU 在 media.ts。
+  // 不接受任何路径参数；支持可选 ?width=128|480|960|1440（P3-05），渲染与 LRU 在 media.ts。
   const importThumb = /^\/api\/import\/thumb\/([^/]+)$/u.exec(pathname);
   if (importThumb !== null) {
     await respondRead(res, method, pathname, async () => {
@@ -859,12 +880,55 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      const result = await readImportThumb(deps.media, sha);
+      const rawWidth = url.searchParams.get('width');
+      let thumbWidth: ImportThumbWidth = 128;
+      if (rawWidth !== null) {
+        const parsed = Number(rawWidth);
+        if (!Number.isInteger(parsed) || !isImportThumbWidth(parsed)) {
+          sendEnvelope(res, usageFailure('width', '128 | 480 | 960 | 1440', rawWidth));
+          return;
+        }
+        thumbWidth = parsed;
+      }
+      const result = await readImportThumb(deps.media, sha, thumbWidth);
       if (!result.ok) {
         sendEnvelope(res, result);
         return;
       }
       sendBinary(res, result.value);
+    });
+    return;
+  }
+
+  // GET /api/tasks/:taskId（P2-17：SSE 断线重连后的构建/发布/同步任务状态查询）
+  const taskStatusMatch = /^\/api\/tasks\/([^/]+)$/u.exec(pathname);
+  if (taskStatusMatch !== null) {
+    await respondRead(res, method, pathname, () => {
+      if (hasEncodedTraversal(rawPathname)) {
+        sendTransportFailure(res, notFound(`${method} ${pathname}`));
+        return;
+      }
+      if (deps.service.root === null) {
+        sendEnvelope(res, notOpen());
+        return;
+      }
+      let taskId: string;
+      try {
+        taskId = decodeURIComponent(taskStatusMatch[1] ?? '');
+      } catch {
+        sendTransportFailure(res, notFound(`${method} ${pathname}`));
+        return;
+      }
+      const status = deps.service.taskRunner.getTaskStatus(taskId);
+      if (status === null) {
+        sendEnvelope(res, {
+          ok: false,
+          errorKind: 'precondition',
+          precondition: { reason: 'not-found', path: taskId },
+        });
+        return;
+      }
+      sendEnvelope(res, { ok: true, value: status });
     });
     return;
   }
@@ -1293,15 +1357,15 @@ export async function handleRequest(
   const uploadChunk = /^\/api\/upload\/([^/]+)\/chunk\/([^/]+)$/u.exec(pathname);
   if (uploadChunk !== null) {
     if (runtimeMode !== 'server' || deps.uploadManager === undefined) {
-      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
       return;
     }
     const uploadManager = deps.uploadManager;
     await respondBinaryChunkWrite(res, req, method, deps, async () => {
       const root = deps.service.root;
       if (root === null) {
-        req.resume();
-        sendEnvelope(res, notOpen());
+        const drained = discardRequestBodyBounded(req, MAX_DISCARD_BYTES);
+        sendEnvelopeWithHeaders(res, notOpen(), 200, drained ? {} : { connection: 'close' });
         return;
       }
       let uploadId: string;
@@ -1310,17 +1374,28 @@ export async function handleRequest(
         uploadId = decodeURIComponent(uploadChunk[1] ?? '');
         chunkIndex = decodeURIComponent(uploadChunk[2] ?? '');
       } catch {
-        req.resume();
-        sendTransportFailure(res, notFound(`${method} ${pathname}`));
+        sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
         return;
       }
       const outcome = await uploadManager.writeChunk(root, uploadId, chunkIndex, req);
       if (outcome.kind === 'transport') {
-        sendTransportFailure(res, outcome.failure);
+        sendTransportFailure(
+          res,
+          outcome.closeConnection === true
+            ? {
+                ...outcome.failure,
+                headers: { ...(outcome.failure.headers ?? {}), connection: 'close' },
+              }
+            : outcome.failure,
+        );
         return;
       }
       if (outcome.kind === 'envelope') {
-        sendEnvelope(res, outcome.envelope);
+        if (outcome.closeConnection === true) {
+          sendEnvelopeWithHeaders(res, outcome.envelope, 200, { connection: 'close' });
+        } else {
+          sendEnvelope(res, outcome.envelope);
+        }
         return;
       }
       sendEnvelope(res, { ok: true, value: outcome.value });
@@ -1332,7 +1407,7 @@ export async function handleRequest(
   const uploadCommit = /^\/api\/upload\/([^/]+)\/commit$/u.exec(pathname);
   if (uploadCommit !== null) {
     if (runtimeMode !== 'server' || deps.uploadManager === undefined) {
-      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
       return;
     }
     const uploadManager = deps.uploadManager;
@@ -1356,9 +1431,40 @@ export async function handleRequest(
           body,
           deps.service.importDeps,
           deps.service.backgroundDerivation,
+          deps.variantCompletion,
         ),
       );
     });
+    return;
+  }
+
+  // DELETE /api/upload/:uploadId（V-24：取消分片上传会话并安全清理临时目录）
+  const uploadCancel = /^\/api\/upload\/([^/]+)$/u.exec(pathname);
+  if (uploadCancel !== null && uploadCancel[1] !== 'init') {
+    if (runtimeMode !== 'server' || deps.uploadManager === undefined) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
+    if (method !== 'DELETE') {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
+    if (hasEncodedTraversal(rawPathname)) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
+    if (deps.service.root === null) {
+      sendEnvelope(res, notOpen());
+      return;
+    }
+    let uploadId: string;
+    try {
+      uploadId = decodeURIComponent(uploadCancel[1] ?? '');
+    } catch {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
+    sendEnvelope(res, await deps.uploadManager.cancelUpload(deps.service.root, uploadId));
     return;
   }
 
@@ -1370,7 +1476,7 @@ export async function handleRequest(
       deps.backupRestoreManager === undefined ||
       deps.pinnedProjectRoot === undefined
     ) {
-      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
       return;
     }
     const restoreManager = deps.backupRestoreManager;
@@ -1382,17 +1488,28 @@ export async function handleRequest(
         restoreId = decodeURIComponent(restoreChunk[1] ?? '');
         chunkIndex = decodeURIComponent(restoreChunk[2] ?? '');
       } catch {
-        req.resume();
-        sendTransportFailure(res, notFound(`${method} ${pathname}`));
+        sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
         return;
       }
       const outcome = await restoreManager.writeChunk(targetRoot, restoreId, chunkIndex, req);
       if (outcome.kind === 'transport') {
-        sendTransportFailure(res, outcome.failure);
+        sendTransportFailure(
+          res,
+          outcome.closeConnection === true
+            ? {
+                ...outcome.failure,
+                headers: { ...(outcome.failure.headers ?? {}), connection: 'close' },
+              }
+            : outcome.failure,
+        );
         return;
       }
       if (outcome.kind === 'envelope') {
-        sendEnvelope(res, outcome.envelope);
+        if (outcome.closeConnection === true) {
+          sendEnvelopeWithHeaders(res, outcome.envelope, 200, { connection: 'close' });
+        } else {
+          sendEnvelope(res, outcome.envelope);
+        }
         return;
       }
       sendEnvelope(res, { ok: true, value: outcome.value });
@@ -1409,7 +1526,7 @@ export async function handleRequest(
       deps.pinnedProjectRoot === undefined ||
       deps.lifecycleMutex === undefined
     ) {
-      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
       return;
     }
     const restoreManager = deps.backupRestoreManager;
@@ -1432,6 +1549,9 @@ export async function handleRequest(
           service: deps.service,
           hub: deps.hub,
           mutex: lifecycleMutex,
+          ...(deps.variantCompletion === undefined
+            ? {}
+            : { variantCompletion: deps.variantCompletion }),
         }),
       );
     });
@@ -1685,8 +1805,10 @@ export async function handleRequest(
           sendEnvelope(res, usageFailure('root', 'string', describeType(root)));
           return;
         }
+        await deps.variantCompletion?.cancelAndWait();
         const opened = await deps.service.open(root);
         if (opened.ok && deps.service.root !== null) {
+          deps.media.clear();
           await deps.onProjectOpened?.(deps.service.root);
         }
         sendEnvelope(res, opened);
@@ -2215,9 +2337,13 @@ export async function handleRequest(
           deps.service.importDeps,
         );
         // 性能批（站长 2026-10-26 拍板）：导入期只出最小档缩略图（响应此刻就回），
-        // 完整派生档锁外后台补全——fire-and-forget，不进信封不阻塞；单测关掉此开关。
+        // 完整派生档锁外走受控队列后台补全并广播 assets.variants_ready（V-08 / P2-11）。
         if (applied.ok && deps.service.backgroundDerivation && deps.service.root !== null) {
-          scheduleVariantCompletion(deps.service.root, applied.value.imported);
+          scheduleVariantCompletion(
+            deps.service.root,
+            applied.value.imported,
+            deps.variantCompletion,
+          );
         }
         sendEnvelope(res, applied);
       });
@@ -2876,8 +3002,7 @@ async function respondBinaryChunkWrite(
     (deps.adminOrigin !== undefined ? normalizeOrigin(deps.adminOrigin) : null);
   const csrfFailure = checkBinaryChunkCsrf(method, req.headers, { expectedOrigin });
   if (csrfFailure !== null) {
-    req.resume();
-    sendTransportFailure(res, csrfFailure);
+    sendTransportFailure(res, csrfFailure, req);
     return;
   }
   await handle();

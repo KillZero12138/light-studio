@@ -11,7 +11,7 @@
  * 鉴权与来路门在路由分发之前（auth.ts），本文件不重复判定。
  */
 
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,6 +19,8 @@ import { AssetSchema, effectiveAssetDimensions, type Asset } from '@psb/core-sch
 import {
   VARIANT_ENCODER_VERSION,
   planVariants,
+  protectionParamsDigest,
+  readDirectoryDigest,
   readImageMeta,
   renderVariants,
   sha256Hex,
@@ -30,9 +32,11 @@ import {
   publicDirPath,
   readProjectDocument,
   resolveSafeOriginalPath,
+  rmWithRetry,
 } from '@psb/project-io';
 import { loadContentTolerant, resolveProjectAssetProtection } from '@psb/skill-cli';
 
+import { DERIVE_POOL } from './import.js';
 import { failureOf, ioFailure } from './state.js';
 import type { StudioFailure } from './types.js';
 
@@ -44,6 +48,14 @@ export function isImageWidth(value: number): value is ImageWidth {
   return (IMAGE_WIDTHS as readonly number[]).includes(value);
 }
 
+/** `/api/import/thumb/:sha` 允许的宽度白名单（P3-05 / ImportLightbox 1440px 支持）。 */
+export const IMPORT_THUMB_WIDTHS = [128, 480, 960, 1440] as const;
+export type ImportThumbWidth = (typeof IMPORT_THUMB_WIDTHS)[number];
+
+export function isImportThumbWidth(value: number): value is ImportThumbWidth {
+  return (IMPORT_THUMB_WIDTHS as readonly number[]).includes(value);
+}
+
 /** 未启用保护的常规派生图与原件：路径内容寻址不可变（studio-http.md §3）。 */
 const IMAGE_CACHE_CONTROL = 'private, max-age=86400, immutable';
 
@@ -53,9 +65,15 @@ const PROTECTED_IMAGE_CACHE_CONTROL = 'private, no-cache';
 /** 导入缩略图属于一次扫描会话，不跨会话缓存。 */
 const THUMB_CACHE_CONTROL = 'no-store';
 
-const THUMB_WIDTH = 128;
+const THUMB_WIDTH: ImportThumbWidth = 128;
 const THUMB_LRU_CAPACITY = 256;
+const SCAN_SESSION_CAPACITY = 5_000;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+
+/** 并发按需 WebP 回退渲染去重表，避免同一素材 50 路并发重复解码（V-15）。 */
+const inFlightFallbackRenders = new Map<string, Promise<MediaResult<BinaryPayload> | null>>();
+/** 并发导入缩略图渲染去重表（V-15）。 */
+const inFlightThumbRenders = new Map<string, Promise<MediaResult<Buffer>>>();
 
 export interface BinaryPayload {
   readonly bytes: Buffer;
@@ -83,35 +101,63 @@ export class MediaSession {
   private scan = new Map<string, ScanSessionEntry>();
   private readonly thumbs = new Map<string, Buffer>();
 
-  constructor(private readonly thumbCapacity = THUMB_LRU_CAPACITY) {}
+  constructor(
+    private readonly thumbCapacity = THUMB_LRU_CAPACITY,
+    private readonly scanCapacity = SCAN_SESSION_CAPACITY,
+  ) {}
 
   replaceScan(entries: Iterable<readonly [string, ScanSessionEntry]>): void {
-    this.scan = new Map(entries);
+    this.scan = new Map();
+    this.mergeScan(entries);
   }
 
   mergeScan(entries: Iterable<readonly [string, ScanSessionEntry]>): void {
     for (const [sha, entry] of entries) {
+      this.scan.delete(sha);
       this.scan.set(sha, entry);
+      while (this.scan.size > this.scanCapacity) {
+        const oldest = this.scan.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        this.scan.delete(oldest);
+      }
     }
   }
 
-  scanEntry(sha: string): ScanSessionEntry | undefined {
-    return this.scan.get(sha);
+  clear(): void {
+    this.scan.clear();
+    this.thumbs.clear();
   }
 
-  getThumb(sha: string): Buffer | undefined {
-    const cached = this.thumbs.get(sha);
+  scanEntry(sha: string): ScanSessionEntry | undefined {
+    const entry = this.scan.get(sha);
+    if (entry !== undefined) {
+      this.scan.delete(sha);
+      this.scan.set(sha, entry);
+    }
+    return entry;
+  }
+
+  private thumbKey(sha: string, width: ImportThumbWidth): string {
+    return width === THUMB_WIDTH ? sha : `${sha}:${String(width)}`;
+  }
+
+  getThumb(sha: string, width: ImportThumbWidth = THUMB_WIDTH): Buffer | undefined {
+    const key = this.thumbKey(sha, width);
+    const cached = this.thumbs.get(key);
     if (cached !== undefined) {
       // Map 的插入顺序即 LRU 顺序：命中后移到末尾。
-      this.thumbs.delete(sha);
-      this.thumbs.set(sha, cached);
+      this.thumbs.delete(key);
+      this.thumbs.set(key, cached);
     }
     return cached;
   }
 
-  setThumb(sha: string, bytes: Buffer): void {
-    this.thumbs.delete(sha);
-    this.thumbs.set(sha, bytes);
+  setThumb(sha: string, bytes: Buffer, width: ImportThumbWidth = THUMB_WIDTH): void {
+    const key = this.thumbKey(sha, width);
+    this.thumbs.delete(key);
+    this.thumbs.set(key, bytes);
     while (this.thumbs.size > this.thumbCapacity) {
       const oldest = this.thumbs.keys().next().value;
       if (oldest === undefined) {
@@ -124,6 +170,11 @@ export class MediaSession {
   /** 只给测试断言容量用。 */
   get thumbCount(): number {
     return this.thumbs.size;
+  }
+
+  /** 只给测试断言扫描表上限用。 */
+  get scanCount(): number {
+    return this.scan.size;
   }
 }
 
@@ -198,16 +249,21 @@ export async function readAssetImage(
   const rotation = asset.rotation ?? 0;
   const protection = await resolveAssetProtection(root, asset);
   const protectionActive = protection !== undefined;
+  const sidecarActive = protectionActive || rotation !== 0;
+  const expectedDigest = sidecarActive ? protectionParamsDigest(protection, rotation) : null;
   const variant = await findVariant(root, asset.sha256, width);
-  // 若存在旋转或无损保护，派生目录必须含 .psb-digest 才代表已完成重绘；
-  // 防止外部修改 settings/rotation 但尚未重绘时误吐出未旋转或无水印旧档位。
-  if (
+  // 严格比对 `.psb-digest` 实际内容与 `protectionParamsDigest(protection, rotation)`（V-06）：
+  // - 开启保护或旋转时，摘要缺失或不相等一律拒绝命中缓存；
+  // - 未开启保护且未旋转时，目录残留旧 `.psb-digest` 同样拒绝命中（防止关闭水印/复位旋转后继续吐出旧图）。
+  const digestMatches =
     variant !== null &&
-    (rotation === 0 || variant.hasProtection) &&
-    (!protectionActive || variant.hasProtection)
-  ) {
+    (sidecarActive
+      ? variant.actualDigest !== null && variant.actualDigest === expectedDigest
+      : !variant.hasDigestFile && variant.actualDigest === null);
+
+  if (variant !== null && digestMatches) {
     const degraded = isDegradedVariantWidth(asset, rotation, width, variant.width);
-    if (variant.hasProtection || rotation !== 0) {
+    if (sidecarActive) {
       const contentTag = sha256Hex(variant.bytes).slice(0, 12);
       return {
         ok: true,
@@ -230,12 +286,19 @@ export async function readAssetImage(
     };
   }
 
-  if (rotation !== 0 || protectionActive || isNonBrowserRenderableMime(asset.mime)) {
-    const renderedFallback = await renderAssetWebpFallback(root, asset, width, protection);
+  const staleSidecarMismatch = variant !== null && !digestMatches;
+  if (sidecarActive || staleSidecarMismatch || isNonBrowserRenderableMime(asset.mime)) {
+    const renderedFallback = await renderAssetWebpFallbackDedup(
+      root,
+      asset,
+      width,
+      protection,
+      expectedDigest,
+    );
     if (renderedFallback !== null) {
       return renderedFallback;
     }
-    if (rotation !== 0 || protectionActive) {
+    if (sidecarActive) {
       // rotation 非 0 或保护开启时严禁将未旋转/未加保护的原片字节直接原样吐给前端！
       return ioFailure(new Error(`无法实时渲染受保护预览图：${asset.originalPath}`));
     }
@@ -256,10 +319,11 @@ export async function readAssetImage(
   };
 }
 
-/** `GET /api/import/thumb/:sha`。 */
+/** `GET /api/import/thumb/:sha`（支持可选 `?width=128|480|960|1440`，默认 128）。 */
 export async function readImportThumb(
   session: MediaSession,
   rawSha: string,
+  width: ImportThumbWidth = THUMB_WIDTH,
 ): Promise<MediaResult<BinaryPayload>> {
   if (!SHA256_PATTERN.test(rawSha)) {
     return notFound();
@@ -269,7 +333,7 @@ export async function readImportThumb(
     return notFound();
   }
 
-  const cached = session.getThumb(rawSha);
+  const cached = session.getThumb(rawSha, width);
   if (cached !== undefined) {
     return {
       ok: true,
@@ -277,11 +341,21 @@ export async function readImportThumb(
     };
   }
 
-  const rendered = await renderImportThumb(entry, rawSha);
+  const dedupKey = `${rawSha}:${String(width)}:${entry.path}`;
+  let inflight = inFlightThumbRenders.get(dedupKey);
+  if (inflight === undefined) {
+    inflight = renderImportThumb(entry, rawSha, width).finally(() => {
+      if (inFlightThumbRenders.get(dedupKey) === inflight) {
+        inFlightThumbRenders.delete(dedupKey);
+      }
+    });
+    inFlightThumbRenders.set(dedupKey, inflight);
+  }
+  const rendered = await inflight;
   if (!rendered.ok) {
     return rendered;
   }
-  session.setThumb(rawSha, rendered.value);
+  session.setThumb(rawSha, rendered.value, width);
   return {
     ok: true,
     value: {
@@ -323,7 +397,8 @@ async function findVariant(
 ): Promise<{
   readonly bytes: Buffer;
   readonly width: number;
-  readonly hasProtection: boolean;
+  readonly actualDigest: string | null;
+  readonly hasDigestFile: boolean;
 } | null> {
   const dir = join(publicDirPath(root), sha256);
   let names: string[];
@@ -332,7 +407,8 @@ async function findVariant(
   } catch {
     return null;
   }
-  const hasProtection = names.includes('.psb-digest');
+  const hasDigestFile = names.includes('.psb-digest');
+  const actualDigest = hasDigestFile ? await readDirectoryDigest(dir) : null;
   const widths = [
     ...new Set(
       names
@@ -348,7 +424,8 @@ async function findVariant(
       return {
         bytes: await readFile(join(dir, `${String(width)}.webp`)),
         width,
-        hasProtection,
+        actualDigest,
+        hasDigestFile,
       };
     } catch {
       // 这一档读不出来就试下一档；全部失败回原件。
@@ -382,9 +459,30 @@ function isNonBrowserRenderableMime(mime: string): boolean {
   return mime === 'image/heic' || mime === 'image/tiff' || mime.startsWith('image/x-');
 }
 
+function renderAssetWebpFallbackDedup(
+  root: string,
+  asset: Asset,
+  width: ImageWidth,
+  protection: VariantProtectionConfig | undefined,
+  expectedDigest: string | null,
+): Promise<MediaResult<BinaryPayload> | null> {
+  const key = `${root}\0${asset.id}\0${String(width)}\0${expectedDigest ?? 'plain'}\0${asset.sha256}`;
+  const existing = inFlightFallbackRenders.get(key);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const promise = renderAssetWebpFallback(root, asset, width, protection).finally(() => {
+    if (inFlightFallbackRenders.get(key) === promise) {
+      inFlightFallbackRenders.delete(key);
+    }
+  });
+  inFlightFallbackRenders.set(key, promise);
+  return promise;
+}
+
 /**
- * 浏览器不可直渲格式（HEIC / TIFF / 相机 RAW）或开启旋转/保护时在缺少派生图时按需临时生成单档 WebP 回退。
- * 原件不存在先返回 `not-found`；编码/解码失败时返回 `null` 由外层决定是否报错或回退原件。
+ * 浏览器不可直渲格式（HEIC / TIFF / 相机 RAW）或开启旋转/保护/摘要失配时按需临时生成单档 WebP 回退。
+ * 单次读盘共享 `sourceBuffer` 并走 `DERIVE_POOL` 并发上限（V-15）；原件不存在先返回 `not-found`。
  */
 async function renderAssetWebpFallback(
   root: string,
@@ -407,7 +505,8 @@ async function renderAssetWebpFallback(
   let dir: string | null = null;
   try {
     const rotation = asset.rotation ?? 0;
-    const meta = await readImageMeta(target);
+    const sourceBuffer = await readFile(target);
+    const meta = await readImageMeta(target, { sourceBuffer });
     const effective = effectiveAssetDimensions({
       width: meta.width,
       height: meta.height,
@@ -429,10 +528,12 @@ async function renderAssetWebpFallback(
         sha256: asset.sha256,
         outDir: dir,
         naming: 'public',
+        sourceBuffer,
         ...(protection === undefined ? {} : { protection }),
         ...(rotation === 0 ? {} : { rotation }),
       },
       plan,
+      DERIVE_POOL,
     );
     const variant = rendered.variants[0];
     if (variant === undefined) {
@@ -464,26 +565,27 @@ async function renderAssetWebpFallback(
     return null;
   } finally {
     if (dir !== null) {
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      await rmWithRetry(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 }
 
 /**
- * 单档 128px/WebP 缩略图：临时目录 → renderVariants → 读入内存 → 删目录。
- * 源图比 128 窄时不放大（withoutEnlargement 在 media 里），宽度取源宽。
+ * 单档 WebP 缩略图：临时目录 → renderVariants（走共享 DERIVE_POOL）→ 读入内存 → 删目录。
+ * 源图比目标窄时不放大（withoutEnlargement 在 media 里），宽度取源宽。
  */
 async function renderImportThumb(
   entry: ScanSessionEntry,
   sha256: string,
+  targetWidth: ImportThumbWidth,
 ): Promise<MediaResult<Buffer>> {
-  const width = Math.max(1, Math.min(THUMB_WIDTH, Math.floor(entry.width)));
+  const width = Math.max(1, Math.min(targetWidth, Math.floor(entry.width)));
   const plan: VariantPlan = {
     sourceWidth: entry.width,
     sourceHeight: entry.height,
     widths: [width],
     formats: ['webp'],
-    maxWidth: THUMB_WIDTH,
+    maxWidth: targetWidth,
     encoderVersion: VARIANT_ENCODER_VERSION,
   };
 
@@ -493,6 +595,7 @@ async function renderImportThumb(
     const rendered = await renderVariants(
       { absPath: entry.path, sha256, outDir: dir, naming: 'public' },
       plan,
+      DERIVE_POOL,
     );
     const variant = rendered.variants[0];
     if (variant === undefined) {
@@ -503,7 +606,7 @@ async function renderImportThumb(
     return ioFailure(error);
   } finally {
     if (dir !== null) {
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      await rmWithRetry(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 }

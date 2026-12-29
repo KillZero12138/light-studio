@@ -354,7 +354,7 @@ describe('真实锁 v2 失败补偿', () => {
     expect(await workNames(root)).toEqual(worksBefore);
   });
 
-  it('T7b 派生失败留下有效原件；原件字节被改坏后重导必须拒绝；删除坏原件后才成功', async () => {
+  it('T7b 派生失败不残留孤儿原件；外部预置坏原件重导必须拒绝；删除坏原件后才成功', async () => {
     const root = await makeV2Root('v2-apply-t7b');
     const photos = await photoDir('v2-apply-t7b-photos', 'foxtrot.png', 8, 8, 220);
     const assetsBefore = await readFile(join(root, 'content', 'assets.json'));
@@ -364,8 +364,7 @@ describe('真实锁 v2 失败补偿', () => {
     const sourceBytes = await readFile(photos.file);
     const original = join(root, 'assets', 'originals', `${sourceSha}.png`);
 
-    // 注入：assets/public 换成同名文件 → writePublicVariants 失败。此刻原件已复制、
-    // 索引重写（后于缩略图）未发生。
+    // 注入：assets/public 换成同名文件 → writePublicVariants 失败。此刻 V-13 必须回滚清理本次新建的原件，不漏孤儿。
     await rm(join(root, 'assets', 'public'), { recursive: true, force: true });
     await writeFile(join(root, 'assets', 'public'), '占位', 'utf8');
     const failure = expectEnvFailure(
@@ -373,15 +372,16 @@ describe('真实锁 v2 失败补偿', () => {
     );
     expect(failure.params?.reason).toBe('io-error');
 
-    // 派生失败的遗留态：索引未写、作品零新增、零提交；原件已落且字节有效。
+    // 派生失败的回滚态：索引未写、作品零新增、零提交，且本次新建原件已清理。
     expect(await readFile(join(root, 'content', 'assets.json'))).toEqual(assetsBefore);
     expect(await workNames(root)).toEqual(worksBefore);
     expect(gitCommitCount(root)).toBe(commitsBefore);
-    expect(await readFile(original)).toEqual(sourceBytes);
+    await expect(readFile(original)).rejects.toThrow();
 
-    // 把遗留原件字节改坏。恢复 public 目录后重导同一源文件：内容寻址名相同但
+    // 外部在目标路径预置损坏原件字节。恢复 public 目录后重导同一源文件：内容寻址名相同但
     // 盘上字节不匹配，必须拒绝；不能按文件名复用，也不能覆盖坏原件。
     const junk = Buffer.from('garbage-original-bytes-for-integrity-proof');
+    await mkdir(join(root, 'assets', 'originals'), { recursive: true });
     await writeFile(original, junk);
     await rm(join(root, 'assets', 'public'), { force: true });
     const rejected = await applyImport(

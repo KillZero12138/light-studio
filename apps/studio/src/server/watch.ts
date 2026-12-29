@@ -19,18 +19,30 @@
 
 import { watch, type FSWatcher } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
-const IGNORED_ROOTS = ['dist', '.git', '.studio', 'node_modules'] as const;
+const IGNORED_ROOTS = [
+  'dist',
+  '.git',
+  '.studio',
+  '.txn',
+  '.trash',
+  'exports',
+  'assets/public',
+  'node_modules',
+] as const;
 const IGNORED_FILES = new Set(['.lock']);
 export const WATCH_DEBOUNCE_MS = 300;
 const DEBOUNCE_MS = WATCH_DEBOUNCE_MS;
 /** 自己刚写过的路径，在这段时间内不再广播（毫秒）。 */
 const SELF_WRITE_WINDOW_MS = 1_500;
+const SELF_WRITTEN_PRUNE_THRESHOLD = 128;
 
 export class ProjectWatcher {
   private watcher: FSWatcher | null = null;
   private root = '';
+  private stopped = true;
+  private generation = 0;
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly selfWritten = new Map<string, number>();
 
@@ -44,6 +56,8 @@ export class ProjectWatcher {
   start(root: string): void {
     this.stop();
     this.root = root;
+    this.stopped = false;
+    this.generation += 1;
     try {
       this.watcher = watch(root, { recursive: true }, (_event, filename) => {
         this.enqueue(filename);
@@ -57,8 +71,11 @@ export class ProjectWatcher {
 
   /** 本服务刚写过的文件（相对项目根、POSIX 分隔）：窗口期内不再广播；父目录一并压住。 */
   suppress(paths: readonly string[]): void {
-    const expiry = this.now() + SELF_WRITE_WINDOW_MS;
-    for (const path of paths) {
+    const currentNow = this.now();
+    this.pruneExpiredSelfWritten(currentNow);
+    const expiry = currentNow + SELF_WRITE_WINDOW_MS;
+    for (const rawPath of paths) {
+      const path = rawPath.split('\\').join('/').replace(/^\.\//u, '');
       this.selfWritten.set(path, expiry);
       let parent = dirname(path);
       while (parent.length > 0 && parent !== '.' && parent !== '/') {
@@ -73,6 +90,8 @@ export class ProjectWatcher {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.generation += 1;
     for (const timer of this.timers.values()) {
       clearTimeout(timer);
     }
@@ -83,8 +102,19 @@ export class ProjectWatcher {
     this.root = '';
   }
 
+  private pruneExpiredSelfWritten(nowMs: number): void {
+    if (this.selfWritten.size < SELF_WRITTEN_PRUNE_THRESHOLD) {
+      return;
+    }
+    for (const [key, expiry] of this.selfWritten.entries()) {
+      if (expiry <= nowMs) {
+        this.selfWritten.delete(key);
+      }
+    }
+  }
+
   private enqueue(filename: string | null): void {
-    if (filename === null || filename.length === 0) {
+    if (this.stopped || filename === null || filename.length === 0) {
       return;
     }
     const relative = filename.split('\\').join('/').replace(/^\.\//u, '');
@@ -101,13 +131,14 @@ export class ProjectWatcher {
     // 锚定事件到达时刻：防抖回调可能被负载拖到抑制窗口之外才执行，到期判定要用到达时刻
     // 推算的名义到期点，而不是回调真正跑起来的墙钟（见 emitIfFresh）。
     const arrivedAt = this.now();
+    const generation = this.generation;
     const pending = this.timers.get(relative);
     if (pending !== undefined) {
       clearTimeout(pending);
     }
     const timer = setTimeout(() => {
       this.timers.delete(relative);
-      void this.emitIfFresh(relative, arrivedAt);
+      void this.emitIfFresh(relative, arrivedAt, generation);
     }, DEBOUNCE_MS);
     timer.unref();
     this.timers.set(relative, timer);
@@ -120,7 +151,14 @@ export class ProjectWatcher {
    * 2. 目录自身的事件（Windows 报「目录内变化」时的噪声）；
    * 3. 文件已经被删（防抖窗口内被清理的中转文件）——读不到就不广播。
    */
-  private async emitIfFresh(relative: string, arrivedAt: number): Promise<void> {
+  private async emitIfFresh(
+    relative: string,
+    arrivedAt: number,
+    generation: number,
+  ): Promise<void> {
+    if (this.stopped || this.generation !== generation) {
+      return;
+    }
     const expiry = this.selfWritten.get(relative);
     if (expiry !== undefined) {
       // 用「到达 + 防抖」的名义到期点比窗口，不用 this.now()：高负载下防抖回调可能被拖到
@@ -134,10 +172,16 @@ export class ProjectWatcher {
     }
     try {
       const info = await stat(join(this.root, ...relative.split('/')));
+      if (this.stopped || this.generation !== generation) {
+        return;
+      }
       if (info.isDirectory()) {
         return;
       }
     } catch {
+      return;
+    }
+    if (this.stopped || this.generation !== generation) {
       return;
     }
     this.onChange(relative);
@@ -171,9 +215,15 @@ function isCollabWatchedPath(relative: string): boolean {
   );
 }
 
-/** 目录本身与目录下的东西都算（`dist` 与 `dist/…` 都不进事件）；`.tmp` 是原子写的中转文件。 */
+/** 目录本身与目录下的东西都算（`dist` 与 `dist/…` 都不进事件）；`.tmp` 与 `.*.importing` 是中转文件。 */
 function isIgnored(relative: string): boolean {
-  if (IGNORED_FILES.has(relative) || relative.endsWith('.tmp')) {
+  const base = basename(relative);
+  if (
+    IGNORED_FILES.has(relative) ||
+    relative.endsWith('.tmp') ||
+    base.includes('.tmp.') ||
+    (base.startsWith('.') && base.endsWith('.importing'))
+  ) {
     return true;
   }
   return IGNORED_ROOTS.some((root) => relative === root || relative.startsWith(`${root}/`));

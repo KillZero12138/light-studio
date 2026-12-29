@@ -506,7 +506,7 @@ describe('自托管模式 ②：3 步断点分片上传、四重 CSRF 与配额�
     });
     availableBytes = 10 * 1024 * 1024 * 1024;
 
-    // 3. `.lock` 并发冲突时 commit 返回 locked 并立即清理临时分片目录
+    // 3. `.lock` 并发冲突时 commit 返回 locked 并保留临时分片目录供锁释放后重试（V-11）
     const pngBytes = makePng(16, 16, 90);
     const lockInit = (await (
       await fetch(`${server.url}/api/upload/init`, {
@@ -550,8 +550,20 @@ describe('自托管模式 ②：3 步断点分片上传、四重 CSRF 与配额�
       body: JSON.stringify({}),
     });
     expect(await commitLocked.json()).toMatchObject({ ok: false, errorKind: 'locked' });
-    expect(existsSync(join(root, '.studio', 'uploads', lockInit.value.uploadId))).toBe(false);
+    expect(existsSync(join(root, '.studio', 'uploads', lockInit.value.uploadId))).toBe(true);
     await rm(lockFile, { force: true });
+
+    // 锁释放后直接重试 /commit 无需重传分片，且完成后清理临时目录
+    const commitRetry = await fetch(`${server.url}/api/upload/${lockInit.value.uploadId}/commit`, {
+      method: 'POST',
+      headers: { cookie, origin: ADMIN_ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(await commitRetry.json()).toMatchObject({
+      ok: true,
+      value: { duplicate: false },
+    });
+    expect(existsSync(join(root, '.studio', 'uploads', lockInit.value.uploadId))).toBe(false);
 
     // 4. 启动时清理超过 24 小时的孤儿目录（保留未过期目录）
     await server.close();
