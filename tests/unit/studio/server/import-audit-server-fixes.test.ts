@@ -7,8 +7,9 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -25,6 +26,7 @@ import {
   writeFrontMatter,
   writeProjectV2,
 } from '../../../../packages/project-io/src/index.js';
+import { loadContentTolerant } from '../../../../packages/skill-cli/src/index.js';
 import {
   applyImport,
   completePublicVariants,
@@ -1073,5 +1075,161 @@ describe('Wave 2 fix-server 回归测试 ①', () => {
     expect(cancelled).toEqual({ ok: true, value: { uploadId, cancelled: true } });
     // ensure tmpdir import isn't unused
     expect(typeof tmpdir()).toBe('string');
+  });
+
+  it('P2-23 & V-06: Logo 水印指向缺失或不支持的 SVG 且无降级文字时，GET /api/asset/:id/image 与 applyImport 均明确报错且绝不泄露无水印图', async () => {
+    const srv = await setupServerAuthed('p2-23-broken-logo');
+    cleanups.push(async () => {
+      await srv.server.close();
+      await rm(srv.root, { recursive: true, force: true });
+    });
+
+    // 1. 先在无水印下导入一张图（留下未加水印的 480.webp 与原件）
+    const pngExisting = makePng(64, 48, 120);
+    const up = await uploadSingleChunk({
+      serverUrl: srv.server.url,
+      cookie: srv.cookie,
+      fileName: 'existing.png',
+      mime: 'image/png',
+      bytes: pngExisting,
+    });
+    expect(up.commitJson).toMatchObject({ ok: true });
+    const existingId = (up.commitJson?.['value'] as { assetId: string }).assetId;
+
+    // 2. 开启 Logo 水印且无降级文字，先指向缺失文件
+    const writeLogoWatermark = async (logoPath: string): Promise<void> => {
+      await writeProjectV2(srv.root, {
+        schemaVersion: 2,
+        site: {
+          name: 'Broken Logo Site',
+          author: 'Test',
+          sourceLocale: 'zh-CN',
+          locales: ['zh-CN'],
+          styleFamily: null,
+          favicon: null,
+          footer: { 'zh-CN': '' },
+          basePath: '',
+        },
+        settings: {
+          params: { enabled: true },
+          mediaProtection: {
+            watermark: {
+              enabled: true,
+              mode: 'logo',
+              text: '',
+              logoPath,
+              position: 'bottom-right',
+              opacity: 0.6,
+              scale: 0.2,
+              margin: 0.04,
+            },
+          },
+        },
+        navigation: [],
+        addresses: { 'zh-CN': {} },
+      });
+    };
+
+    await writeLogoWatermark('missing-logo.png');
+    const missingLogoRes = await fetch(
+      `${srv.server.url}/api/asset/${existingId}/image?width=480`,
+      {
+        headers: { cookie: srv.cookie, origin: ADMIN_ORIGIN },
+      },
+    );
+    expect(missingLogoRes.headers.get('content-type')).toContain('application/json');
+    expect(await missingLogoRes.json()).toMatchObject({ ok: false, errorKind: 'env' });
+
+    // 3. 写入不支持的 SVG 作为 logoPath，再次验证 GET /api/asset/:id/image 与 applyImport 均拒绝并零泄漏
+    await writeFile(
+      join(srv.root, 'logo.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>',
+      'utf8',
+    );
+    await writeLogoWatermark('logo.svg');
+
+    const svgLogoImgRes = await fetch(`${srv.server.url}/api/asset/${existingId}/image?width=480`, {
+      headers: { cookie: srv.cookie, origin: ADMIN_ORIGIN },
+    });
+    expect(svgLogoImgRes.headers.get('content-type')).toContain('application/json');
+    expect(await svgLogoImgRes.json()).toMatchObject({ ok: false, errorKind: 'env' });
+
+    const importDir = await freshDir('p2-23-import-src');
+    cleanups.push(() => rm(importDir, { recursive: true, force: true }));
+    await mkdir(importDir, { recursive: true });
+    const newPhotoPath = join(importDir, 'new-photo.png');
+    const newPhotoBytes = makePng(48, 48, 210);
+    const newPhotoSha = sha256Buf(newPhotoBytes);
+    await writeFile(newPhotoPath, newPhotoBytes);
+    const assetsBefore = await readFile(join(srv.root, 'content', 'assets.json'), 'utf8');
+
+    const importRes = await applyImport(
+      srv.root,
+      { directory: importDir, files: [newPhotoPath] },
+      {
+        appVersion: '0.0.0-test',
+        now: () => FIXED_NOW,
+        newId: () => '01JD8Q2W3X4Y5Z6A7B8C9DL001',
+        onFilesWritten: () => {},
+      },
+    );
+    expect(importRes.ok).toBe(false);
+    if (!importRes.ok) {
+      expect(importRes.errorKind).toBe('env');
+    }
+    expect(existsSync(join(srv.root, 'assets', 'originals', `${newPhotoSha}.png`))).toBe(false);
+    expect(existsSync(join(srv.root, 'assets', 'public', newPhotoSha))).toBe(false);
+    expect(await readFile(join(srv.root, 'content', 'assets.json'), 'utf8')).toBe(assetsBefore);
+  });
+
+  it('V-16: apps/studio/src/server 所有 loadContentTolerant 调用均显式禁用资产字节全量扫描', async () => {
+    const serverRoot = join(
+      dirname(fileURLToPath(import.meta.url)),
+      '..',
+      '..',
+      '..',
+      '..',
+      'apps',
+      'studio',
+      'src',
+      'server',
+    );
+    const tsFiles: string[] = [];
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+          tsFiles.push(full);
+        }
+      }
+    };
+    await walk(serverRoot);
+
+    let callCount = 0;
+    for (const file of tsFiles) {
+      const src = await readFile(file, 'utf8');
+      const matches = src.matchAll(/loadContentTolerant\([\s\S]*?\)/gu);
+      for (const match of matches) {
+        callCount += 1;
+        expect(match[0], `${file} 存在未传 includeAssetBytes: false 的调用`).toContain(
+          'includeAssetBytes: false',
+        );
+      }
+    }
+    expect(callCount).toBeGreaterThanOrEqual(16);
+
+    // 对照验证 includeAssetBytes: false 确实跳过 assets/public/** 哈希
+    const root = await createV2Site('v16-skip-asset-bytes');
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const unrelatedDir = join(root, 'assets', 'public', 'a'.repeat(64));
+    await mkdir(unrelatedDir, { recursive: true });
+    await writeFile(join(unrelatedDir, '480.webp'), Buffer.from('dummy-unrelated-webp'));
+
+    const fast = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
+    expect(fast.value.sourceFiles.some((f) => f.path.startsWith('assets/'))).toBe(false);
+    const full = await loadContentTolerant(root, { skipPages: true });
+    expect(full.value.sourceFiles.some((f) => f.path.startsWith('assets/public/'))).toBe(true);
   });
 });

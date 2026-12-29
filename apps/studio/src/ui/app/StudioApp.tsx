@@ -1184,7 +1184,17 @@ export function StudioApp(props: StudioAppProps): ReactElement {
               void client
                 .taskStatus(activeBuildId)
                 .then((res) => {
-                  if (!aliveRef.current || !res.ok || buildTaskRef.current?.id !== activeBuildId) {
+                  if (!aliveRef.current || buildTaskRef.current?.id !== activeBuildId) {
+                    return;
+                  }
+                  if (!res.ok) {
+                    if (
+                      res.errorKind === 'precondition' &&
+                      (res.precondition?.reason === 'not-found' || res.reason === 'not-found')
+                    ) {
+                      buildTaskRef.current = null;
+                      setBuild(initialBuildView);
+                    }
                     return;
                   }
                   const info = res.value;

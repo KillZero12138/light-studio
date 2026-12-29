@@ -427,7 +427,17 @@ export function PublishPanel(props: PublishPanelProps): ReactElement {
           void client
             .taskStatus(activeId)
             .then((res) => {
-              if (!alive || !res.ok || task.current?.id !== activeId) {
+              if (!alive || task.current?.id !== activeId) {
+                return;
+              }
+              if (!res.ok) {
+                if (
+                  res.errorKind === 'precondition' &&
+                  (res.precondition?.reason === 'not-found' || res.reason === 'not-found')
+                ) {
+                  task.current = null;
+                  setAction(initialPublishAction);
+                }
                 return;
               }
               const info = res.value;

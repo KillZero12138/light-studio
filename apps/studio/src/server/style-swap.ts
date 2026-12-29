@@ -989,7 +989,10 @@ export async function executeStyleSwap(
         return pagesRes;
       }
       const collectionsRaw = await readOptionalText(collectionsFilePath(root)).catch(() => null);
-      const content = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
+      const content = await loadContentTolerant(root, {
+        skipPages: true,
+        includeAssetBytes: false,
+      }).catch(() => null);
       if (content === null) {
         return preconditionFailure('invalid-state', 'content');
       }

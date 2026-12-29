@@ -92,7 +92,10 @@ export async function loadSitePreviewOverlay(
     return null;
   }
 
-  const content = await loadContentTolerant(projectRoot, { skipPages: true }).catch(() => null);
+  const content = await loadContentTolerant(projectRoot, {
+    skipPages: true,
+    includeAssetBytes: false,
+  }).catch(() => null);
   if (content === null || content.value.assets.length === 0 || content.value.works.length === 0) {
     return null;
   }

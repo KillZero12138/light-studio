@@ -1716,7 +1716,10 @@ export class StudioService {
         }
         const doc = await readProjectDocument(root).catch(() => null);
         if (doc !== null && doc.ok) {
-          const content = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
+          const content = await loadContentTolerant(root, {
+            skipPages: true,
+            includeAssetBytes: false,
+          }).catch(() => null);
           const allAssets =
             content !== null
               ? content.value.assets.map((item) => (item.id === nextAsset.id ? nextAsset : item))
@@ -1827,7 +1830,10 @@ async function loadStudioLayers(root: string): Promise<ServiceResult<StudioLoade
     };
   }
 
-  const content = await loadContentTolerant(root, { skipPages: true });
+  const content = await loadContentTolerant(root, {
+    skipPages: true,
+    includeAssetBytes: false,
+  });
   const pages: unknown[] = [];
   const issues: StateProblem[] = content.issues.map((issue) => ({
     path: issue.sourceFile,

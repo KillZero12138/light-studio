@@ -1085,9 +1085,9 @@ async function hasAllFreshPublicVariants(
   const expectedDigest = needsSidecar ? protectionParamsDigest(protection, rotation) : undefined;
   for (const width of plan.widths) {
     const expectedHeight = computeExpectedVariantHeight(
+      width,
       effective.width,
       effective.height,
-      width,
       protection,
     );
     for (const format of plan.formats) {

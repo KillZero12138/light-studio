@@ -1826,9 +1826,10 @@ export async function renderProposalPreview(
     return notFoundProposalPreview(options.proposal.id);
   }
 
-  const content = await loadContentTolerant(options.projectRoot, { skipPages: true }).catch(
-    () => null,
-  );
+  const content = await loadContentTolerant(options.projectRoot, {
+    skipPages: true,
+    includeAssetBytes: false,
+  }).catch(() => null);
   if (content === null) {
     return notFoundProposalPreview(options.proposal.id);
   }

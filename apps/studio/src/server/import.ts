@@ -603,13 +603,23 @@ async function applyInsideLock(
       ...(ambientColors === undefined ? {} : { ambientColors }),
     };
     let protection: VariantProtectionConfig | undefined;
-    try {
-      const doc = await readProjectDocument(root);
-      if (doc.ok) {
-        protection = await resolveProjectAssetProtection(root, doc.value.value, asset, assets, []);
+    const doc = await readProjectDocument(root).catch(() => null);
+    if (doc !== null && doc.ok && doc.value.kind === 'v2') {
+      const mp = doc.value.value.settings.mediaProtection;
+      if (mp?.watermark?.enabled === true || mp?.exifFrame?.enabled === true) {
+        try {
+          protection = await resolveProjectAssetProtection(
+            root,
+            doc.value.value,
+            asset,
+            assets,
+            [],
+          );
+        } catch (error) {
+          await cleanupCreatedFiles();
+          return ioFailure(error);
+        }
       }
-    } catch {
-      protection = undefined;
     }
     const publicShaDir = join(publicDirPath(root), sha256);
     const publicDirExistedBefore = existsSync(publicShaDir);
@@ -856,7 +866,10 @@ async function rescanExifInsideLock(
     docAfter.value.kind === 'v2' &&
     docAfter.value.value.settings.mediaProtection?.exifFrame?.enabled === true
   ) {
-    const contentAfter = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
+    const contentAfter = await loadContentTolerant(root, {
+      skipPages: true,
+      includeAssetBytes: false,
+    }).catch(() => null);
     const updatedSet = new Set(updatedIds);
     for (const asset of nextAssets) {
       if (!updatedSet.has(asset.id)) {
@@ -1197,7 +1210,10 @@ async function loadFreshAssetRenderContext(
   if (doc === null || !doc.ok) {
     return null;
   }
-  const content = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
+  const content = await loadContentTolerant(root, {
+    skipPages: true,
+    includeAssetBytes: false,
+  }).catch(() => null);
   if (content === null) {
     return null;
   }

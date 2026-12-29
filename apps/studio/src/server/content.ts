@@ -376,7 +376,10 @@ async function loadLibraryLayers(
   if (document.value.kind === 'v1') {
     return loadLayersTolerant(root);
   }
-  const content = await loadContentTolerant(root, { skipPages: true });
+  const content = await loadContentTolerant(root, {
+    skipPages: true,
+    includeAssetBytes: false,
+  });
   return {
     ok: true,
     layers: { assets: content.value.assets, works: content.value.works },
@@ -612,7 +615,7 @@ async function createWorkInsideLock(
   }
   let content: Awaited<ReturnType<typeof loadContentTolerant>>;
   try {
-    content = await loadContentTolerant(root, { skipPages: true });
+    content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
   } catch (error) {
     return ioFailure(error);
   }
@@ -710,7 +713,10 @@ export async function assignTopic(
         if (!document.ok || document.value.kind !== 'v2')
           return preconditionFailure('invalid-state');
         const project = document.value.value;
-        const content = await loadContentTolerant(root, { skipPages: true });
+        const content = await loadContentTolerant(root, {
+          skipPages: true,
+          includeAssetBytes: false,
+        });
         if (content.issues.length > 0) return preconditionFailure('invalid-state');
         const { assets, works, collections } = content.value;
         const collection = collections.find((entry) => entry.id === input.collectionId);
@@ -1022,7 +1028,7 @@ async function createCollectionInsideLock(
   }
   let content: Awaited<ReturnType<typeof loadContentTolerant>>;
   try {
-    content = await loadContentTolerant(root, { skipPages: true });
+    content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
   } catch (error) {
     return ioFailure(error);
   }
@@ -2887,7 +2893,7 @@ export async function batchCreateWorks(
       }
       let content: Awaited<ReturnType<typeof loadContentTolerant>>;
       try {
-        content = await loadContentTolerant(root, { skipPages: true });
+        content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
       } catch (error) {
         return ioFailure(error);
       }
@@ -3155,7 +3161,10 @@ export async function reapplyProjectMediaProtection(
         return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
       }
       try {
-        const content = await loadContentTolerant(root, { skipPages: true });
+        const content = await loadContentTolerant(root, {
+          skipPages: true,
+          includeAssetBytes: false,
+        });
         deps.onFilesWritten?.(content.value.assets.map((asset) => `assets/public/${asset.sha256}`));
         const summary = await ensureProjectProtectedVariants(
           root,

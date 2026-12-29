@@ -181,26 +181,35 @@ export class MediaSession {
 async function resolveAssetProtection(
   root: string,
   asset: Asset,
-): Promise<VariantProtectionConfig | undefined> {
+): Promise<MediaResult<VariantProtectionConfig | undefined>> {
+  let doc;
   try {
-    const doc = await readProjectDocument(root);
-    if (!doc.ok || doc.value.kind !== 'v2') {
-      return undefined;
-    }
-    const mp = doc.value.value.settings.mediaProtection;
-    if (mp?.watermark?.enabled !== true && mp?.exifFrame?.enabled !== true) {
-      return undefined;
-    }
-    const content = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
-    return await resolveProjectAssetProtection(
+    doc = await readProjectDocument(root);
+  } catch {
+    return { ok: true, value: undefined };
+  }
+  if (!doc.ok || doc.value.kind !== 'v2') {
+    return { ok: true, value: undefined };
+  }
+  const mp = doc.value.value.settings.mediaProtection;
+  if (mp?.watermark?.enabled !== true && mp?.exifFrame?.enabled !== true) {
+    return { ok: true, value: undefined };
+  }
+  const content = await loadContentTolerant(root, {
+    skipPages: true,
+    includeAssetBytes: false,
+  }).catch(() => null);
+  try {
+    const protection = await resolveProjectAssetProtection(
       root,
       doc.value.value,
       asset,
       content?.value.assets ?? [asset],
       content?.value.works ?? [],
     );
-  } catch {
-    return undefined;
+    return { ok: true, value: protection };
+  } catch (error) {
+    return ioFailure(error);
   }
 }
 
@@ -247,7 +256,11 @@ export async function readAssetImage(
   }
 
   const rotation = asset.rotation ?? 0;
-  const protection = await resolveAssetProtection(root, asset);
+  const protectionResult = await resolveAssetProtection(root, asset);
+  if (!protectionResult.ok) {
+    return protectionResult;
+  }
+  const protection = protectionResult.value;
   const protectionActive = protection !== undefined;
   const sidecarActive = protectionActive || rotation !== 0;
   const expectedDigest = sidecarActive ? protectionParamsDigest(protection, rotation) : null;

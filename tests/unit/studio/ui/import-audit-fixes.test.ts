@@ -704,6 +704,7 @@ describe('P2-11, P2-10, P3-02 & Wave 2 Contracts #3/#4：全链路体验与契�
     expect(appSrc).toContain("sseEvent.type === 'assets.variants_ready'");
     expect(appSrc).toContain('imageStoreRef.current?.invalidateAsset?.(id)');
     expect(appSrc).toMatch(/client[\s\S]*\.taskStatus\(activeBuildId\)/);
+    expect(appSrc).toMatch(/res\.errorKind === 'precondition'[\s\S]*setBuild\(initialBuildView\)/);
     expect(appSrc).toMatch(/<SettingsPage[\s\S]*onAssetsChanged=/);
 
     const settingsSrc = readRepoFile('apps/studio/src/ui/routes/SettingsPage.tsx');
@@ -711,6 +712,9 @@ describe('P2-11, P2-10, P3-02 & Wave 2 Contracts #3/#4：全链路体验与契�
 
     const publishSrc = readRepoFile('apps/studio/src/ui/features/publish/PublishPanel.tsx');
     expect(publishSrc).toMatch(/client[\s\S]*\.taskStatus\(activeId\)/);
+    expect(publishSrc).toMatch(
+      /res\.errorKind === 'precondition'[\s\S]*setAction\(initialPublishAction\)/,
+    );
 
     const importSrc = readRepoFile('apps/studio/src/ui/features/import/ImportPage.tsx');
     expect(importSrc).not.toContain('createSafetyClient');

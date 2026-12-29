@@ -51,7 +51,10 @@ export async function handleTasteRoutes(ctx: AiRouteContext): Promise<boolean> {
         if (doc.ok) {
           project = doc.value.value;
         }
-        const content = await loadContentTolerant(root, { skipPages: true });
+        const content = await loadContentTolerant(root, {
+          skipPages: true,
+          includeAssetBytes: false,
+        });
         works = content.value.works;
         collections = content.value.collections;
       } catch {

@@ -1300,4 +1300,62 @@ describe('Wave 2 CLI / MCP 图片导入审计修复回归（14 项全覆盖）',
     expect(staleVerify.code).toBe(1);
     expect(JSON.stringify(staleVerify.envelope)).toContain('build.stale');
   });
+
+  // =========================================================================
+  // V-18 (回归): hasAllFreshPublicVariants 非正方形图传参顺序正确，命中快路径不重读原件
+  // =========================================================================
+  it('V-18: 非正方形图 ensurePublicVariants 命中快路径缓存，无需重读原件（参数顺序回归）', async () => {
+    const root = await syntheticFixture('v18-nonsquare-cache');
+    const srcDir = await freshDir('v18-nonsquare-src');
+    createdDirs.push(root, srcDir);
+    await mkdir(srcDir, { recursive: true });
+    await git(['init', '--quiet'], root);
+    await git(['add', '-A'], root);
+    await git(['commit', '--quiet', '-m', 'baseline'], root);
+
+    await writeAiPolicy(root, 'auto', () => FIXED_NOW);
+    const demoFamilyRoot = join(root, 'templates', 'style-families', 'demo-family', '1.0.0');
+    const { deps } = makeDeps(root, {
+      newId: nextUlid,
+      productionStyleFamilyRoots: [demoFamilyRoot],
+    });
+    const server = createMcpServer({ root, quiet: true, deps });
+
+    // 导入一张 600x400 非正方形横图（width=480 时有效高度为 320，若参数误传会算出 720）
+    const rectImg = await createSolidJpeg(600, 400, { r: 60, g: 130, b: 200 });
+    const rectSha = createHash('sha256').update(rectImg).digest('hex');
+    await writeFile(join(srcDir, 'rect-600x400.jpg'), rectImg);
+
+    const imp = await callMcpToolJson(server, 1, 'psb_import_and_rescan', {
+      directory: srcDir,
+      noCommit: true,
+    });
+    expect(imp.isError, JSON.stringify(imp.data)).toBe(false);
+
+    const assets = AssetSchema.array().parse(
+      JSON.parse(await readFile(join(root, 'content', 'assets.json'), 'utf8')) as unknown,
+    );
+    const rectAsset = assets.find((a) => a.sha256 === rectSha)!;
+    expect(rectAsset.width).toBe(600);
+    expect(rectAsset.height).toBe(400);
+
+    // 仅保留这张非正方形图在 assets.json 中，并移除原件文件：
+    // 若 hasAllFreshPublicVariants 误判失配，ensureMissingPublicVariants 会尝试读原件并报 skippedMissingOriginal=1；
+    // 修复后必须命中快路径，skippedExisting=1 且 generated=0、skippedMissingOriginal=0。
+    await writeAssetsIndex(root, [rectAsset]);
+    await rm(join(root, ...rectAsset.originalPath.split('/')), { force: true });
+
+    const checkCache = await callMcpToolJson(server, 2, 'psb_import_and_rescan', {
+      rescanExif: false,
+      ensurePublicVariants: true,
+      noCommit: true,
+    });
+    expect(checkCache.isError, JSON.stringify(checkCache.data)).toBe(false);
+    const pv = checkCache.data['publicVariants'] as Record<string, unknown>;
+    expect(pv['checked']).toBe(1);
+    expect(pv['skippedExisting']).toBe(1);
+    expect(pv['generated']).toBe(0);
+    expect(pv['skippedMissingOriginal']).toBe(0);
+    expect(pv['failed']).toBe(0);
+  });
 });

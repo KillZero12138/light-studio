@@ -355,7 +355,10 @@ async function resolvePublicPreviewPhoto(
         ? await realpath(join(projectReal, 'assets', 'public')).catch(() => null)
         : null;
     if (projectReal !== null && publicRoot !== null) {
-      const content = await loadContentTolerant(root, { skipPages: true }).catch(() => null);
+      const content = await loadContentTolerant(root, {
+        skipPages: true,
+        includeAssetBytes: false,
+      }).catch(() => null);
       if (content !== null && content.value.assets.length > 0) {
         const assetFiles = await loadAssetFiles(root, content.value.assets).catch(
           (): Readonly<Record<string, AssetArtifactFile[]>> => ({}),
