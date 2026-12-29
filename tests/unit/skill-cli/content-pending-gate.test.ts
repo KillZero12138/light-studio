@@ -265,7 +265,7 @@ describe('待对齐 CLI 门：首次导入残留删除', () => {
     const commitsBefore = await commitCount(root);
 
     const created = await run(
-      ['content', 'work', 'create', '--root', root, '--collection', C_ROOT, '--assets', ASSET1],
+      ['content', 'work', 'create', '--root', root, '--collection', C_ROOT, '--assets', ASSET2],
       root,
     );
     expect(created.code, created.err).toBe(0);

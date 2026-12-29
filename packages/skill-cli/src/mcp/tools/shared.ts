@@ -22,7 +22,7 @@ import type {
 import { isSupportedLocale, t as i18nT, type Locale } from '@psb/i18n';
 import { isProjectRoot } from '@psb/project-io';
 
-import type { GlobalArgs } from '../../args.js';
+import { validateProjectRootPath, type GlobalArgs } from '../../args.js';
 import { isBlockProject } from '../../block-source.js';
 import { cliSourceWriteGate, pendingHistoryGate } from '../../commands/content-shared.js';
 import { type CliFailure, preconditionError } from '../../errors.js';
@@ -495,15 +495,28 @@ export function assertNoServerRootOverride(
   return errorResult('服务端模式禁止传入 root 路径覆盖');
 }
 
+export class InvalidRootPathError extends Error {
+  constructor(
+    readonly reason: 'too-long' | 'reserved-name',
+    readonly expected: string,
+    readonly received: string,
+  ) {
+    super(`站点根路径无效：${expected}`);
+    this.name = 'InvalidRootPathError';
+  }
+}
+
 export function targetRootOf(ctx: McpRuntimeContext, args: Record<string, unknown>): string {
-  if (isServerMode(ctx)) {
-    return ctx.root;
+  const candidate = isServerMode(ctx)
+    ? ctx.root
+    : typeof args['root'] === 'string' && args['root'].trim().length > 0
+      ? resolve(ctx.deps.cwd, args['root'].trim())
+      : ctx.root;
+  const checked = validateProjectRootPath(candidate);
+  if (!checked.ok) {
+    throw new InvalidRootPathError(checked.reason, checked.expected, checked.received);
   }
-  const raw = args['root'];
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    return resolve(ctx.deps.cwd, raw.trim());
-  }
-  return ctx.root;
+  return candidate;
 }
 
 export function makeGlobalArgs(

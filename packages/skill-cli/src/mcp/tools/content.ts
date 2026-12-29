@@ -359,6 +359,18 @@ async function handleCreateWork(
         collectionId,
       });
     }
+    if (assetIds.length === 1) {
+      const existingSingle = loaded.value.works.find(
+        (work) => work.kind === 'single' && work.assetId === assetIds[0],
+      );
+      if (existingSingle !== undefined) {
+        return errorResult('操作未通过校验，未写入任何文件', {
+          reason: 'single-asset-conflict',
+          assetId: assetIds[0],
+          existingWorkId: existingSingle.id,
+        });
+      }
+    }
 
     const id = deps.newId();
     const candidate: Work =
@@ -447,6 +459,21 @@ async function handleCreateWork(
       !loaded.value.collections.some((c) => c.id === collectionId)
     ) {
       return { ok: false, failure: { reason: 'collection-not-found', collectionId } };
+    }
+    if (assetIds.length === 1) {
+      const existingSingle = loaded.value.works.find(
+        (work) => work.kind === 'single' && work.assetId === assetIds[0],
+      );
+      if (existingSingle !== undefined) {
+        return {
+          ok: false,
+          failure: {
+            reason: 'single-asset-conflict',
+            assetId: assetIds[0],
+            existingWorkId: existingSingle.id,
+          },
+        };
+      }
     }
 
     const id = lockedDeps.newId();
@@ -1537,6 +1564,24 @@ async function handleUpsertWorksAndCollections(
     const parsed = WorkSchema.safeParse(nextWork);
     if (!parsed.success) {
       return schemaValidationErrorResult('作品校验失败', parsed.error.issues);
+    }
+    if (parsed.data.kind === 'single') {
+      const targetAssetId = parsed.data.assetId;
+      const deletedSet = new Set(deleteWorkIds);
+      const conflictingSingle = [...workMap.values()].find(
+        (candidate) =>
+          candidate.id !== workId &&
+          !deletedSet.has(candidate.id) &&
+          candidate.kind === 'single' &&
+          candidate.assetId === targetAssetId,
+      );
+      if (conflictingSingle !== undefined) {
+        return errorResult('操作未通过校验，未写入任何文件', {
+          reason: 'single-asset-conflict',
+          assetId: targetAssetId,
+          existingWorkId: conflictingSingle.id,
+        });
+      }
     }
     workMap.set(workId, parsed.data);
     const body = typeof raw['body'] === 'string' ? raw['body'] : undefined;

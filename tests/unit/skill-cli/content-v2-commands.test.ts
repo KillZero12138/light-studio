@@ -285,7 +285,7 @@ describe('合法 v2：合集 → 单图 → 组照 → list/show 读回', () => 
         '--collection',
         collectionId,
         '--assets',
-        ASSET1,
+        ASSET2,
       ],
       root,
     );
@@ -301,7 +301,7 @@ describe('合法 v2：合集 → 单图 → 组照 → list/show 读回', () => 
     expect(singleDoc).toMatchObject({
       kind: 'single',
       title: '未命名作品',
-      assetId: ASSET1,
+      assetId: ASSET2,
       withdrawn: false,
     });
     await waitForLockRelease(root);
@@ -476,7 +476,7 @@ describe('--no-commit 与拒写矩阵', () => {
         '--collection',
         collectionId,
         '--assets',
-        ASSET1,
+        ASSET2,
         '--no-commit',
       ],
       root,

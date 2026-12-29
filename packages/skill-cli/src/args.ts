@@ -688,23 +688,56 @@ function repeated(tokens: RawTokens, name: string): readonly string[] {
 
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
-/** `--root`：绝对化 + 单段长度预算 + Windows 保留名（§3.1）。 */
+/** Windows 默认路径上限预算（预留系统与长临时后缀余量）。 */
+export const MAX_COMBINED_PATH_BUDGET = 240;
+
+/** 站点内最长相对路径预算（如 `.trash/assets/<26>/<64>.jpeg` 约 110 字符）。 */
+export const MAX_INTERNAL_RELATIVE_PATH_LENGTH = 110;
+
+/** 扣除内部相对路径预算后，允许的站点根目录绝对路径最大长度。 */
+export const MAX_ROOT_PATH_LENGTH = MAX_COMBINED_PATH_BUDGET - MAX_INTERNAL_RELATIVE_PATH_LENGTH;
+
+export type RootPathValidationResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: 'too-long' | 'reserved-name';
+      readonly expected: string;
+      readonly received: string;
+    };
+
+/** 校验绝对项目根路径：组合路径长度预算 + Windows 设备保留名（P2-02）。 */
+export function validateProjectRootPath(absolute: string): RootPathValidationResult {
+  if (absolute.length + MAX_INTERNAL_RELATIVE_PATH_LENGTH > MAX_COMBINED_PATH_BUDGET) {
+    return {
+      ok: false,
+      reason: 'too-long',
+      expected: `路径长度 ≤ ${String(MAX_ROOT_PATH_LENGTH)}（加上 ${String(MAX_INTERNAL_RELATIVE_PATH_LENGTH)} 字符内部相对路径后总长 ≤ ${String(MAX_COMBINED_PATH_BUDGET)}）`,
+      received: absolute,
+    };
+  }
+  for (const segment of absolute.replaceAll('\\', '/').split('/')) {
+    if (WINDOWS_RESERVED.test(segment)) {
+      return {
+        ok: false,
+        reason: 'reserved-name',
+        expected: '不含 Windows 保留名（con / prn / aux / nul / com1-9 / lpt1-9）',
+        received: segment,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/** `--root`：绝对化 + 组合路径长度预算 + Windows 保留名（§3.1、P2-02）。 */
 function parseRoot(raw: string | undefined, cwd: string): string | CliFailure {
   if (raw !== undefined && raw.trim() === '') {
     return usageError({ arg: '--root', expected: '非空路径', received: raw });
   }
   const absolute = raw === undefined ? resolve(cwd) : resolve(cwd, raw);
-  if (absolute.length > 240) {
-    return usageError({ arg: '--root', expected: '路径长度 ≤ 240', received: absolute });
-  }
-  for (const segment of absolute.replaceAll('\\', '/').split('/')) {
-    if (WINDOWS_RESERVED.test(segment)) {
-      return usageError({
-        arg: '--root',
-        expected: '不含 Windows 保留名（con / prn / aux / nul / com1-9 / lpt1-9）',
-        received: segment,
-      });
-    }
+  const checked = validateProjectRootPath(absolute);
+  if (!checked.ok) {
+    return usageError({ arg: '--root', expected: checked.expected, received: checked.received });
   }
   return absolute;
 }

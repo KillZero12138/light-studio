@@ -11,11 +11,17 @@
  * **只读复查**（重新读 `.lock` 确认持有者仍是自己），不二次抢锁（D-091）。
  */
 
+import { existsSync } from 'node:fs';
+import { rmdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
 import type { LockInfo, WritePermission } from '@psb/project-io';
 import {
   readLockInfo,
   resolveWritePermission,
+  txnDirPath,
   withProjectLock,
+  withSessionWriteMutex,
   type LockContext,
 } from '@psb/project-io';
 
@@ -98,6 +104,19 @@ function unwrap(result: Awaited<ReturnType<typeof resolveWritePermission>>): Wri
   return result.value;
 }
 
+const activeSessionTxnRefs = new Map<string, number>();
+
+function txnRefKey(root: string): string {
+  const abs = resolve(root);
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+function isEnoentError(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
 /**
  * 取锁并执行 `fn`；`fn` 内部若失败，锁照样按模式释放（`process`）或保留（`session`）。
  *
@@ -119,9 +138,50 @@ export async function withWriteLock<T>(
     };
   }
 
-  // 已有、且是本会话的 session 锁：直接执行，不重复取（§4.2 第 3 步）。
+  // 已有、且是本会话的 session 锁：不重取/不释放项目 `.lock`（§4.2 第 3 步），
+  // 但必须通过 `.txn/session-write.lock` 子互斥串行化共享 `--session` 的并行进程写操作（V-19）。
+  // 若 `.txn/` 原本不存在，仅当本进程最后一个并发写者退出后才尝试非递归 `rmdir` 回收空目录，
+  // 且对跨进程回收空目录导致的瞬时 ENOENT 做有界重试，避免并发删目录竞态。
   if (permission.lock !== null) {
-    return { ok: true, value: await fn() };
+    const sessionId = context.sessionId ?? permission.lock.sessionId;
+    const txnDir = txnDirPath(root);
+    const key = txnRefKey(root);
+    const prevRefs = activeSessionTxnRefs.get(key) ?? 0;
+    const shouldCleanupTxn = prevRefs === 0 && !existsSync(txnDir);
+    activeSessionTxnRefs.set(key, prevRefs + 1);
+    const mutexOptions = {
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(options.waitSeconds > 0 ? { waitTimeoutMs: options.waitSeconds * 1000 } : {}),
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
+    };
+    try {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          const mutex = await withSessionWriteMutex(root, mutexOptions, fn);
+          if (!mutex.ok) {
+            return { ok: false, failure: await lockedErrorFromRead(root) };
+          }
+          return { ok: true, value: mutex.value };
+        } catch (error) {
+          if (isEnoentError(error) && attempt < 5) {
+            continue;
+          }
+          throw error;
+        }
+      }
+      return { ok: false, failure: await lockedErrorFromRead(root) };
+    } finally {
+      const remaining = (activeSessionTxnRefs.get(key) ?? 1) - 1;
+      if (remaining <= 0) {
+        activeSessionTxnRefs.delete(key);
+        if (shouldCleanupTxn) {
+          await rmdir(txnDir).catch(() => undefined);
+        }
+      } else {
+        activeSessionTxnRefs.set(key, remaining);
+      }
+    }
   }
 
   const locked = await withProjectLock(root, { ...context, mode: context.mode ?? 'process' }, fn);

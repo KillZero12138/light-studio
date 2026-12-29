@@ -46,8 +46,11 @@ import {
   type TrashRecord,
 } from '@psb/project-io';
 
+import { createDiagnostic } from '@psb/validation';
+
 import type { ContentArgs, GlobalArgs } from '../args.js';
 import {
+  diagnosticsError,
   envError,
   internalError,
   preconditionError,
@@ -476,6 +479,7 @@ async function runWorkCreate(
       }
       let collections: readonly Collection[];
       let assetRecords: readonly Asset[];
+      let existingWorks: readonly Work[];
       if (gate.block) {
         // 作品骨架与页面无关：v2 只严格校验 project / works / collections / assets。
         const loaded = await loadBlockContent(root, { includePages: false });
@@ -484,6 +488,7 @@ async function runWorkCreate(
         }
         collections = loaded.value.collections;
         assetRecords = loaded.value.assets;
+        existingWorks = loaded.value.works;
       } else {
         const loaded = await loadLayers(root);
         if (!loaded.ok) {
@@ -491,6 +496,7 @@ async function runWorkCreate(
         }
         collections = loaded.value.collections;
         assetRecords = loaded.value.assets;
+        existingWorks = loaded.value.works;
       }
       const collection = collections.find((entry) => entry.id === params.collection);
       if (collection === undefined) {
@@ -503,6 +509,29 @@ async function runWorkCreate(
       const missing = assets.filter((assetId) => !knownAssets.has(assetId));
       if (missing.length > 0) {
         return { failure: preconditionError('not-found', 'content/assets.json') };
+      }
+
+      // 防止制造 CHK-05（`work.single_asset_conflict`）：单幅作品独占一张素材（P2-05）。
+      if (assets.length === 1) {
+        const targetAssetId = assets[0]!;
+        const conflictingSingles = existingWorks.filter(
+          (existing) => existing.kind === 'single' && existing.assetId === targetAssetId,
+        );
+        if (conflictingSingles.length > 0) {
+          return {
+            failure: diagnosticsError([
+              createDiagnostic({
+                code: 'work.single_asset_conflict',
+                params: {
+                  assetId: targetAssetId,
+                  count: conflictingSingles.length + 1,
+                  workIds: conflictingSingles.map((entry) => entry.id).join(','),
+                },
+                target: { kind: 'asset', id: targetAssetId },
+              }),
+            ]),
+          };
+        }
       }
 
       const id = ctx.deps.newId();
@@ -688,7 +717,7 @@ async function runTrashCommand(
     const pages = (await readPageDocuments(root)).flatMap((page) =>
       page.kind === 'v2' ? [page.value] : [],
     );
-    const content = await loadContentTolerant(root, { skipPages: true });
+    const content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
     if (content.issues.length > 0) return failed(schemaError(content.issues));
     const diagnostics = checkBlockDeletion(
       { pages, works: content.value.works, collections: content.value.collections },
@@ -712,6 +741,11 @@ async function runTrashCommand(
       const sourceGate = await cliSourceWriteGate(root);
       if (sourceGate !== null) {
         return { failure: sourceGate };
+      }
+      // 待对齐门禁必须在移动文件进 `.trash/` 之前拦截，冲突时零改盘（V-21）。
+      const pendingGate = await pendingHistoryGate(root);
+      if (pendingGate !== null) {
+        return { failure: pendingGate };
       }
       const input = { id, deletedAt: ctx.deps.now().toISOString() };
       const outcome =
@@ -1008,6 +1042,11 @@ async function runHideOrRestore(
       const sourceGate = await cliSourceWriteGate(root);
       if (sourceGate !== null) {
         return { failure: sourceGate };
+      }
+      // 待对齐门禁必须在改写 withdrawn 状态之前拦截，冲突时零改盘（V-21）。
+      const pendingGate = await pendingHistoryGate(root);
+      if (pendingGate !== null) {
+        return { failure: pendingGate };
       }
       const outcome =
         args.type === 'work'

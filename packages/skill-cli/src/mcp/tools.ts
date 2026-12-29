@@ -13,6 +13,7 @@ import { PROPOSALS_TOOL_ENTRIES } from './tools/proposals.js';
 import { PROTOTYPE_TOOL_ENTRIES } from './tools/prototype.js';
 import { SESSION_TOOL_ENTRIES } from './tools/session.js';
 import {
+  InvalidRootPathError,
   assertNoServerRootOverride,
   errorResult,
   isRecord,
@@ -293,6 +294,19 @@ export async function callMcpTool(
       return redactServerToolResult(rootGuard, ctx);
     }
   }
-  const result = await handler(ctx, args);
-  return isServerMode(ctx) ? redactServerToolResult(result, ctx) : result;
+  try {
+    const result = await handler(ctx, args);
+    return isServerMode(ctx) ? redactServerToolResult(result, ctx) : result;
+  } catch (error) {
+    if (error instanceof InvalidRootPathError) {
+      const failure = errorResult(error.message, {
+        errorKind: 'usage',
+        arg: 'root',
+        reason: error.reason,
+        expected: error.expected,
+      });
+      return isServerMode(ctx) ? redactServerToolResult(failure, ctx) : failure;
+    }
+    throw error;
+  }
 }

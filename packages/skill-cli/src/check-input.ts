@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import type { CheckInput, TemplateSnapshot } from '@psb/checks';
 import type { Asset, Collection, Diagnostic, Module, Page, Work } from '@psb/core-schema';
 import { MEDIA_ERROR_CODES, MediaError, sha256File } from '@psb/media';
-import type { Project } from '@psb/project-io';
+import { resolveSafeOriginalPath, type Project } from '@psb/project-io';
 import type { StyleFindings } from '@psb/templates';
 import { TOKEN_NAMES } from '@psb/ui-tokens';
 
@@ -248,19 +248,24 @@ function toCollectionSnapshot(collection: Collection) {
  * 的快路径是日常保存不被 300 张图拖慢的前提，只有 publish 这一次性的动作付得起全量哈希。
  */
 async function assetFileFacts(root: string, asset: Asset, fullHash: boolean) {
-  // `originalPath` 已经是**相对项目根**的 `assets/originals/<sha>.<ext>`（`data-model.md` §4
-  // 与夹具实测），不是相对 `assets/originals/`；再拼一次目录名会让 CHK-06 对任何项目都误报
-  // `media.missing_original`。
-  const absolute = join(root, asset.originalPath);
+  // 必须经 `@psb/project-io` 的 `resolveSafeOriginalPath` 逐级 `lstat` 拒绝符号链接与路径穿越，
+  // 绝不对越界目标或符号链接调用 `stat` / `sha256File`，避免泄露宿主机文件存在性或 SHA-256（V-01）。
+  const resolved = await resolveSafeOriginalPath(root, asset.originalPath);
+  if (!resolved.ok) {
+    if (resolved.reason === 'unreadable') {
+      return { exists: true, readable: false };
+    }
+    return { exists: false };
+  }
   try {
-    const info = await stat(absolute);
+    const info = await stat(resolved.realPath);
     if (!info.isFile()) {
       return { exists: false };
     }
     if (!fullHash) {
       return { exists: true, readable: true, bytes: info.size };
     }
-    const sha256 = await sha256File(absolute);
+    const sha256 = await sha256File(resolved.realPath);
     return {
       exists: true,
       readable: true,

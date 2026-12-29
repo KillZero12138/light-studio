@@ -28,7 +28,7 @@ import {
   type Work,
 } from '@psb/core-schema';
 import { createBlockSourceSnapshot, resolvePageBlocks } from '@psb/compose';
-import { sha256Hex } from '@psb/media';
+import { extractAmbientColors, sha256Hex } from '@psb/media';
 import {
   ID_PATTERN,
   PROJECT_FILE_NAME,
@@ -50,6 +50,7 @@ import {
   readProposal,
   readPrototype,
   renameWithRetry,
+  resolveSafeOriginalPath,
   worksDirPath,
   writeAssetsIndex,
   writeFrontMatter,
@@ -1947,6 +1948,25 @@ export async function commitMemorySiteStateToDisk(
     }
 
     if (state.touchedAssets) {
+      // 旋转发生变化时同步重算双色氛围采样，保证 `content/assets.json` 与新方向一致（P2-04）。
+      if (state.rotatedAssetIds.size > 0) {
+        for (let idx = 0; idx < state.assets.length; idx += 1) {
+          const asset = state.assets[idx]!;
+          if (!state.rotatedAssetIds.has(asset.id)) {
+            continue;
+          }
+          const resolvedOriginal = await resolveSafeOriginalPath(root, asset.originalPath);
+          if (!resolvedOriginal.ok) {
+            continue;
+          }
+          const sampled = await extractAmbientColors(resolvedOriginal.realPath, {
+            rotation: asset.rotation ?? 0,
+          }).catch(() => undefined);
+          if (sampled !== undefined) {
+            state.assets[idx] = { ...asset, ambientColors: sampled };
+          }
+        }
+      }
       await captureFileUndo(join(root, 'content', 'assets.json'));
       await writeAssetsIndex(root, state.assets);
       touched.add('content/assets.json');

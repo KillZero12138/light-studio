@@ -303,7 +303,7 @@ async function runBlockProjectCheck(
     inputs: loaded.sourceFiles,
     checkedAt: ctx.deps.now().toISOString(),
     sha256Hex,
-    artifactMissing: !artifactPresent,
+    ...(wantsArtifactCheck && !artifactPresent ? { artifactMissing: true } : {}),
   });
   const permission = await resolveWritePermission(global.root, global.session, 'block-project');
   const writable = permission.ok && permission.value.writable;
@@ -516,68 +516,75 @@ function corruptManifestSnapshot(locale: string): ArtifactSnapshot {
   };
 }
 
-async function loadArtifactSnapshotForCheck(options: {
-  readonly ctx: CommandContext;
-  readonly root: string;
-  readonly locales: readonly string[];
-  readonly sourceLocale: string;
-  readonly v1?: { readonly layers: ProjectLayers; readonly preset: PresetLoad };
-  readonly v2?: LoadedBlockSource;
-}): Promise<ArtifactSnapshot | undefined> {
-  const orderedLocales = [
-    options.sourceLocale,
-    ...options.locales.filter((loc) => loc !== options.sourceLocale),
-  ];
-  let chosenLocale: string | undefined;
-  let manifestText: string | undefined;
-  for (const locale of orderedLocales) {
-    const manifestPath = join(options.root, DIST_DIR_NAME, locale, SITE_MANIFEST_FILE_NAME);
-    const info = await stat(manifestPath).catch(() => null);
-    if (info !== null && info.isFile()) {
-      chosenLocale = locale;
-      manifestText = await readFile(manifestPath, 'utf8').catch(() => undefined);
-      break;
-    }
+const CHECK_SCOPE_KEYS = ['content', 'assets', 'project', 'templates', 'renderer'] as const;
+
+type SingleLocaleArtifactResult =
+  | { readonly status: 'missing'; readonly locale: string; readonly manifestRel: string }
+  | { readonly status: 'corrupt'; readonly locale: string; readonly manifestRel: string }
+  | {
+      readonly status: 'ok';
+      readonly locale: string;
+      readonly manifestRel: string;
+      readonly basePath: string;
+      readonly files: readonly ArtifactFileFacts[];
+      readonly pages: readonly ArtifactPageSnapshot[];
+      readonly assets: readonly ArtifactAssetSnapshot[];
+      readonly sitemapLocs: readonly string[];
+      readonly manifestScopes?: ScopeHashes;
+      readonly currentScopes?: ScopeHashes;
+    };
+
+async function loadSingleLocaleArtifactSnapshot(
+  options: {
+    readonly ctx: CommandContext;
+    readonly root: string;
+    readonly v1?: { readonly layers: ProjectLayers; readonly preset: PresetLoad };
+    readonly v2?: LoadedBlockSource;
+  },
+  locale: string,
+): Promise<SingleLocaleArtifactResult> {
+  const localeDirName = `${DIST_DIR_NAME}/${locale}`;
+  const manifestRel = `${localeDirName}/${SITE_MANIFEST_FILE_NAME}`;
+  const manifestPath = join(options.root, DIST_DIR_NAME, locale, SITE_MANIFEST_FILE_NAME);
+  const info = await stat(manifestPath).catch(() => null);
+  if (info === null || !info.isFile()) {
+    return { status: 'missing', locale, manifestRel };
   }
-  if (chosenLocale === undefined) {
-    return undefined;
-  }
+  const manifestText = await readFile(manifestPath, 'utf8').catch(() => undefined);
   if (manifestText === undefined || manifestText.trim().length === 0) {
-    return corruptManifestSnapshot(chosenLocale);
+    return { status: 'corrupt', locale, manifestRel };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(manifestText.replace(/^\uFEFF/u, ''));
   } catch {
-    return corruptManifestSnapshot(chosenLocale);
+    return { status: 'corrupt', locale, manifestRel };
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return corruptManifestSnapshot(chosenLocale);
+    return { status: 'corrupt', locale, manifestRel };
   }
   const rec = parsed as Record<string, unknown>;
   if (!Array.isArray(rec['pages']) || !Array.isArray(rec['assets'])) {
-    return corruptManifestSnapshot(chosenLocale);
+    return { status: 'corrupt', locale, manifestRel };
   }
 
-  const localeDir = join(options.root, DIST_DIR_NAME, chosenLocale);
+  const localeDir = join(options.root, DIST_DIR_NAME, locale);
   const localeReal = await realpath(localeDir).catch(() => null);
   if (localeReal === null) {
-    return corruptManifestSnapshot(chosenLocale);
+    return { status: 'corrupt', locale, manifestRel };
   }
-  const localeDirName = `${DIST_DIR_NAME}/${chosenLocale}`;
-  const manifestRel = `${localeDirName}/${SITE_MANIFEST_FILE_NAME}`;
 
   const declaredPaths: string[] = [];
   const pages: ArtifactPageSnapshot[] = [];
   for (const entry of rec['pages']) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-      return corruptManifestSnapshot(chosenLocale);
+      return { status: 'corrupt', locale, manifestRel };
     }
     const p = entry as Record<string, unknown>;
     const path = typeof p['path'] === 'string' ? p['path'] : '';
     if (path === '') {
-      return corruptManifestSnapshot(chosenLocale);
+      return { status: 'corrupt', locale, manifestRel };
     }
     declaredPaths.push(path);
     const address = typeof p['address'] === 'string' ? p['address'] : null;
@@ -595,20 +602,20 @@ async function loadArtifactSnapshotForCheck(options: {
   const assets: ArtifactAssetSnapshot[] = [];
   for (const entry of rec['assets']) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-      return corruptManifestSnapshot(chosenLocale);
+      return { status: 'corrupt', locale, manifestRel };
     }
     const a = entry as Record<string, unknown>;
     const assetId = typeof a['assetId'] === 'string' ? a['assetId'] : '';
     const filesArr = Array.isArray(a['files']) ? a['files'] : [];
     for (const fileEntry of filesArr) {
       if (typeof fileEntry !== 'object' || fileEntry === null || Array.isArray(fileEntry)) {
-        return corruptManifestSnapshot(chosenLocale);
+        return { status: 'corrupt', locale, manifestRel };
       }
       const f = fileEntry as Record<string, unknown>;
       const path = typeof f['path'] === 'string' ? f['path'] : '';
       const sha256 = typeof f['sha256'] === 'string' ? f['sha256'] : '';
       if (path === '' || sha256 === '') {
-        return corruptManifestSnapshot(chosenLocale);
+        return { status: 'corrupt', locale, manifestRel };
       }
       declaredPaths.push(path);
       assets.push({ assetId, path: `${localeDirName}/${path}`, sha256 });
@@ -618,13 +625,13 @@ async function loadArtifactSnapshotForCheck(options: {
   if (Array.isArray(rec['resources'])) {
     for (const resEntry of rec['resources']) {
       if (typeof resEntry !== 'object' || resEntry === null || Array.isArray(resEntry)) {
-        return corruptManifestSnapshot(chosenLocale);
+        return { status: 'corrupt', locale, manifestRel };
       }
       const r = resEntry as Record<string, unknown>;
       const path = typeof r['path'] === 'string' ? r['path'] : '';
       const sha256 = typeof r['sha256'] === 'string' ? r['sha256'] : '';
       if (path === '' || sha256 === '') {
-        return corruptManifestSnapshot(chosenLocale);
+        return { status: 'corrupt', locale, manifestRel };
       }
       declaredPaths.push(path);
       assets.push({ assetId: `resource:${path}`, path: `${localeDirName}/${path}`, sha256 });
@@ -643,7 +650,7 @@ async function loadArtifactSnapshotForCheck(options: {
         layers: options.v1.layers,
         bundle: options.v1.preset.bundle,
         buildId: CHECK_READONLY_BUILD_ID,
-        locale: chosenLocale,
+        locale,
         sourceFiles: [...options.v1.layers.sourceFiles, ...options.v1.preset.sourceFiles],
         allowPartial: true,
         prevLocaleDir: localeDir,
@@ -661,7 +668,7 @@ async function loadArtifactSnapshotForCheck(options: {
           ...(options.v2.runtimeVendors === undefined
             ? {}
             : { runtimeVendors: options.v2.runtimeVendors }),
-          locale: chosenLocale,
+          locale,
           buildId: CHECK_READONLY_BUILD_ID,
           purpose: 'production',
           history,
@@ -685,16 +692,177 @@ async function loadArtifactSnapshotForCheck(options: {
       : '';
 
   return {
-    distDir: DIST_DIR_NAME,
+    status: 'ok',
+    locale,
+    manifestRel,
     basePath,
-    locale: chosenLocale,
-    manifestPath: manifestRel,
     files,
     pages,
     assets,
     sitemapLocs,
     ...(manifestScopes === undefined ? {} : { manifestScopes }),
     ...(currentScopes === undefined ? {} : { currentScopes }),
+  };
+}
+
+async function loadArtifactSnapshotForCheck(options: {
+  readonly ctx: CommandContext;
+  readonly root: string;
+  readonly locales: readonly string[];
+  readonly sourceLocale: string;
+  readonly v1?: { readonly layers: ProjectLayers; readonly preset: PresetLoad };
+  readonly v2?: LoadedBlockSource;
+}): Promise<ArtifactSnapshot | undefined> {
+  const orderedLocales = [
+    ...new Set([
+      options.sourceLocale,
+      ...options.locales.filter((loc) => loc !== options.sourceLocale),
+    ]),
+  ];
+  const perLocale: SingleLocaleArtifactResult[] = [];
+  for (const locale of orderedLocales) {
+    perLocale.push(await loadSingleLocaleArtifactSnapshot(options, locale));
+  }
+
+  if (perLocale.every((item) => item.status === 'missing')) {
+    return undefined;
+  }
+
+  // 单语言站点直接沿用原快照形态，确保向后兼容 100% 逐字段一致。
+  if (perLocale.length === 1) {
+    const only = perLocale[0]!;
+    if (only.status !== 'ok') {
+      return corruptManifestSnapshot(only.locale);
+    }
+    return {
+      distDir: DIST_DIR_NAME,
+      basePath: only.basePath,
+      locale: only.locale,
+      manifestPath: only.manifestRel,
+      files: only.files,
+      pages: only.pages,
+      assets: only.assets,
+      sitemapLocs: only.sitemapLocs,
+      ...(only.manifestScopes === undefined ? {} : { manifestScopes: only.manifestScopes }),
+      ...(only.currentScopes === undefined ? {} : { currentScopes: only.currentScopes }),
+    };
+  }
+
+  // 多语言站点合并全部已声明语言的产物快照，绝不在第一个语言处 `break`（V-22）：
+  // 任一辅助语言缺失清单、清单损坏、资源篡改或指纹过期均会被 CHK-12 检出并阻断发布检查。
+  const files: ArtifactFileFacts[] = [];
+  const pages: ArtifactPageSnapshot[] = [];
+  const assets: ArtifactAssetSnapshot[] = [];
+  const sitemapLocs: string[] = [];
+  const manifestScopeBuckets: Record<(typeof CHECK_SCOPE_KEYS)[number], string[]> = {
+    content: [],
+    assets: [],
+    project: [],
+    templates: [],
+    renderer: [],
+  };
+  const currentScopeBuckets: Record<(typeof CHECK_SCOPE_KEYS)[number], string[]> = {
+    content: [],
+    assets: [],
+    project: [],
+    templates: [],
+    renderer: [],
+  };
+  let firstStaleManifestPath: string | undefined;
+  let primaryLocale = orderedLocales[0]!;
+  let primaryBasePath = '';
+
+  for (const item of perLocale) {
+    if (item.status === 'missing') {
+      files.push({ path: item.manifestRel, exists: false });
+      assets.push({
+        assetId: `manifest:${item.locale}`,
+        path: item.manifestRel,
+        sha256: 'expected-manifest',
+      });
+      for (const key of CHECK_SCOPE_KEYS) {
+        manifestScopeBuckets[key].push(`${item.locale}:missing`);
+        currentScopeBuckets[key].push(`${item.locale}:expected`);
+      }
+      firstStaleManifestPath ??= item.manifestRel;
+      continue;
+    }
+    if (item.status === 'corrupt') {
+      files.push({ path: item.manifestRel, exists: true, sha256: 'corrupt-manifest' });
+      assets.push({
+        assetId: `manifest:${item.locale}`,
+        path: item.manifestRel,
+        sha256: 'valid-manifest',
+      });
+      firstStaleManifestPath ??= item.manifestRel;
+      continue;
+    }
+    if (primaryBasePath === '' && item.basePath !== '') {
+      primaryBasePath = item.basePath;
+    }
+    files.push(...item.files);
+    assets.push(...item.assets);
+    for (const page of item.pages) {
+      pages.push({
+        ...page,
+        address: page.address === null ? null : `${item.locale}:${page.address}`,
+      });
+    }
+    const encodedLocalePrefix = `${encodeURIComponent(item.locale)}/`;
+    const rawLocalePrefix = `${item.locale}/`;
+    for (const loc of item.sitemapLocs) {
+      const stripped = loc.startsWith(encodedLocalePrefix)
+        ? loc.slice(encodedLocalePrefix.length)
+        : loc.startsWith(rawLocalePrefix)
+          ? loc.slice(rawLocalePrefix.length)
+          : loc;
+      sitemapLocs.push(`${item.locale}:${stripped}`);
+    }
+    if (item.manifestScopes !== undefined && item.currentScopes !== undefined) {
+      for (const key of CHECK_SCOPE_KEYS) {
+        const mVal = item.manifestScopes[key];
+        const cVal = item.currentScopes[key];
+        if (mVal !== undefined || cVal !== undefined) {
+          manifestScopeBuckets[key].push(`${item.locale}:${mVal ?? ''}`);
+          currentScopeBuckets[key].push(`${item.locale}:${cVal ?? ''}`);
+          if (mVal !== cVal && firstStaleManifestPath === undefined) {
+            firstStaleManifestPath = item.manifestRel;
+            primaryLocale = item.locale;
+          }
+        }
+      }
+    }
+  }
+
+  const combinedManifestScopes: Record<string, string> = {};
+  const combinedCurrentScopes: Record<string, string> = {};
+  for (const key of CHECK_SCOPE_KEYS) {
+    if (manifestScopeBuckets[key].length > 0) {
+      combinedManifestScopes[key] = manifestScopeBuckets[key].join('|');
+    }
+    if (currentScopeBuckets[key].length > 0) {
+      combinedCurrentScopes[key] = currentScopeBuckets[key].join('|');
+    }
+  }
+  const hasCombinedScopes =
+    Object.keys(combinedManifestScopes).length > 0 && Object.keys(combinedCurrentScopes).length > 0;
+
+  return {
+    distDir: DIST_DIR_NAME,
+    basePath: primaryBasePath,
+    locale: primaryLocale,
+    manifestPath:
+      firstStaleManifestPath ?? `${DIST_DIR_NAME}/${primaryLocale}/${SITE_MANIFEST_FILE_NAME}`,
+    files,
+    pages,
+    assets,
+    sitemapLocs,
+    ...(hasCombinedScopes
+      ? {
+          manifestScopes: combinedManifestScopes,
+          currentScopes: combinedCurrentScopes,
+        }
+      : {}),
   };
 }
 

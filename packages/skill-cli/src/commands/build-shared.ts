@@ -67,6 +67,7 @@ import { diagnosticsError, envError, internalError } from '../errors.js';
 import { loadLayers, type ProjectLayers } from '../project.js';
 import { loadPreset } from '../templates.js';
 import type { CommandContext } from '../types.js';
+import { pendingHistoryGate } from './content-shared.js';
 
 export const DIST_DIR = 'dist';
 export const STAGING_DIR = '.staging';
@@ -687,6 +688,12 @@ export async function recordInputs(
     return { ok: true, value: null };
   }
   const root = global.root;
+  // 先过待对齐门禁（V-21）：若 Studio 导入遗留 `.txn/studio-import-pending.json`，
+  // 必须先核对自愈或在冲突时阻断，绝不绕过直接 `git add content` + `git commit`。
+  const pendingGate = await pendingHistoryGate(root);
+  if (pendingGate !== null) {
+    return { ok: false, failure: pendingGate };
+  }
   try {
     const service = createGitService(root);
     const status = await service.status();

@@ -643,7 +643,7 @@ const ACTION_ARGV: readonly {
       '--collection',
       C_ROOT,
       '--assets',
-      ASSET1,
+      ASSET2,
     ],
   },
   {
@@ -932,7 +932,7 @@ describe('同一保存的 argv/deps 三相连续（content 一路 + link 一路�
         '--collection',
         C_ROOT,
         '--assets',
-        ASSET1,
+        ASSET2,
       ],
     },
     {

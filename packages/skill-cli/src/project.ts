@@ -37,6 +37,7 @@ import {
   assetsIndexFilePath,
   collectionsFilePath,
   isProjectRoot,
+  normalizeOriginalRelativePath,
   pagesDirPath,
   projectFilePath,
   readFrontMatter,
@@ -47,7 +48,7 @@ import {
   worksDirPath,
   type Project,
 } from '@psb/project-io';
-import { sha256Hex } from '@psb/media';
+import { MEDIA_ERROR_CODES, MediaError, sha256File, sha256Hex } from '@psb/media';
 import type { AssetArtifactFile } from '@psb/core-schema';
 
 import { preconditionError, schemaError, versionError, type CliFailure } from './errors.js';
@@ -142,7 +143,7 @@ export async function loadContent(root: string): Promise<LoadResult<ContentLayer
  */
 export async function loadContentTolerant(
   root: string,
-  options: { readonly skipPages?: boolean } = {},
+  options: { readonly skipPages?: boolean; readonly includeAssetBytes?: boolean } = {},
 ): Promise<{ value: ContentLayers; issues: readonly SchemaIssue[] }> {
   const sourceFiles: ScopedSourceFile[] = [];
   const issues: SchemaIssue[] = [];
@@ -276,26 +277,12 @@ export async function loadContentTolerant(
     'collections.json',
   );
 
-  // assets/originals/** + assets/public/**（scope: assets，ADR-0002 第五 scope）
-  for (const sub of [ORIGINALS_DIR_NAME, PUBLIC_DIR_NAME]) {
-    const dir = join(root, ASSETS_DIR_NAME, sub);
-    const files = await walkFiles(dir);
-    for (const file of files) {
-      let bytes: Buffer;
-      try {
-        bytes = await readFile(file);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          continue;
-        }
-        throw error;
-      }
-      sourceFiles.push({
-        path: relativePosix(root, file),
-        sha256: sha256Hex(new Uint8Array(bytes)),
-        scope: 'assets',
-      });
-    }
+  // assets/originals/** + assets/public/**（scope: assets，ADR-0002 第五 scope）。
+  // `includeAssetBytes: false` 供无需 `sourceFiles`（如 `loadBlockContent`）或自行单遍采集
+  // 派生文件的调用方跳过全量资产扫描，避免常规查询/编辑重读整库原片（V-16）。
+  if (options.includeAssetBytes !== false) {
+    sourceFiles.push(...(await collectOriginalsSourceFiles(root, assets)));
+    sourceFiles.push(...(await collectPublicSourceFiles(root)));
   }
 
   return {
@@ -394,7 +381,8 @@ async function loadBlockContentInternal(root: string): Promise<
   }
   let content;
   try {
-    content = await loadContentTolerant(root, { skipPages: true });
+    // `loadBlockContent` / `loadBlockContentTolerant` 丢弃 `sourceFiles`，跳过资产扫描（V-16）。
+    content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
   } catch (error) {
     return {
       ok: false,
@@ -490,22 +478,124 @@ async function walkFiles(dir: string): Promise<string[]> {
   return files.sort();
 }
 
+function isMissingFileError(error: unknown): boolean {
+  return (
+    (error instanceof MediaError && error.code === MEDIA_ERROR_CODES.missingFile) ||
+    (error as NodeJS.ErrnoException).code === 'ENOENT'
+  );
+}
+
 /**
- * 派生图档位：`assets/public/<sha256>/<w>.webp|avif|jpeg`（`project-layout.md` §5）。
- *
- * 目录不存在就是空——`public/` 可重建，缺了不算 missing（§5）。
+ * 按 ADR-0002（`build-output.md` §4.3）采集 `assets/originals/**` 的 `assets` 作用域指纹：
+ * - 已登记在 `content/assets.json` 且实际文件大小与 `asset.bytes` 一致的原片直接复用已登记 `sha256`，
+ *   零字节读取原片；
+ * - 未登记或文件大小与记录不一致时才回退流式 `sha256File` 重算（不在内存中整文件缓冲）。
  */
-export async function loadAssetFiles(
+export async function collectOriginalsSourceFiles(
   root: string,
   assets: readonly Asset[],
-): Promise<Readonly<Record<string, AssetArtifactFile[]>>> {
-  const bySha = new Map<string, Asset>();
+): Promise<ScopedSourceFile[]> {
+  const indexedByPath = new Map<string, Asset>();
   for (const asset of assets) {
-    bySha.set(asset.sha256, asset);
+    const normalized = normalizeOriginalRelativePath(asset.originalPath) ?? asset.originalPath;
+    if (!indexedByPath.has(normalized)) {
+      indexedByPath.set(normalized, asset);
+    }
+  }
+  const originalsDir = join(root, ASSETS_DIR_NAME, ORIGINALS_DIR_NAME);
+  const files = await walkFiles(originalsDir);
+  const entries: ScopedSourceFile[] = [];
+  for (const file of files) {
+    let info;
+    try {
+      info = await stat(file);
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        continue;
+      }
+      throw error;
+    }
+    const relPath = relativePosix(root, file);
+    const indexed = indexedByPath.get(relPath);
+    if (indexed !== undefined && info.size === indexed.bytes) {
+      entries.push({ path: relPath, sha256: indexed.sha256, scope: 'assets' });
+      continue;
+    }
+    try {
+      const sha256 = await sha256File(file);
+      entries.push({ path: relPath, sha256, scope: 'assets' });
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  return entries;
+}
+
+async function collectPublicSourceFiles(root: string): Promise<ScopedSourceFile[]> {
+  const publicDir = join(root, ASSETS_DIR_NAME, PUBLIC_DIR_NAME);
+  const files = await walkFiles(publicDir);
+  const entries: ScopedSourceFile[] = [];
+  for (const file of files) {
+    try {
+      const sha256 = await sha256File(file);
+      entries.push({ path: relativePosix(root, file), sha256, scope: 'assets' });
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  return entries;
+}
+
+/**
+ * 单遍扫描 `assets/public/**` 同时产出 `assetFiles` 与 `assets` 作用域源文件清单（V-16 + P2-05）：
+ * - 每个派生文件仅读盘并计算一次 SHA-256，避免 `loadBlockSource` / `loadLayers` 重复扫描两次；
+ * - `bySha` 使用 1-to-many 映射，共享同一 `sha256` 的多条资产均能拿到完整派生档位（P2-05）。
+ */
+export async function loadAssetFilesWithSourceEntries(
+  root: string,
+  assets: readonly Asset[],
+): Promise<{
+  readonly assetFiles: Readonly<Record<string, AssetArtifactFile[]>>;
+  readonly publicSourceFiles: readonly ScopedSourceFile[];
+}> {
+  const bySha = new Map<string, Asset[]>();
+  for (const asset of assets) {
+    const group = bySha.get(asset.sha256);
+    if (group === undefined) {
+      bySha.set(asset.sha256, [asset]);
+    } else {
+      group.push(asset);
+    }
   }
   const publicRoot = join(root, ASSETS_DIR_NAME, PUBLIC_DIR_NAME);
   const result: Record<string, AssetArtifactFile[]> = {};
+  const publicSourceFiles: ScopedSourceFile[] = [];
+
   for (const file of await walkFiles(publicRoot)) {
+    let content: Buffer;
+    try {
+      content = await readFile(file);
+    } catch (error) {
+      if (isMissingFileError(error)) {
+        continue;
+      }
+      throw error;
+    }
+    const sha256 = sha256Hex(new Uint8Array(content));
+    const byteLength = content.byteLength;
+    const relFromRoot = relativePosix(root, file);
+    publicSourceFiles.push({
+      path: relFromRoot,
+      sha256,
+      scope: 'assets',
+    });
+
     const name = basename(file);
     const ext = extname(name).slice(1);
     if (ext !== 'webp' && ext !== 'avif' && ext !== 'jpeg' && ext !== 'jpg') {
@@ -518,35 +608,40 @@ export async function loadAssetFiles(
     }
     const rel = relativePosix(join(root, ASSETS_DIR_NAME), file);
     const sha = rel.split('/')[1] ?? '';
-    const asset = bySha.get(sha);
-    if (asset === undefined) {
+    const matchedAssets = bySha.get(sha);
+    if (matchedAssets === undefined || matchedAssets.length === 0) {
       continue;
     }
-    let bytes;
-    let content;
-    try {
-      bytes = await stat(file);
-      content = await readFile(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        continue;
-      }
-      throw error;
-    }
-    const bucket = result[asset.id] ?? [];
-    bucket.push({
+    const artifactEntry: AssetArtifactFile = {
       path: `${ASSETS_DIR_NAME}/${rel}`,
       w: width,
       format,
-      bytes: bytes.size,
-      sha256: sha256Hex(new Uint8Array(content)),
-    });
-    result[asset.id] = bucket;
+      bytes: byteLength,
+      sha256,
+    };
+    for (const asset of matchedAssets) {
+      const bucket = result[asset.id] ?? [];
+      bucket.push({ ...artifactEntry });
+      result[asset.id] = bucket;
+    }
   }
   for (const bucket of Object.values(result)) {
-    bucket.sort((left, right) => left.w - right.w);
+    bucket.sort((left, right) => left.w - right.w || left.format.localeCompare(right.format));
   }
-  return result;
+  return { assetFiles: result, publicSourceFiles };
+}
+
+/**
+ * 派生图档位：`assets/public/<sha256>/<w>.webp|avif|jpeg`（`project-layout.md` §5）。
+ *
+ * 目录不存在就是空——`public/` 可重建，缺了不算 missing（§5）。
+ */
+export async function loadAssetFiles(
+  root: string,
+  assets: readonly Asset[],
+): Promise<Readonly<Record<string, AssetArtifactFile[]>>> {
+  const { assetFiles } = await loadAssetFilesWithSourceEntries(root, assets);
+  return assetFiles;
 }
 
 /** 版本门（§4.2 第 1 步）：`project.json` 的 `schemaVersion` 高于支持值 ⇒ 退出码 6。 */
@@ -596,9 +691,9 @@ export async function loadLayers(root: string): Promise<LoadResult<ProjectLayers
 
   let content: ContentLayers;
   try {
-    const loaded = await loadContent(root);
-    if (!loaded.ok) {
-      return { ok: false, failure: loaded.failure };
+    const loaded = await loadContentTolerant(root, { includeAssetBytes: false });
+    if (loaded.issues.length > 0) {
+      return { ok: false, failure: schemaError(loaded.issues) };
     }
     content = loaded.value;
   } catch (error) {
@@ -612,7 +707,10 @@ export async function loadLayers(root: string): Promise<LoadResult<ProjectLayers
     };
   }
 
-  const assetFiles = await loadAssetFiles(root, content.assets);
+  const [originalSourceFiles, { assetFiles, publicSourceFiles }] = await Promise.all([
+    collectOriginalsSourceFiles(root, content.assets),
+    loadAssetFilesWithSourceEntries(root, content.assets),
+  ]);
 
   return {
     ok: true,
@@ -623,7 +721,7 @@ export async function loadLayers(root: string): Promise<LoadResult<ProjectLayers
       pages: content.pages,
       assets: content.assets,
       collections: content.collections,
-      sourceFiles: content.sourceFiles,
+      sourceFiles: [...content.sourceFiles, ...originalSourceFiles, ...publicSourceFiles],
       assetFiles,
     },
   };
@@ -656,7 +754,11 @@ export async function loadLayersTolerant(
       ]),
     };
   }
-  const loaded = await loadContentTolerant(root);
+  const loaded = await loadContentTolerant(root, { includeAssetBytes: false });
+  const [originalSourceFiles, { assetFiles, publicSourceFiles }] = await Promise.all([
+    collectOriginalsSourceFiles(root, loaded.value.assets),
+    loadAssetFilesWithSourceEntries(root, loaded.value.assets),
+  ]);
   return {
     ok: true,
     layers: {
@@ -666,8 +768,8 @@ export async function loadLayersTolerant(
       pages: loaded.value.pages,
       assets: loaded.value.assets,
       collections: loaded.value.collections,
-      sourceFiles: loaded.value.sourceFiles,
-      assetFiles: await loadAssetFiles(root, loaded.value.assets),
+      sourceFiles: [...loaded.value.sourceFiles, ...originalSourceFiles, ...publicSourceFiles],
+      assetFiles,
     },
     issues: loaded.issues,
   };

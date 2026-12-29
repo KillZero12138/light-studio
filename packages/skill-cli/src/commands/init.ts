@@ -18,6 +18,7 @@ import { cp, mkdir, readdir, readFile, rename, rm, rmdir, stat } from 'node:fs/p
 import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import { inflateSync } from 'node:zlib';
 
+import { LIMITS } from '@psb/checks';
 import {
   AssetSchema,
   CollectionSchema,
@@ -39,7 +40,17 @@ import {
   type InitialCommitResult,
 } from '@psb/git-service';
 import { resolveLocale, type Locale } from '@psb/i18n';
-import { extractAmbientColors, readImageMeta, sha256File } from '@psb/media';
+import {
+  MEDIA_ERROR_CODES,
+  MediaError,
+  createWorkerPool,
+  extractAmbientColors,
+  extractImageExif,
+  planVariants,
+  readImageMeta,
+  renderVariants,
+  sha256File,
+} from '@psb/media';
 import {
   LOCK_FILE_NAME,
   PROJECT_FILE_NAME,
@@ -48,7 +59,11 @@ import {
   collectionsFilePath,
   ensureProjectLayout,
   pagesDirPath,
+  publicDirPath,
   readSchemaVersion,
+  renameWithRetry,
+  rmWithRetry,
+  unlinkWithRetry,
   writeFrontMatter,
   writeProjectV2,
   writeTextAtomic,
@@ -694,11 +709,11 @@ async function commitInitial(
 
   // 只 stage 真的写下的**文件**（`trace.written` 是绝对路径），不 stage 目录：
   // 空目录在 git 里不存在，`git add <空目录>` 会因 pathspec 不匹配而失败。
-  // `assets/originals/**` 被 `.gitignore` 忽略（D-031），`git add` 命中 ignore 规则
-  // 同样以非零退出，所以这里按相对路径前缀排除——删掉它就是把「原件不进 Git」写死。
+  // `assets/originals/**` 与 `assets/public/**` 被 `.gitignore` 忽略（D-031），`git add`
+  // 命中 ignore 规则同样以非零退出，所以这里按相对路径前缀排除。
   const paths = trace.written
     .map((item) => toPosixPath(relative(root, item.path)))
-    .filter((item) => !item.startsWith('assets/originals/'));
+    .filter((item) => !item.startsWith('assets/originals/') && !item.startsWith('assets/public/'));
   if (paths.length === 0) {
     // 没有本轮写下的文件：索引里剩下的只可能是别人的暂存，不能替它提交。
     return;
@@ -878,10 +893,71 @@ class InitWriteFailed extends Error {
   }
 }
 
+const TITLE_GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/** 从文件名推导默认素材标题，并按 `CHK-04`（`LIMITS.titleMaxGraphemes = 20`）截断字素数（V-02）。 */
+function titleFromFileName(filePath: string): string {
+  const base = basename(filePath, extname(filePath)).trim();
+  const graphemes: string[] = [];
+  for (const segment of TITLE_GRAPHEME_SEGMENTER.segment(base)) {
+    if (graphemes.length >= LIMITS.titleMaxGraphemes) {
+      break;
+    }
+    graphemes.push(segment.segment);
+  }
+  return graphemes.join('');
+}
+
+/**
+ * 原子复制原片到 `assets/originals/<sha256>.<ext>`（V-17）：
+ * - 目标已存在时先校验 SHA-256 与预期一致才复用，不一致即抛错拒绝损坏原片；
+ * - 目标不存在时写入带 PID 与随机后缀的唯一临时文件 → 校验拷贝后 SHA-256 → 原子重命名，
+ *   任意异常均用 `unlinkWithRetry` 清理临时文件。
+ */
+async function copyOriginalAtomically(
+  sourcePath: string,
+  targetAbsolute: string,
+  sha256: string,
+): Promise<{ readonly created: boolean; readonly bytes: number }> {
+  if (await existsFile(targetAbsolute)) {
+    const existingSha = await sha256File(targetAbsolute);
+    if (existingSha !== sha256) {
+      throw new InitError(
+        'import-assets',
+        `目标原片校验和不匹配（${targetAbsolute}）：期望 ${sha256}，实际 ${existingSha}`,
+      );
+    }
+    const existingStat = await stat(targetAbsolute);
+    return { created: false, bytes: existingStat.size };
+  }
+
+  const tempAbsolute = join(
+    dirname(targetAbsolute),
+    `.${sha256}.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`,
+  );
+  try {
+    await cp(sourcePath, tempAbsolute);
+    const copiedSha = await sha256File(tempAbsolute);
+    if (copiedSha !== sha256) {
+      throw new InitError(
+        'import-assets',
+        `复制原片期间源文件内容发生变化（${sourcePath}）：期望 ${sha256}，实际 ${copiedSha}`,
+      );
+    }
+    await renameWithRetry(tempAbsolute, targetAbsolute);
+    const landed = await stat(targetAbsolute);
+    return { created: true, bytes: landed.size };
+  } catch (error) {
+    await unlinkWithRetry(tempAbsolute).catch(() => undefined);
+    throw error;
+  }
+}
+
 /**
  * 复制并登记素材（§5.1：只入 `Asset` 与原件，**绝不建 `Work`**）。
  *
- * 过滤链：扩展名 → `readImageMeta`（读不出来就跳过，不改名不猜测）→ `sha256File`。
+ * 过滤链：扩展名 → `readImageMeta`（读不出来就跳过，不改名不猜测）→ `sha256File` →
+ * 原子复制原片 → 提取无 GPS EXIF 与双色氛围 → 生成完整多档 WebP + AVIF 派生图（V-17）。
  * 同名原件按内容寻址：`assets/originals/<sha256>.<ext>`，同一张图重复导入只写一次
  * （`project-layout.md` §5、`data-model.md` §4 的 `originalPath` 口径）。
  */
@@ -902,6 +978,8 @@ async function importAssets(
   const seenSha = new Set<string>();
   const files = await listImageFiles(sourceDir);
   const importedAt = ctx.deps.now().toISOString();
+  const pool = createWorkerPool();
+  const publicRoot = publicDirPath(root);
 
   for (const file of files) {
     const meta = await readImageMeta(file).catch(() => null);
@@ -926,35 +1004,80 @@ async function importAssets(
     const originalRelative = `assets/originals/${sha256}${extension}`;
     const originalAbsolute = join(root, originalRelative.replaceAll('/', sep));
 
-    if (!(await existsFile(originalAbsolute))) {
-      await cp(file, originalAbsolute);
-      // 哈希已经算过（内容寻址就是它的哈希），直接记录，回滚时复算比对。
-      trace.written.push({ path: originalAbsolute, sha256 });
-      created.push(originalRelative);
-    }
+    const copied = await copyOriginalAtomically(file, originalAbsolute, sha256);
 
+    const extracted = await extractImageExif(originalAbsolute).catch(() => null);
+    const sanitizedExif = extracted === null ? null : { ...extracted.exif, location: null };
+    const exifParams = extracted === null ? [] : [...extracted.params];
     const ambientColors = await extractAmbientColors(originalAbsolute).catch(() => undefined);
 
     const candidate = {
       id: ctx.deps.newId(),
       sha256,
-      bytes: meta.bytes,
+      bytes: copied.bytes,
       mime,
       width: meta.width,
       height: meta.height,
       originalPath: originalRelative,
       importedAt,
-      title: '',
+      title: titleFromFileName(file),
       text: {},
-      exif: null,
-      params: [],
+      exif: sanitizedExif,
+      params: exifParams,
       ...(ambientColors === undefined ? {} : { ambientColors }),
     };
 
     // 形状再过一遍 `AssetSchema`：宁可少一条，也不要写进一份读不回来的索引。
     const parsed = AssetSchema.safeParse(candidate);
     if (!parsed.success) {
+      if (copied.created) {
+        await unlinkWithRetry(originalAbsolute).catch(() => undefined);
+      }
       continue;
+    }
+
+    // 生成完整响应档位（WebP + AVIF，按 planVariants(meta) 规划），保证 init --assets 后
+    // 建作品 → check → build / publish 开箱即通（V-17）。
+    const variantDir = join(publicRoot, sha256);
+    const variantDirExisted = await pathExists(variantDir);
+    try {
+      const plan = planVariants(meta);
+      const rendered = await renderVariants(
+        {
+          absPath: originalAbsolute,
+          sha256,
+          outDir: variantDir,
+          naming: 'public',
+        },
+        plan,
+        pool,
+      );
+      if (!variantDirExisted) {
+        trace.ownedDirs.push(variantDir);
+      }
+      for (const variant of rendered.variants) {
+        trace.written.push({ path: variant.path, sha256: variant.sha256 });
+      }
+    } catch (error) {
+      if (copied.created) {
+        await unlinkWithRetry(originalAbsolute).catch(() => undefined);
+      }
+      if (!variantDirExisted) {
+        await rmWithRetry(variantDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      if (error instanceof MediaError && error.code === MEDIA_ERROR_CODES.ioFailed) {
+        throw error;
+      }
+      if (!quiet && !ctx.deps.env['PSB_QUIET']) {
+        const detail = error instanceof Error ? error.message : String(error);
+        ctx.deps.stderr(`psb: init 跳过派生图生成失败的图片：${file}（${detail}）\n`);
+      }
+      continue;
+    }
+
+    if (copied.created) {
+      trace.written.push({ path: originalAbsolute, sha256 });
+      created.push(originalRelative);
     }
     assets.push(parsed.data);
     seenSha.add(sha256);

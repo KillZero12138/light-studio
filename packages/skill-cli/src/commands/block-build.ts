@@ -27,8 +27,9 @@ import type { BuildArgs, GlobalArgs } from '../args.js';
 import { loadBlockSource } from '../block-source.js';
 import { buildBlockCheckInput } from '../check-input.js';
 import { blockingDiagnostics, runChecks } from '../check-run.js';
-import { diagnosticsError } from '../errors.js';
+import { diagnosticsError, envError } from '../errors.js';
 import { withWriteLock } from '../lock.js';
+import { readBlockProject } from '../project.js';
 import { failed, succeeded, type CommandContext, type CommandOutcome } from '../types.js';
 import { ensureProjectProtectedVariants } from './media-protection.js';
 import {
@@ -328,63 +329,21 @@ export async function runBlockBuild(
       ? {}
       : { runtimeVendorRoots: ctx.deps.runtimeVendorRoots }),
   };
-  let loaded = await loadBlockSource(global.root, loadOptions);
-  if (!loaded.ok) return failed(loaded.failure);
-  if (loaded.diagnostics.some((item) => item.severity === 'error'))
-    return failed(diagnosticsError(loaded.diagnostics));
-  const protectionRun = await ensureProjectProtectedVariants(
-    global.root,
-    loaded.snapshot.project,
-    loaded.snapshot.assets,
-    loaded.snapshot.works,
-  );
-  if (protectionRun.rebuilt > 0) {
-    loaded = await loadBlockSource(global.root, loadOptions);
-    if (!loaded.ok) return failed(loaded.failure);
-    if (loaded.diagnostics.some((item) => item.severity === 'error'))
-      return failed(diagnosticsError(loaded.diagnostics));
-  }
+
+  // 版本门与语言预检（纯只读，绝不在 `.lock` 之外修改或删除 `assets/public/`，V-07）。
+  const projectCheck = await readBlockProject(global.root);
+  if (!projectCheck.ok) return failed(projectCheck.failure);
   const locales = [
-    ...new Set(build.locales.length > 0 ? build.locales : loaded.snapshot.project.site.locales),
+    ...new Set(build.locales.length > 0 ? build.locales : projectCheck.value.site.locales),
   ];
-  const undeclared = locales.filter(
-    (locale) => !loaded.snapshot.project.site.locales.includes(locale),
-  );
+  const undeclared = locales.filter((locale) => !projectCheck.value.site.locales.includes(locale));
   if (undeclared.length)
     return failed(
       diagnosticsError(
-        undeclared.map((locale) => undeclaredLocale(locale, loaded.snapshot.project.site.locales)),
+        undeclared.map((locale) => undeclaredLocale(locale, projectCheck.value.site.locales)),
       ),
     );
-  const checks = await buildBlockCheckInput(
-    loaded.snapshot,
-    {
-      locale: locales[0] ?? loaded.snapshot.project.site.sourceLocale,
-      locales,
-      purpose: 'production',
-      sha256Hex,
-    },
-    { root: global.root, diagnostics: loaded.diagnostics, fullHash: publish !== undefined },
-  );
-  const run = runChecks(checks, {
-    levels:
-      publish === undefined
-        ? ['save', 'relation', 'source']
-        : ['save', 'relation', 'source', 'publish'],
-    inputs: loaded.sourceFiles,
-    externalInputs: [],
-    checkedAt: ctx.deps.now().toISOString(),
-    sha256Hex,
-  });
-  const blocking = blockingDiagnostics(run);
-  if (blocking.length > 0) return failed(diagnosticsError(blocking));
-  const history = await loadBlockHistory(global.root);
-  const expected = canonicalJson({
-    history,
-    snapshot: blockSnapshotDigest(loaded.snapshot, sha256Hex),
-    files: loaded.sourceFiles,
-  });
-  const buildId = ctx.deps.newId();
+
   const locked = await withWriteLock(
     global.root,
     {
@@ -393,6 +352,73 @@ export async function runBlockBuild(
     },
     { waitSeconds: global.waitSeconds, purpose: 'block-artifacts' },
     async () => {
+      let loaded = await loadBlockSource(global.root, loadOptions);
+      if (!loaded.ok) return { ok: false as const, failure: loaded.failure };
+      if (loaded.diagnostics.some((item) => item.severity === 'error'))
+        return { ok: false as const, failure: diagnosticsError(loaded.diagnostics) };
+
+      // 受保护/旋转派生图重绘必须在 `.lock` 内部执行；任一资产失败必须中止构建（V-07）。
+      // 构建不主动覆写 `content/assets.json` 中既有的 `ambientColors`（旋转时的重算由写入入口持久化）。
+      const protectionRun = await ensureProjectProtectedVariants(
+        global.root,
+        loaded.snapshot.project,
+        loaded.snapshot.assets,
+        loaded.snapshot.works,
+      );
+      if (protectionRun.failed > 0) {
+        const failureDetail = (protectionRun.failures ?? [])
+          .slice(0, 5)
+          .map((item) => `${item.assetId}: ${item.reason}`)
+          .join('; ');
+        return {
+          ok: false as const,
+          failure: envError({
+            reason: 'io-error',
+            stderrTail:
+              failureDetail.length > 0
+                ? `派生图保护/旋转重绘失败（${String(protectionRun.failed)}/${String(protectionRun.total)}）：${failureDetail}`
+                : `派生图保护/旋转重绘失败（${String(protectionRun.failed)}/${String(protectionRun.total)}）`,
+          }),
+        };
+      }
+      if (protectionRun.rebuilt > 0) {
+        loaded = await loadBlockSource(global.root, loadOptions);
+        if (!loaded.ok) return { ok: false as const, failure: loaded.failure };
+        if (loaded.diagnostics.some((item) => item.severity === 'error'))
+          return { ok: false as const, failure: diagnosticsError(loaded.diagnostics) };
+      }
+
+      const checks = await buildBlockCheckInput(
+        loaded.snapshot,
+        {
+          locale: locales[0] ?? loaded.snapshot.project.site.sourceLocale,
+          locales,
+          purpose: 'production',
+          sha256Hex,
+        },
+        { root: global.root, diagnostics: loaded.diagnostics, fullHash: publish !== undefined },
+      );
+      const run = runChecks(checks, {
+        levels:
+          publish === undefined
+            ? ['save', 'relation', 'source']
+            : ['save', 'relation', 'source', 'publish'],
+        inputs: loaded.sourceFiles,
+        externalInputs: [],
+        checkedAt: ctx.deps.now().toISOString(),
+        sha256Hex,
+      });
+      const blocking = blockingDiagnostics(run);
+      if (blocking.length > 0) return { ok: false as const, failure: diagnosticsError(blocking) };
+
+      const history = await loadBlockHistory(global.root);
+      const expected = canonicalJson({
+        history,
+        snapshot: blockSnapshotDigest(loaded.snapshot, sha256Hex),
+        files: loaded.sourceFiles,
+      });
+      const buildId = ctx.deps.newId();
+
       const plans: BlockLocalePlan[] = [];
       for (const locale of locales) {
         const directory = join(
@@ -417,15 +443,7 @@ export async function runBlockBuild(
           ...(previous === undefined ? {} : { previousManifest: previous }),
           verifySourceSnapshot: async () => {
             try {
-              const current = await loadBlockSource(global.root, {
-                toolVersion: ctx.deps.version,
-                ...(ctx.deps.productionStyleFamilyRoots === undefined
-                  ? {}
-                  : { productionStyleFamilyRoots: ctx.deps.productionStyleFamilyRoots }),
-                ...(ctx.deps.runtimeVendorRoots === undefined
-                  ? {}
-                  : { runtimeVendorRoots: ctx.deps.runtimeVendorRoots }),
-              });
+              const current = await loadBlockSource(global.root, loadOptions);
               return (
                 current.ok &&
                 current.diagnostics.length === 0 &&
@@ -468,11 +486,12 @@ export async function runBlockBuild(
         );
       }
       const indexed = await writeIndex(ctx, join(global.root, DIST_DIR), buildId, artifacts);
-      return indexed.ok ? { ok: true as const, value: artifacts } : indexed;
+      return indexed.ok ? { ok: true as const, value: { buildId, artifacts } } : indexed;
     },
   );
   if (!locked.ok) return failed(locked.failure);
   if (!locked.value.ok) return failed(locked.value.failure);
+  const { buildId, artifacts } = locked.value.value;
   const recorded = await recordInputs(ctx, {
     command: publish === undefined ? 'build' : 'publish',
     global,
@@ -484,7 +503,7 @@ export async function runBlockBuild(
     locales,
     preview: build.preview,
     buildId,
-    artifacts: locked.value.value,
+    artifacts,
     committed: recorded.value !== null,
     ...(publish === undefined
       ? {}

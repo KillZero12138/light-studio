@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
-import { readFile, readdir, realpath, rm } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   effectiveAssetDimensions,
   type Asset,
@@ -22,12 +22,141 @@ import {
 } from '@psb/media';
 import { publicDirPath, resolveSafeOriginalPath, writeAssetsIndex } from '@psb/project-io';
 
+export interface ReapplyProtectionFailure {
+  readonly assetId: string;
+  readonly reason: string;
+}
+
 export interface ReapplyProtectionSummary {
   readonly total: number;
   readonly rebuilt: number;
   readonly cached: number;
   readonly failed: number;
+  readonly failures?: readonly ReapplyProtectionFailure[];
+  readonly ambientColorsUpdated?: boolean;
   readonly ambientColorsById?: Readonly<Record<string, AssetAmbientColors>>;
+}
+
+/** 仅允许光栅 Logo 格式（明确拒绝 HEIC / HEIF / 相机 RAW / SVG，避免静默剥离水印，P2-23）。 */
+const SUPPORTED_LOGO_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.png',
+  '.webp',
+  '.jpg',
+  '.jpeg',
+  '.tif',
+  '.tiff',
+]);
+const SUPPORTED_LOGO_FORMATS: ReadonlySet<string> = new Set(['png', 'webp', 'jpeg', 'tiff']);
+const SUPPORTED_LOGO_MIMES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/webp',
+  'image/jpeg',
+  'image/tiff',
+]);
+
+async function assertSupportedRasterLogo(absPath: string, label: string): Promise<void> {
+  const ext = extname(absPath).toLowerCase();
+  if (!SUPPORTED_LOGO_EXTENSIONS.has(ext)) {
+    throw new Error(
+      `不支持的水印 Logo 格式（${label}）：仅支持 PNG / WebP / JPEG / TIFF，不支持 ${ext || '未知扩展名'}`,
+    );
+  }
+  let meta;
+  try {
+    meta = await readImageMeta(absPath);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`水印 Logo 图片无法解析（${label}）：${detail}`, { cause: error });
+  }
+  if (!SUPPORTED_LOGO_FORMATS.has(meta.format)) {
+    throw new Error(
+      `不支持的水印 Logo 真实格式（${label}）：检测到 ${meta.format}，仅支持 PNG / WebP / JPEG / TIFF`,
+    );
+  }
+}
+
+async function resolveLogoPathChecked(
+  root: string,
+  assets: readonly Asset[],
+  logoAssetId: string | null | undefined,
+  logoPath: string | null | undefined,
+  strict: boolean,
+): Promise<{
+  readonly absPath: string | null;
+  readonly relPath: string | null;
+  readonly sha256: string | null;
+}> {
+  const failOrNull = (message: string) => {
+    if (strict) {
+      throw new Error(message);
+    }
+    return { absPath: null, relPath: null, sha256: null };
+  };
+
+  if (typeof logoAssetId === 'string' && logoAssetId.trim().length > 0) {
+    const trimmedId = logoAssetId.trim();
+    const matched = assets.find((entry) => entry.id === trimmedId);
+    if (matched === undefined) {
+      return failOrNull(`水印 Logo 素材不存在：${trimmedId}`);
+    }
+    if (strict && !SUPPORTED_LOGO_MIMES.has(matched.mime)) {
+      return failOrNull(
+        `不支持的水印 Logo 素材格式（${matched.mime}）：仅支持 PNG / WebP / JPEG / TIFF`,
+      );
+    }
+    const resolved = await resolveSafeOriginalPath(root, matched.originalPath);
+    if (!resolved.ok) {
+      return failOrNull(`水印 Logo 素材文件不可读或越界：${matched.originalPath}`);
+    }
+    if (strict) {
+      await assertSupportedRasterLogo(resolved.realPath, matched.originalPath);
+    }
+    const sha256 = await sha256File(resolved.realPath);
+    return { absPath: resolved.realPath, relPath: resolved.normalized, sha256 };
+  }
+
+  if (typeof logoPath === 'string' && logoPath.trim().length > 0) {
+    const trimmed = logoPath.trim();
+    if (isAbsolute(trimmed) || trimmed.includes('\0')) {
+      return failOrNull(`水印 Logo 路径必须是站点内相对路径：${trimmed}`);
+    }
+    if (strict) {
+      const ext = extname(trimmed).toLowerCase();
+      if (!SUPPORTED_LOGO_EXTENSIONS.has(ext)) {
+        return failOrNull(
+          `不支持的水印 Logo 格式（${trimmed}）：仅支持 PNG / WebP / JPEG / TIFF，不支持 ${ext || '未知扩展名'}`,
+        );
+      }
+    }
+    const candidate = resolve(root, trimmed);
+    try {
+      const info = await lstat(candidate);
+      if (info.isSymbolicLink() || !info.isFile()) {
+        return failOrNull(`水印 Logo 必须是普通文件且禁止符号链接：${trimmed}`);
+      }
+      const realRoot = await realpath(root);
+      const realTarget = await realpath(candidate);
+      const rel = relative(realRoot, realTarget);
+      if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+        return failOrNull(`水印 Logo 路径越界：${trimmed}`);
+      }
+      if (strict) {
+        await assertSupportedRasterLogo(realTarget, trimmed);
+      }
+      const sha256 = await sha256File(realTarget);
+      return { absPath: realTarget, relPath: rel.replaceAll('\\', '/'), sha256 };
+    } catch (error) {
+      if (strict) {
+        if (error instanceof Error && error.message.includes('水印 Logo')) {
+          throw error;
+        }
+        return failOrNull(`水印 Logo 文件不存在或不可读：${trimmed}`);
+      }
+      return { absPath: null, relPath: null, sha256: null };
+    }
+  }
+
+  return { absPath: null, relPath: null, sha256: null };
 }
 
 async function resolveSafeLogoPath(
@@ -36,31 +165,30 @@ async function resolveSafeLogoPath(
   logoAssetId: string | null | undefined,
   logoPath: string | null | undefined,
 ): Promise<{ readonly absPath: string | null; readonly sha256: string | null }> {
-  if (typeof logoAssetId === 'string' && logoAssetId.length > 0) {
-    const matched = assets.find((entry) => entry.id === logoAssetId);
-    if (matched !== undefined) {
-      const resolved = await resolveSafeOriginalPath(root, matched.originalPath);
-      if (resolved.ok) {
-        return { absPath: resolved.realPath, sha256: matched.sha256 };
-      }
-    }
+  const resolved = await resolveLogoPathChecked(root, assets, logoAssetId, logoPath, true);
+  return { absPath: resolved.absPath, sha256: resolved.sha256 };
+}
+
+/**
+ * 只读计算当前站点水印 Logo 的实际文件字节 SHA-256（供构建/导出/验证新鲜度判定使用，P2-04）。
+ *
+ * 仅在 `mediaProtection.watermark.enabled === true && mode === 'logo'` 时读取文件字节；
+ * 缺失/不可读时不抛错，返回 `undefined` 让新鲜度比对自然失效，并在正式构建保护重绘时显式报错。
+ */
+export async function resolveProjectWatermarkLogoDigest(
+  root: string,
+  project: Project | ProjectV2,
+  assets: readonly Asset[],
+): Promise<{ readonly sha256: string; readonly relPath: string } | undefined> {
+  const wm = project.settings.mediaProtection?.watermark;
+  if (wm?.enabled !== true || wm.mode !== 'logo') {
+    return undefined;
   }
-  if (typeof logoPath === 'string' && logoPath.trim().length > 0 && !isAbsolute(logoPath)) {
-    const candidate = resolve(root, logoPath.trim());
-    if (existsSync(candidate)) {
-      try {
-        const realRoot = await realpath(root);
-        const realTarget = await realpath(candidate);
-        const rel = relative(realRoot, realTarget);
-        if (!rel.startsWith('..') && !isAbsolute(rel)) {
-          return { absPath: realTarget, sha256: await sha256File(realTarget) };
-        }
-      } catch {
-        return { absPath: null, sha256: null };
-      }
-    }
+  const resolved = await resolveLogoPathChecked(root, assets, wm.logoAssetId, wm.logoPath, false);
+  if (resolved.sha256 === null || resolved.relPath === null) {
+    return undefined;
   }
-  return { absPath: null, sha256: null };
+  return { sha256: resolved.sha256, relPath: resolved.relPath };
 }
 
 function resolveWorkTitleForAsset(asset: Asset, works: readonly Work[]): string {
@@ -107,6 +235,13 @@ export async function resolveProjectAssetProtection(
             mp.watermark.logoPath,
           )
         : { absPath: null, sha256: null };
+    if (
+      mp.watermark.mode === 'logo' &&
+      logo.absPath === null &&
+      mp.watermark.text.trim().length === 0
+    ) {
+      throw new Error('已启用 Logo 水印但未配置有效的 Logo 图片文件');
+    }
     watermark = {
       enabled: true,
       mode: mp.watermark.mode,
@@ -245,6 +380,7 @@ export async function ensureProjectProtectedVariants(
   let rebuilt = 0;
   let cached = 0;
   let failed = 0;
+  const failures: ReapplyProtectionFailure[] = [];
   const ambientColorsById: Record<string, AssetAmbientColors> = {};
 
   const mp = project.settings.mediaProtection;
@@ -288,11 +424,16 @@ export async function ensureProjectProtectedVariants(
           ambientColorsById[asset.id] = sampled;
         }
       }
-    } catch {
+    } catch (error) {
       failed += 1;
+      failures.push({
+        assetId: asset.id,
+        reason: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
+  let ambientColorsUpdated = false;
   if (options?.persistAmbientColors === true && Object.keys(ambientColorsById).length > 0) {
     let changed = false;
     const nextAssets = assets.map((asset) => {
@@ -311,6 +452,7 @@ export async function ensureProjectProtectedVariants(
     });
     if (changed) {
       await writeAssetsIndex(root, nextAssets).catch(() => undefined);
+      ambientColorsUpdated = true;
     }
   }
 
@@ -319,6 +461,8 @@ export async function ensureProjectProtectedVariants(
     rebuilt,
     cached,
     failed,
+    ...(failures.length === 0 ? {} : { failures }),
+    ...(ambientColorsUpdated ? { ambientColorsUpdated: true } : {}),
     ...(Object.keys(ambientColorsById).length === 0 ? {} : { ambientColorsById }),
   };
 }

@@ -39,8 +39,13 @@ import {
   type ResourceSource,
 } from '@psb/templates';
 
+import { resolveProjectWatermarkLogoDigest } from './commands/media-protection.js';
 import { schemaError, versionError, type CliFailure } from './errors.js';
-import { loadAssetFiles, loadContentTolerant } from './project.js';
+import {
+  collectOriginalsSourceFiles,
+  loadAssetFilesWithSourceEntries,
+  loadContentTolerant,
+} from './project.js';
 
 export async function isBlockProject(root: string): Promise<boolean> {
   if ((await readSchemaVersion(root)) !== 2) return false;
@@ -200,7 +205,8 @@ export async function loadBlockSource(
         { path: 'schemaVersion', expected: '2', received: '1', sourceFile: 'project.json' },
       ]),
     };
-  const content = await loadContentTolerant(root, { skipPages: true });
+  // 跳过 `loadContentTolerant` 中的资产重复扫描，改为下方原片元数据快路径 + 派生图单遍扫描（V-16）。
+  const content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
   if (content.issues.length > 0) return { ok: false, failure: schemaError(content.issues) };
   const documents = await readPageDocuments(root);
   if (documents.some((page) => page.kind !== 'v2'))
@@ -527,6 +533,34 @@ export async function loadBlockSource(
       }
     }
   }
+  const [originalSourceFiles, { assetFiles, publicSourceFiles }, watermarkLogo] = await Promise.all(
+    [
+      collectOriginalsSourceFiles(root, content.value.assets),
+      loadAssetFilesWithSourceEntries(root, content.value.assets),
+      resolveProjectWatermarkLogoDigest(root, project, content.value.assets),
+    ],
+  );
+  for (const file of [...originalSourceFiles, ...publicSourceFiles]) {
+    if (
+      !sourceFiles.some(
+        (candidate) => candidate.scope === file.scope && candidate.path === file.path,
+      )
+    ) {
+      sourceFiles.push(file);
+    }
+  }
+  if (
+    watermarkLogo !== undefined &&
+    !sourceFiles.some(
+      (candidate) => candidate.scope === 'project' && candidate.path === watermarkLogo.relPath,
+    )
+  ) {
+    sourceFiles.push({
+      path: watermarkLogo.relPath,
+      scope: 'project',
+      sha256: watermarkLogo.sha256,
+    });
+  }
   return {
     ok: true,
     diagnostics,
@@ -540,7 +574,8 @@ export async function loadBlockSource(
       assets: content.value.assets,
       collections: content.value.collections,
       resources,
-      assetFiles: await loadAssetFiles(root, content.value.assets),
+      assetFiles,
+      ...(watermarkLogo === undefined ? {} : { mediaProtectionLogoSha256: watermarkLogo.sha256 }),
       toolVersion: options.toolVersion,
       renderContractVersion: 3,
     }),

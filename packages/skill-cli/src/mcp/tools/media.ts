@@ -2,10 +2,12 @@
  * `psb mcp` 照片素材、导入补扫、联系表筛选与看片定级工具集（Track 1E）。
  */
 
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, extname, join, relative, resolve, sep } from 'node:path';
 
+import { LIMITS } from '@psb/checks';
 import {
   AssetSchema,
   effectiveAssetDimensions,
@@ -21,12 +23,18 @@ import {
   type Work,
 } from '@psb/core-schema';
 import {
+  computeExpectedVariantHeight,
   createWorkerPool,
   extractAmbientColors,
   extractImageExif,
   generateContactSheet,
+  hasActiveProtection,
+  inspectVariant,
   pickPublicWebpVariant,
   planVariants,
+  protectionParamsDigest,
+  publicVariantFileName,
+  readDirectoryDigest,
   readImageMeta,
   renderVariants,
   sha256File,
@@ -35,14 +43,19 @@ import {
 } from '@psb/media';
 import {
   ID_PATTERN,
+  assetsIndexFilePath,
   canonicalJson,
   isPathWithinRoot,
   originalsDirPath,
   publicDirPath,
   readAiPolicy,
+  reconcileReimportedAssetTrash,
   renameWithRetry,
   resolveSafeOriginalPath,
+  rmWithRetry,
+  unlinkWithRetry,
   writeAssetsIndex,
+  writeTextAtomic,
 } from '@psb/project-io';
 
 import { commitChanges, ioFailureOf } from '../../commands/content-shared.js';
@@ -841,6 +854,21 @@ async function handleCurateMedia(
 
       const variantFailures: Array<{ readonly assetId: string; readonly reason: string }> = [];
       if (updatedIds.length > 0) {
+        // 旋转发生变化时同步重算双色氛围采样再落盘（P2-04）。
+        for (const id of rotatedIds) {
+          const idx = indexById.get(id)!;
+          const asset = nextAssets[idx]!;
+          const resolvedOriginal = await resolveSafeOriginalPath(root, asset.originalPath);
+          if (!resolvedOriginal.ok) {
+            continue;
+          }
+          const sampled = await extractAmbientColors(resolvedOriginal.realPath, {
+            rotation: asset.rotation ?? 0,
+          }).catch(() => undefined);
+          if (sampled !== undefined) {
+            nextAssets[idx] = { ...asset, ambientColors: sampled };
+          }
+        }
         try {
           await writeAssetsIndex(root, nextAssets);
         } catch (error) {
@@ -890,6 +918,7 @@ async function handleCurateMedia(
               pickFlag: asset.pickFlag ?? 'unflagged',
               rotation: asset.rotation ?? 0,
               focalPoint: asset.focalPoint ?? { x: 0.5, y: 0.5 },
+              ...(asset.ambientColors === undefined ? {} : { ambientColors: asset.ambientColors }),
             };
           }),
           ...(variantFailures.length === 0 ? {} : { variantFailures }),
@@ -901,9 +930,18 @@ async function handleCurateMedia(
   );
 }
 
+const TITLE_GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
 function titleFromFileName(filePath: string): string {
   const base = basename(filePath, extname(filePath)).trim();
-  return base.slice(0, 200);
+  const graphemes: string[] = [];
+  for (const segment of TITLE_GRAPHEME_SEGMENTER.segment(base)) {
+    if (graphemes.length >= LIMITS.titleMaxGraphemes) {
+      break;
+    }
+    graphemes.push(segment.segment);
+  }
+  return graphemes.join('');
 }
 
 function toPosixPath(value: string): string {
@@ -916,38 +954,82 @@ async function copyNewOriginalWriteProtected(
   extension: string,
   sourcePath: string,
 ): Promise<
-  | { readonly ok: true; readonly path: string; readonly bytes: number }
+  | { readonly ok: true; readonly path: string; readonly bytes: number; readonly created: boolean }
   | { readonly ok: false; readonly reason: string }
 > {
   await mkdir(originalsDir, { recursive: true });
   const targetPath = join(originalsDir, `${sha256}${extension}`);
-  if (existsSync(targetPath)) {
-    // 严格保护既有 assets/originals/ 原片：绝不覆盖，仅校验指纹一致性
-    const existingStat = await stat(targetPath);
-    if (!existingStat.isFile()) {
+  try {
+    const existingStat = await lstat(targetPath);
+    // 严格保护既有 assets/originals/ 原片：绝不覆盖，拒绝符号链接，并校验指纹一致性。
+    if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
       return { ok: false, reason: 'existing-original-not-file' };
     }
     const actualSha = await sha256File(targetPath);
     if (actualSha !== sha256) {
       return { ok: false, reason: 'existing-original-sha-mismatch' };
     }
-    return { ok: true, path: targetPath, bytes: existingStat.size };
+    return { ok: true, path: targetPath, bytes: existingStat.size, created: false };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    }
   }
 
-  const tempPath = join(originalsDir, `.${sha256}.importing`);
+  // 使用 PID + 随机后缀的唯一临时路径，避免并发争抢 `.${sha256}.importing`（V-19）。
+  const tempPath = join(
+    originalsDir,
+    `.${sha256}.${String(process.pid)}.${randomBytes(4).toString('hex')}.importing`,
+  );
   try {
     await copyFile(sourcePath, tempPath);
     const copiedSha = await sha256File(tempPath);
     if (copiedSha !== sha256) {
-      await rm(tempPath, { force: true }).catch(() => undefined);
+      await unlinkWithRetry(tempPath).catch(() => undefined);
       return { ok: false, reason: 'source-changed-during-copy' };
     }
     await renameWithRetry(tempPath, targetPath);
     const landed = await stat(targetPath);
-    return { ok: true, path: targetPath, bytes: landed.size };
+    return { ok: true, path: targetPath, bytes: landed.size, created: true };
   } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
+    await unlinkWithRetry(tempPath).catch(() => undefined);
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** 校验去重命中的既有素材原片在盘面上存在、非符号链接、大小与 SHA-256 完整匹配（P2-01）。 */
+async function verifyIndexedOriginalForDedup(
+  root: string,
+  asset: Asset,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const resolved = await resolveSafeOriginalPath(root, asset.originalPath);
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      reason:
+        resolved.reason === 'missing'
+          ? 'existing-original-missing'
+          : `existing-original-${resolved.reason}`,
+    };
+  }
+  try {
+    const info = await stat(resolved.realPath);
+    if (!info.isFile() || info.size !== asset.bytes) {
+      return { ok: false, reason: 'existing-original-size-mismatch' };
+    }
+    const actualSha = await sha256File(resolved.realPath);
+    if (actualSha !== asset.sha256) {
+      return { ok: false, reason: 'existing-original-sha-mismatch' };
+    }
+    return { ok: true };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { ok: false, reason: 'existing-original-missing' };
+    }
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : 'existing-original-unreadable',
+    };
   }
 }
 
@@ -961,13 +1043,78 @@ interface EnsurePublicVariantsSummary {
   readonly failedAssetIds: readonly string[];
 }
 
+async function hasAllFreshPublicVariants(
+  root: string,
+  project: Project | ProjectV2,
+  asset: Asset,
+  allAssets: readonly Asset[],
+  works: readonly Work[],
+): Promise<boolean> {
+  const outDir = join(publicDirPath(root), asset.sha256);
+  const rotation = asset.rotation ?? 0;
+  const protection = await resolveProjectAssetProtection(root, project, asset, allAssets, works);
+  const needsSidecar = rotation !== 0 || hasActiveProtection(protection);
+  const actualDigest = await readDirectoryDigest(outDir);
+  if (needsSidecar) {
+    const expectedDigest = protectionParamsDigest(protection, rotation);
+    if (actualDigest !== expectedDigest) {
+      return false;
+    }
+  } else if (actualDigest !== null) {
+    return false;
+  }
+
+  const effective = effectiveAssetDimensions({
+    width: asset.width,
+    height: asset.height,
+    rotation,
+  });
+  const plan = planVariants({
+    absPath: asset.originalPath,
+    format: 'jpeg',
+    width: effective.width,
+    height: effective.height,
+    storageWidth: effective.width,
+    storageHeight: effective.height,
+    orientation: 1,
+    hasAlpha: false,
+    space: undefined,
+    hasExif: asset.exif !== null,
+    bytes: asset.bytes,
+  });
+  const expectedDigest = needsSidecar ? protectionParamsDigest(protection, rotation) : undefined;
+  for (const width of plan.widths) {
+    const expectedHeight = computeExpectedVariantHeight(
+      effective.width,
+      effective.height,
+      width,
+      protection,
+    );
+    for (const format of plan.formats) {
+      const filePath = join(outDir, publicVariantFileName(width, format));
+      const freshness = await inspectVariant(filePath, {
+        width,
+        format,
+        sourceWidth: asset.width,
+        sourceHeight: asset.height,
+        rotation,
+        expectedHeight,
+        ...(expectedDigest === undefined ? {} : { expectedDigest, actualDigest }),
+      });
+      if (!freshness.fresh) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 async function ensureMissingPublicVariants(
   root: string,
   project: Project | ProjectV2,
   assets: readonly Asset[],
   works: readonly Work[],
 ): Promise<EnsurePublicVariantsSummary> {
-  const publicDir = publicDirPath(root);
   const pool = createWorkerPool();
   let checked = 0;
   let generated = 0;
@@ -982,12 +1129,12 @@ async function ensureMissingPublicVariants(
       continue;
     }
     checked += 1;
-    const existing = await pickPublicWebpVariant(publicDir, asset.sha256, 480);
-    if (existing !== null) {
-      skippedExisting += 1;
-      continue;
-    }
     try {
+      // 检查全部规划宽度档位与双格式（WebP + AVIF）及保护摘要，确保旧版仅 480px WebP 资产可完整升级（V-18）。
+      if (await hasAllFreshPublicVariants(root, project, asset, assets, works)) {
+        skippedExisting += 1;
+        continue;
+      }
       const rendered = await renderSingleAssetPublicVariants(
         root,
         project,
@@ -998,6 +1145,8 @@ async function ensureMissingPublicVariants(
       );
       if (rendered.skipped) {
         skippedMissingOriginal += 1;
+      } else if (rendered.cached) {
+        skippedExisting += 1;
       } else {
         generated += 1;
         generatedAssetIds.push(asset.id);
@@ -1017,6 +1166,13 @@ async function ensureMissingPublicVariants(
     generatedAssetIds,
     failedAssetIds,
   };
+}
+
+interface PrecomputedRescanEntry {
+  readonly sha256: string;
+  readonly originalPath: string;
+  readonly exif: Asset['exif'];
+  readonly params: Asset['params'];
 }
 
 async function handleImportAndRescan(
@@ -1079,7 +1235,9 @@ async function handleImportAndRescan(
     );
   }
 
-  if (directory === undefined && rescanExif) {
+  // `auto` 档位不会触发提案暂存，直接进入写锁路径避免双次 `loadBlockContent` 与双次 EXIF 扫描（V-16 / P2-01）。
+  let precomputedRescan: Map<string, PrecomputedRescanEntry> | undefined;
+  if (directory === undefined && rescanExif && safetyTier !== 'auto') {
     const loaded = await loadBlockContent(root, { includePages: false });
     if (!loaded.ok) {
       return redactToolResult(errorResult('无法读取站点素材目录', loaded.failure), ctx);
@@ -1090,6 +1248,7 @@ async function handleImportAndRescan(
       readonly exif: Asset['exif'];
       readonly params: Asset['params'];
     }> = [];
+    precomputedRescan = new Map();
     for (const asset of loaded.value.assets) {
       if (asset.exif !== null && asset.exif.readOk) {
         continue;
@@ -1115,6 +1274,12 @@ async function handleImportAndRescan(
       if (!parsed.success) {
         continue;
       }
+      precomputedRescan.set(asset.id, {
+        sha256: asset.sha256,
+        originalPath: asset.originalPath,
+        exif: parsed.data.exif,
+        params: parsed.data.params,
+      });
       if (canonicalJson(parsed.data) !== canonicalJson(asset)) {
         rescannedUpdates.push({
           assetId: asset.id,
@@ -1167,6 +1332,27 @@ async function handleImportAndRescan(
         if (!staged.ok) {
           return redactToolResult(errorResult('暂存补扫提案未通过校验', staged.failure), ctx);
         }
+        // 不丢弃同时请求的 `ensurePublicVariants: true`：派生图属只读可重建缓存，可在暂存后安全补齐（P2-01）。
+        let publicVariants: EnsurePublicVariantsSummary | undefined;
+        if (ensurePublicVariants) {
+          const variantRes = await runWithV2WriteLock(ctx, root, async () => {
+            const latest = await loadBlockContent(root, { includePages: false });
+            if (!latest.ok) {
+              return { ok: false as const, failure: latest.failure };
+            }
+            const summary = await ensureMissingPublicVariants(
+              root,
+              latest.value.project,
+              latest.value.assets,
+              latest.value.works,
+            );
+            publicVariants = summary;
+            return { ok: true as const, value: summary };
+          });
+          if (variantRes.isError) {
+            return redactToolResult(variantRes, ctx);
+          }
+        }
         return redactToolResult(
           okResult({
             staged: true,
@@ -1181,6 +1367,7 @@ async function handleImportAndRescan(
               updated: rescannedUpdates.length,
               updatedIds: rescannedUpdates.map((item) => item.assetId),
             },
+            ...(publicVariants === undefined ? {} : { publicVariants }),
             event: {
               type: 'proposal.created',
               proposalId: staged.value.proposal.id,
@@ -1202,13 +1389,39 @@ async function handleImportAndRescan(
       }
 
       const nextAssets: Asset[] = [...loaded.value.assets];
-      const knownSha = new Set(nextAssets.map((a) => a.sha256));
+      const assetsBySha = new Map<string, Asset[]>();
+      for (const asset of nextAssets) {
+        const list = assetsBySha.get(asset.sha256);
+        if (list === undefined) {
+          assetsBySha.set(asset.sha256, [asset]);
+        } else {
+          list.push(asset);
+        }
+      }
       const imported: Array<{
         readonly assetId: string;
         readonly sha256: string;
         readonly originalPath: string;
       }> = [];
-      const skipped: Array<{ readonly path: string; readonly reason: string }> = [];
+      const skipped: Array<{
+        readonly path: string;
+        readonly reason: string;
+        readonly detail?: string;
+      }> = [];
+      const renderFailures: Array<{ readonly path: string; readonly reason: string }> = [];
+      const batchCreatedOriginals: string[] = [];
+      const batchCreatedPublicDirs: string[] = [];
+
+      const rollbackBatchFiles = async (): Promise<void> => {
+        for (const originalPath of batchCreatedOriginals) {
+          await unlinkWithRetry(originalPath).catch(() => undefined);
+        }
+        for (const publicDirPathEntry of batchCreatedPublicDirs) {
+          await rmWithRetry(publicDirPathEntry, { recursive: true, force: true }).catch(
+            () => undefined,
+          );
+        }
+      };
 
       if (directory !== undefined) {
         let candidatePaths: string[];
@@ -1255,26 +1468,16 @@ async function handleImportAndRescan(
             .sort();
         }
 
-        const insidePolicyRes = await readAiPolicy(root, deps.now);
-        const insideTier = insidePolicyRes.ok ? insidePolicyRes.value.safetyTier : 'tiered';
-        const importIntentSize = classifyWriteIntent('import-media', candidatePaths.length);
-        if (insideTier === 'staging' || shouldStageProposal(insideTier, importIntentSize)) {
-          return {
-            ok: false,
-            failure: {
-              errorKind: 'precondition',
-              precondition: {
-                reason: 'human-approval-required',
-                path: '.studio/ai-policy.json',
-                safetyTier: insideTier,
-                candidateCount: candidatePaths.length,
-              },
-            },
-          };
+        // 先只读探测、校验已有原片完整性并完成去重，再按净新增数量判定安全策略（P2-01）。
+        interface PreparedImportCandidate {
+          readonly absSource: string;
+          readonly meta: ImageMeta;
+          readonly mime: Asset['mime'];
+          readonly ext: string;
+          readonly sha256: string;
         }
-
-        const originalsDir = originalsDirPath(root);
-        const publicDir = publicDirPath(root);
+        const newCandidates: PreparedImportCandidate[] = [];
+        const seenBatchSha = new Set<string>();
 
         for (const absSource of candidatePaths) {
           const info = await stat(absSource).catch(() => null);
@@ -1295,11 +1498,51 @@ async function handleImportAndRescan(
           }
 
           const sha256 = await sha256File(absSource);
-          if (knownSha.has(sha256)) {
+          const existingGroup = assetsBySha.get(sha256);
+          if (existingGroup !== undefined && existingGroup.length > 0) {
+            // 重复命中前必须校验索引指向的磁盘原片仍然存在且字节完整（P2-01）。
+            const verified = await verifyIndexedOriginalForDedup(root, existingGroup[0]!);
+            if (!verified.ok) {
+              skipped.push({ path: absSource, reason: verified.reason });
+            } else {
+              skipped.push({ path: absSource, reason: 'duplicate' });
+            }
+            continue;
+          }
+          if (seenBatchSha.has(sha256)) {
             skipped.push({ path: absSource, reason: 'duplicate' });
             continue;
           }
+          seenBatchSha.add(sha256);
+          newCandidates.push({ absSource, meta, mime, ext, sha256 });
+        }
 
+        if (newCandidates.length > 0) {
+          const insidePolicyRes = await readAiPolicy(root, deps.now);
+          const insideTier = insidePolicyRes.ok ? insidePolicyRes.value.safetyTier : 'tiered';
+          const importIntentSize = classifyWriteIntent('import-media', newCandidates.length);
+          if (insideTier === 'staging' || shouldStageProposal(insideTier, importIntentSize)) {
+            return {
+              ok: false,
+              failure: {
+                errorKind: 'precondition',
+                precondition: {
+                  reason: 'human-approval-required',
+                  path: '.studio/ai-policy.json',
+                  safetyTier: insideTier,
+                  candidateCount: newCandidates.length,
+                },
+              },
+            };
+          }
+        }
+
+        const originalsDir = originalsDirPath(root);
+        const publicDir = publicDirPath(root);
+        const pool = createWorkerPool();
+
+        for (const candidate of newCandidates) {
+          const { absSource, meta, mime, ext, sha256 } = candidate;
           const copied = await copyNewOriginalWriteProtected(originalsDir, sha256, ext, absSource);
           if (!copied.ok) {
             skipped.push({ path: absSource, reason: copied.reason });
@@ -1329,14 +1572,19 @@ async function handleImportAndRescan(
 
           const parsed = AssetSchema.safeParse(candidateAsset);
           if (!parsed.success) {
+            // schema 校验失败时立即回收刚拷贝的原片，绝不遗留孤儿文件（P2-01）。
+            if (copied.created) {
+              await unlinkWithRetry(copied.path).catch(() => undefined);
+            }
             skipped.push({ path: absSource, reason: 'schema-invalid' });
             continue;
           }
 
-          // 为新导入资产生成至少首档 480px WebP 派生图，确保联系表可即时渲染
-          const plan = planVariants(meta);
-          const firstWidth = plan.widths[0];
-          if (firstWidth !== undefined) {
+          // 生成全档位 WebP + AVIF 派生图（不再只生成单张 480px WebP，且绝不静默吞错，V-18）。
+          const variantOutDir = join(publicDir, sha256);
+          const publicDirExisted = existsSync(variantOutDir);
+          try {
+            const plan = planVariants(meta);
             const protection = await resolveProjectAssetProtection(
               root,
               loaded.value.project,
@@ -1348,16 +1596,36 @@ async function handleImportAndRescan(
               {
                 absPath: copied.path,
                 sha256,
-                outDir: join(publicDir, sha256),
+                outDir: variantOutDir,
                 naming: 'public',
                 ...(protection === undefined ? {} : { protection }),
               },
-              { ...plan, widths: [firstWidth], formats: ['webp'] },
-            ).catch(() => undefined);
+              plan,
+              pool,
+            );
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            if (copied.created) {
+              await unlinkWithRetry(copied.path).catch(() => undefined);
+            }
+            if (!publicDirExisted) {
+              await rmWithRetry(variantOutDir, { recursive: true, force: true }).catch(
+                () => undefined,
+              );
+            }
+            skipped.push({ path: absSource, reason: 'variant-render-failed', detail: reason });
+            renderFailures.push({ path: absSource, reason });
+            continue;
           }
 
+          if (copied.created) {
+            batchCreatedOriginals.push(copied.path);
+          }
+          if (!publicDirExisted) {
+            batchCreatedPublicDirs.push(variantOutDir);
+          }
           nextAssets.push(parsed.data);
-          knownSha.add(sha256);
+          assetsBySha.set(sha256, [parsed.data]);
           imported.push({
             assetId: parsed.data.id,
             sha256,
@@ -1376,20 +1644,34 @@ async function handleImportAndRescan(
             continue;
           }
           scanned += 1;
-          const resolvedOriginal = await resolveSafeOriginalPath(root, asset.originalPath);
-          if (!resolvedOriginal.ok) {
-            continue;
+          const cached = precomputedRescan?.get(asset.id);
+          let nextExif: Asset['exif'];
+          let nextParams: Asset['params'];
+          if (
+            cached !== undefined &&
+            cached.sha256 === asset.sha256 &&
+            cached.originalPath === asset.originalPath
+          ) {
+            nextExif = cached.exif;
+            nextParams = cached.params;
+          } else {
+            const resolvedOriginal = await resolveSafeOriginalPath(root, asset.originalPath);
+            if (!resolvedOriginal.ok) {
+              continue;
+            }
+            const extracted = await extractImageExif(resolvedOriginal.realPath);
+            const manualParams = asset.params.filter((p) => p.source === 'manual');
+            const manualKeys = new Set(manualParams.map((p) => p.key));
+            const nextExifParams: ParamItem[] = extracted.params
+              .filter((p) => !manualKeys.has(p.key))
+              .map((p) => ({ ...p }));
+            nextExif = { ...extracted.exif, location: null };
+            nextParams = [...nextExifParams, ...manualParams];
           }
-          const extracted = await extractImageExif(resolvedOriginal.realPath);
-          const manualParams = asset.params.filter((p) => p.source === 'manual');
-          const manualKeys = new Set(manualParams.map((p) => p.key));
-          const nextExifParams: ParamItem[] = extracted.params
-            .filter((p) => !manualKeys.has(p.key))
-            .map((p) => ({ ...p }));
           const candidate: Asset = {
             ...asset,
-            exif: { ...extracted.exif, location: null },
-            params: [...nextExifParams, ...manualParams],
+            exif: nextExif,
+            params: nextParams,
           };
           const parsed = AssetSchema.safeParse(candidate);
           if (!parsed.success) {
@@ -1402,11 +1684,38 @@ async function handleImportAndRescan(
         }
       }
 
+      if (
+        imported.length === 0 &&
+        renderFailures.length > 0 &&
+        rescannedIds.length === 0 &&
+        !ensurePublicVariants
+      ) {
+        return {
+          ok: false,
+          failure: {
+            reason: 'variant-render-failed',
+            failures: renderFailures,
+            skipped: redactServerValue(skipped, ctx),
+          },
+        };
+      }
+
       const indexChanged = imported.length > 0 || rescannedIds.length > 0;
+      const assetsFile = assetsIndexFilePath(root);
+      let previousAssetsIndexText: string | null = null;
       if (indexChanged) {
+        try {
+          previousAssetsIndexText = await readFile(assetsFile, 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            await rollbackBatchFiles();
+            return { ok: false, failure: ioFailureOf(error) };
+          }
+        }
         try {
           await writeAssetsIndex(root, nextAssets);
         } catch (error) {
+          await rollbackBatchFiles();
           return { ok: false, failure: ioFailureOf(error) };
         }
       }
@@ -1423,7 +1732,19 @@ async function handleImportAndRescan(
         : { ok: true as const, commitId: null };
 
       if (!committed.ok) {
+        // 提交失败时完整回滚 `content/assets.json` 与本批新建原片及派生目录（P2-01）。
+        if (previousAssetsIndexText === null) {
+          await unlinkWithRetry(assetsFile).catch(() => undefined);
+        } else {
+          await writeTextAtomic(assetsFile, previousAssetsIndexText).catch(() => undefined);
+        }
+        await rollbackBatchFiles();
         return { ok: false, failure: committed.failure };
+      }
+
+      // 导入成功后对同 SHA-256 回收站僵尸条目完成对账清理（P2-01 / P2-03）。
+      for (const item of imported) {
+        await reconcileReimportedAssetTrash(root, item.sha256).catch(() => undefined);
       }
 
       const publicVariants = ensurePublicVariants
@@ -1446,6 +1767,9 @@ async function handleImportAndRescan(
             updated: rescannedIds.length,
             updatedIds: rescannedIds,
           },
+          ...(renderFailures.length === 0
+            ? {}
+            : { variantFailures: redactServerValue(renderFailures, ctx) }),
           ...(publicVariants === undefined ? {} : { publicVariants }),
           totalAssets: nextAssets.length,
           ...(committed.commitId === null ? {} : { commit: committed.commitId }),

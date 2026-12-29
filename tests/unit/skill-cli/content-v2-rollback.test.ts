@@ -45,7 +45,7 @@ vi.mock('../../../packages/project-io/src/index.js', async (importOriginal) => {
 
 const HOME = '01JD8Q2W3X4Y5Z6A7B8C9D0E3H';
 const WORK_EXISTING = '01JD8Q2W3X4Y5Z6A7B8C9D0E2G';
-const ASSET1 = '01JD8Q2W3X4Y5Z6A7B8C9D0E1F';
+const ASSET_SPARE = '01JD8Q2W3X4Y5Z6A7B8C9DAS02';
 const C_ROOT = '01JD8Q2W3X4Y5Z6A7B8C9DCR01';
 
 const LEGACY_FAMILY = { id: 'legacy', version: '1.0.0', digest: '0'.repeat(64) };
@@ -116,6 +116,13 @@ async function prepareV2(name: string): Promise<string> {
     navigation: [{ pageId: HOME, label: { 'zh-CN': '首页' }, order: 0 }],
     addresses: { 'zh-CN': { [WORK_EXISTING]: 'morning', [HOME]: 'index' } },
   });
+  const rawAssets = JSON.parse(
+    await readFile(join(root, 'content', 'assets.json'), 'utf8'),
+  ) as Record<string, unknown>[];
+  await writeFile(
+    join(root, 'content', 'assets.json'),
+    canonicalJson([...rawAssets, { ...rawAssets[0], id: ASSET_SPARE }]),
+  );
   await writeFile(
     join(root, 'content', 'collections.json'),
     canonicalJson([{ id: C_ROOT, parentId: null, name: '根合集', order: 0, workIds: [] }]),
@@ -143,7 +150,17 @@ describe('跨文件写入中途失败：不留下半条关系 / 孤儿文件 / �
     h.failOn = 'collections.json';
     const made = makeDeps(root, { newId: () => nextId() });
     const code = await main(
-      ['content', 'work', 'create', '--root', root, '--collection', C_ROOT, '--assets', ASSET1],
+      [
+        'content',
+        'work',
+        'create',
+        '--root',
+        root,
+        '--collection',
+        C_ROOT,
+        '--assets',
+        ASSET_SPARE,
+      ],
       made.deps,
     );
 
@@ -181,7 +198,17 @@ describe('跨文件写入中途失败：不留下半条关系 / 孤儿文件 / �
     h.failOn = '.md';
     const made = makeDeps(root, { newId: () => nextId() });
     const code = await main(
-      ['content', 'work', 'create', '--root', root, '--collection', C_ROOT, '--assets', ASSET1],
+      [
+        'content',
+        'work',
+        'create',
+        '--root',
+        root,
+        '--collection',
+        C_ROOT,
+        '--assets',
+        ASSET_SPARE,
+      ],
       made.deps,
     );
 

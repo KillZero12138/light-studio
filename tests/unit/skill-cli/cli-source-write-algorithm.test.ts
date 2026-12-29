@@ -179,6 +179,7 @@ vi.mock('../../../packages/project-io/src/index.js', async (importOriginal) => {
 // —— 夹具常量（两原文件原值合并，逐字保留断言里的 id） ——
 const WORK_ID = '01JD8Q2W3X4Y5Z6A7B8C9D0E2G';
 const ASSET_ID = '01JD8Q2W3X4Y5Z6A7B8C9D0E1F';
+const SPARE_ASSET_ID = '01JD8Q2W3X4Y5Z6A7B8C9DAS02';
 const ABSENT_ID = '01JD8Q2W3X4Y5Z6A7B8C9DFFFF';
 const C_ROOT = '01JD8Q2W3X4Y5Z6A7B8C9DC001';
 const C_CHILD = '01JD8Q2W3X4Y5Z6A7B8C9DC002';
@@ -256,6 +257,16 @@ async function controlled(
   h.v1Projects.set(root, real.value);
   const original = JSON.parse(await readFile(join(root, 'project.json'), 'utf8')) as RawProject;
   if (upgradeToV2) {
+    // 补一条未绑定单幅作品的素材，避免触发 CHK-05（P2-05）。
+    const rawAssets = JSON.parse(
+      await readFile(join(root, 'content', 'assets.json'), 'utf8'),
+    ) as Record<string, unknown>[];
+    if (rawAssets.length > 0 && !rawAssets.some((a) => a['id'] === SPARE_ASSET_ID)) {
+      await writeFile(
+        join(root, 'content', 'assets.json'),
+        `${JSON.stringify([...rawAssets, { ...rawAssets[0], id: SPARE_ASSET_ID }], null, 2)}\n`,
+      );
+    }
     await writeProjectV2(root, {
       schemaVersion: 2,
       site: {
@@ -368,7 +379,7 @@ describe('受控 v2 夹具 · ③ content work create（原业务断言逐条保
         '--collection',
         collectionId,
         '--assets',
-        ASSET_ID,
+        SPARE_ASSET_ID,
       ],
       dir,
     );
@@ -589,7 +600,7 @@ describe('受控 v2 夹具 · ⑥ content collection delete（原业务断言逐
         '--collection',
         collectionId,
         '--assets',
-        ASSET_ID,
+        SPARE_ASSET_ID,
       ],
       dir,
     );
