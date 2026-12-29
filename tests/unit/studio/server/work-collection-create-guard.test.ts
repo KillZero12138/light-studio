@@ -649,7 +649,7 @@ describe('锁冲突与同请求恢复·作品路：升 v2 后同一请求放行�
     saved = {
       method: 'POST',
       url: '/api/content/work',
-      body: { kind: 'single', assetId: ASSET_WILDERNESS },
+      body: { kind: 'single', assetId: ASSET_RIDGE_02 },
     };
     expect((await api(server, 'POST', '/api/open', { body: { root } })).json()).toMatchObject({
       ok: true,
@@ -713,12 +713,24 @@ describe('锁冲突与同请求恢复·作品路：升 v2 后同一请求放行�
     expect(createdId).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
     expect(existsSync(join(root, 'content', 'works', `${createdId}.md`))).toBe(true);
     await waitForLockRelease(root);
-    // 盘面 v2 逐字节保持（未被改回 v1，也未被创建链路改写 project.json）。
-    expect(await readFile(join(root, 'project.json'))).toEqual(projectBefore);
+    // 盘面 v2 保持 schemaVersion: 2，同时由 W-06 为新作品分配各语言 slug（不回退为 v1）
+    const beforeObj = JSON.parse(projectBefore.toString('utf8')) as {
+      site: unknown;
+      settings: unknown;
+      navigation: unknown;
+    };
     const onDisk = JSON.parse(await readFile(join(root, 'project.json'), 'utf8')) as {
       schemaVersion: number;
+      site: unknown;
+      settings: unknown;
+      navigation: unknown;
+      addresses: Record<string, Record<string, string>>;
     };
     expect(onDisk.schemaVersion).toBe(2);
+    expect(onDisk.site).toEqual(beforeObj.site);
+    expect(onDisk.settings).toEqual(beforeObj.settings);
+    expect(onDisk.navigation).toEqual(beforeObj.navigation);
+    expect(onDisk.addresses['zh-CN']?.[createdId]).toBe(`work-${createdId.toLowerCase()}`);
   });
 });
 
@@ -822,7 +834,7 @@ describe('真实 v2 项目：两路创建开放写入并落盘（独立实例）
 
       const projectBefore = await readFile(join(root, 'project.json'));
       const workResponse = await api(server, 'POST', '/api/content/work', {
-        body: { kind: 'single', assetId: ASSET_WILDERNESS },
+        body: { kind: 'single', assetId: ASSET_RIDGE_02 },
       });
       expect(workResponse.status).toBe(200);
       const workEnvelope = workResponse.json() as CreateEnvelope;
@@ -831,6 +843,17 @@ describe('真实 v2 项目：两路创建开放写入并落盘（独立实例）
       expect(createdWorkId).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
       expect(existsSync(join(root, 'content', 'works', `${createdWorkId}.md`))).toBe(true);
       await waitForLockRelease(root);
+
+      const projectAfterWork = await readFile(join(root, 'project.json'));
+      const afterWorkJson = JSON.parse(projectAfterWork.toString('utf8')) as {
+        schemaVersion: number;
+        addresses: Record<string, Record<string, string>>;
+      };
+      expect(afterWorkJson.schemaVersion).toBe(2);
+      expect(afterWorkJson.addresses['zh-CN']?.[createdWorkId]).toBe(
+        `work-${createdWorkId.toLowerCase()}`,
+      );
+      expect(projectAfterWork.equals(projectBefore)).toBe(false);
 
       const collResponse = await api(server, 'POST', '/api/content/collection', {
         body: { name: '守卫独建合集' },
@@ -848,7 +871,7 @@ describe('真实 v2 项目：两路创建开放写入并落盘（独立实例）
       expect(
         collections.some((entry) => entry.id === createdCollId && entry.name === '守卫独建合集'),
       ).toBe(true);
-      expect(await readFile(join(root, 'project.json'))).toEqual(projectBefore);
+      expect(await readFile(join(root, 'project.json'))).toEqual(projectAfterWork);
     } finally {
       await stopServer(server, root);
     }

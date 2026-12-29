@@ -23,6 +23,7 @@ import {
   ProjectV2Schema,
   WorkSchema,
   effectiveAssetDimensions,
+  graphemeCount,
   normalizeFocalPoint,
   resolveLocaleSwitcherMode,
   type Asset,
@@ -467,6 +468,33 @@ export class StudioService {
   }
 
   /**
+   * 序列化 Studio 进程内的全部写盘操作（POST /api/save、/api/content/*、/api/trash/*），
+   * 与 `saveQueue`、`activeBuildPromise` 和 `inProcessSaveDepth` 共享同一串行通道，
+   * 避免并发写碰撞报 `locked` 或被 `lockState` 误报为外部进程锁（W-48）。
+   */
+  async serializeWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.saveQueue;
+    let releaseQueue: (() => void) | undefined;
+    this.saveQueue = new Promise<void>((resolveQueue) => {
+      releaseQueue = resolveQueue;
+    });
+    await previous;
+    try {
+      while (this.activeBuildPromise !== null) {
+        await this.activeBuildPromise;
+      }
+      this.inProcessSaveDepth += 1;
+      try {
+        return await fn();
+      } finally {
+        this.inProcessSaveDepth -= 1;
+      }
+    } finally {
+      releaseQueue?.();
+    }
+  }
+
+  /**
    * 素材导入（import.ts）复用的注入点：进锁记录的版本、时钟、id 生成与
    * 「刚写过哪些文件」。与构造参数同源，不做任何加工；类型按结构匹配，
    * 这里不 import import.ts（避免互相引用）。
@@ -478,6 +506,8 @@ export class StudioService {
       now: options.now,
       newId: options.newId,
       onFilesWritten: options.onFilesWritten,
+      serializeWrite: <T>(fn: () => Promise<T>): Promise<T> => this.serializeWrite(fn),
+      bumpRevision: () => this.bumpRevision(),
       ...(options.productionStyleFamilyRoots === undefined
         ? {}
         : { productionStyleFamilyRoots: options.productionStyleFamilyRoots }),
@@ -603,38 +633,23 @@ export class StudioService {
    * 某个键」静默吞掉，宁可让界面发整个对象。
    */
   async save(input: SaveInput): Promise<ServiceResult<SaveValue>> {
-    const previous = this.saveQueue;
-    let releaseQueue: (() => void) | undefined;
-    this.saveQueue = new Promise<void>((resolveQueue) => {
-      releaseQueue = resolveQueue;
-    });
-    await previous;
-    try {
+    return this.serializeWrite(async () => {
       const root = this.activeRoot;
       if (root === null) {
         return preconditionFailure('not-a-project');
       }
-      while (this.activeBuildPromise !== null) {
-        await this.activeBuildPromise;
-      }
       const document = await readProjectDocument(root);
-      this.inProcessSaveDepth += 1;
-      let outcome: Awaited<ReturnType<typeof withWriteLock<ServiceResult<SaveValue>>>>;
-      try {
-        outcome = await withWriteLock(
-          root,
-          { appVersion: this.options.appVersion },
-          {
-            waitSeconds: 0,
-            ...(document.ok && document.value.kind === 'v2'
-              ? { purpose: 'block-project' as const }
-              : {}),
-          },
-          async () => this.applyPatch(root, input),
-        );
-      } finally {
-        this.inProcessSaveDepth -= 1;
-      }
+      const outcome = await withWriteLock<ServiceResult<SaveValue>>(
+        root,
+        { appVersion: this.options.appVersion },
+        {
+          waitSeconds: 0,
+          ...(document.ok && document.value.kind === 'v2'
+            ? { purpose: 'block-project' as const }
+            : {}),
+        },
+        async () => this.applyPatch(root, input),
+      );
       if (!outcome.ok) {
         return failureOf(outcome.failure);
       }
@@ -644,9 +659,7 @@ export class StudioService {
         return inner;
       }
       return { ok: true, value: inner.value };
-    } finally {
-      releaseQueue?.();
-    }
+    });
   }
 
   /** —— POST /api/check：同一份判定（`runCheck`），值形状同 CLI 信封的 `value` —— */
@@ -729,7 +742,8 @@ export class StudioService {
    *
    * Studio 的构建恒为预览构建（`preview: true`，只写 `dist/.preview/`）：预览路由
    * 只读这一个目录；正式产物的「发布」是阶段 2 的 publish 流程，不在本服务里。
-   * git 记录由界面侧的保存链负责，这里 `noCommit: true` 不抢记录职责。
+   * 预览构建不改写 Git 历史（`noCommit: true`）；`POST /api/save` 仅在素材元数据
+   * (`kind: 'asset'`) 保存时执行隔离提交，作品/合集/页面/项目保存均不自动提交 Git。
    */
   async startBuild(allowPartial: boolean): Promise<ServiceResult<{ taskId: string }>> {
     const root = this.activeRoot;
@@ -797,8 +811,8 @@ export class StudioService {
    *
    * 服务端内部调 `runPublish`（与 CLI 同一实现，不经 HTTP、不复制发布逻辑）：强制重建、
    * 清单核对、发布级检查、`publish-record.json` 全在内核。Studio 侧 `noCommit: true`——
-   * 发布的 git 记录语义（§7「发布记录与输入状态成对」）归 CLI 场景；Studio 的保存链
-   * 已在每次保存时提交，这里不再追加（与 startBuild 同一取舍）。
+   * 发布的 git 记录语义（§7「发布记录与输入状态成对」）归 CLI 场景；Studio 界面
+   * 仅对素材元数据（`kind: 'asset'`）与回收站增删改等受控操作写隔离提交，此处不再追加。
    */
   async startPublish(): Promise<ServiceResult<{ taskId: string }>> {
     const root = this.activeRoot;
@@ -1257,20 +1271,23 @@ export class StudioService {
    * body 类型/schema 的既有优先级保持），project 分支有自己的内联门
    * （project-write-guard 切片），互不回改。
    */
-  private async v2WriteGateFailure(
+  private async readLockedV2Project(
     root: string,
     rejectPath: string,
-  ): Promise<StudioFailure | null> {
+  ): Promise<
+    | { readonly ok: true; readonly project: ProjectV2 }
+    | { readonly ok: false; readonly failure: StudioFailure }
+  > {
     let document: Awaited<ReturnType<typeof readProjectDocument>>;
     try {
       document = await readProjectDocument(root);
     } catch (error) {
-      return ioFailure(error);
+      return { ok: false, failure: ioFailure(error) };
     }
     if (!document.ok || document.value.kind !== 'v2') {
-      return preconditionFailure('invalid-state', rejectPath);
+      return { ok: false, failure: preconditionFailure('invalid-state', rejectPath) };
     }
-    return null;
+    return { ok: true, project: document.value.value };
   }
 
   /**
@@ -1293,15 +1310,24 @@ export class StudioService {
     const relativePath = toPosix(relative(root, file));
 
     // 作品写面版本门（W16 S7 P3 G01，ADR-0078 / D-227）：v1 项目的标题/元信息/正文
-    // 补丁与空补丁一律拒写。放在 ULID 形状检查之后（路径安全优先级不变），读实体、
-    // body 类型检查、schema 校验、落盘与 recordSaved 之前；v2 下此处只是多一次读盘，
-    // 后续行为逐字节不变。page 分支的同款门在 schema 之后（page-save-readonly-guard
-    // 切片，保持 ULID/读实体/body 类型/schema 的既有优先级）。
+    // 补丁与空补丁一律拒写。锁内仅读一次 project.json 并复用 sourceLocale（W-51）。
+    let lockedProject: ProjectV2 | null = null;
+    let pageProjectGateResult:
+      | { readonly ok: true; readonly project: ProjectV2 }
+      | { readonly ok: false; readonly failure: StudioFailure }
+      | null = null;
     if (kind === 'work') {
-      const gate = await this.v2WriteGateFailure(root, relativePath);
-      if (gate !== null) {
-        return gate;
+      const checked = await this.readLockedV2Project(root, relativePath);
+      if (!checked.ok) {
+        return checked.failure;
       }
+      lockedProject = checked.project;
+    }
+
+    // W-05：禁止通过补丁篡改不可变字段（id / kind / createdAt），防止文件名脱节、重复 ID 或单图/组照原地变形。
+    const immutableErr = rejectImmutableKeys(patch);
+    if (immutableErr !== null) {
+      return immutableErr;
     }
 
     let text: string;
@@ -1336,33 +1362,61 @@ export class StudioService {
       bodyOverride = requested;
     }
     const body = bodyOverride ?? readFrontMatterBody(text);
-    const projectDoc = await readProjectDocument(root).catch(() => null);
-    const sourceLocale =
-      projectDoc !== null && projectDoc.ok ? projectDoc.value.value.site.sourceLocale : 'zh-CN';
-    const merged: Record<string, unknown> = { ...front, ...patchFields };
+    if (kind === 'page') {
+      pageProjectGateResult = await this.readLockedV2Project(root, relativePath);
+      if (pageProjectGateResult.ok) {
+        lockedProject = pageProjectGateResult.project;
+      }
+    }
+    const sourceLocale = lockedProject?.site.sourceLocale ?? 'zh-CN';
+    const existingRecord = front as Record<string, unknown>;
+    const merged: Record<string, unknown> = { ...existingRecord, ...patchFields };
     syncPrimaryWithLocalized({
       sourceLocale,
       primaryKey: 'title',
       localizedKey: 'titleLocalized',
-      existing: front as Record<string, unknown>,
+      existing: existingRecord,
       patch: patchFields,
       merged,
     });
-    if (kind === 'work') {
+    if (kind === 'work' && merged['kind'] === 'series') {
+      // W-19：组照 members 去重并保序，防止重复成员破坏计数与 I-08 校验。
+      if (
+        Array.isArray(merged['members']) &&
+        merged['members'].every((item): item is string => typeof item === 'string')
+      ) {
+        merged['members'] = [...new Set(merged['members'])];
+      }
+      const membersList = Array.isArray(merged['members'])
+        ? merged['members'].filter((item): item is string => typeof item === 'string')
+        : [];
+      // W-19 / I-06：显式传入不在 members 中的 coverAssetId 拒绝；若因改 members 移除了旧封面且未显式指定新封面，自动复位为 null。
+      if ('coverAssetId' in patchFields) {
+        const requestedCover = patchFields['coverAssetId'];
+        if (
+          typeof requestedCover === 'string' &&
+          ID_PATTERN.test(requestedCover) &&
+          !membersList.includes(requestedCover)
+        ) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'cover-not-in-members', path: relativePath },
+          });
+        }
+      } else if (
+        typeof merged['coverAssetId'] === 'string' &&
+        !membersList.includes(merged['coverAssetId'])
+      ) {
+        merged['coverAssetId'] = null;
+      }
+      // W-19 / W-50：仅组照执行 sceneNotes 多语言同步，且每次保存组照都裁剪孤儿 sceneNotes 键（不只在改 members 时）。
       syncSceneNotesWithLocalized({
         sourceLocale,
-        existing: front as Record<string, unknown>,
+        existing: existingRecord,
         patch: patchFields,
         merged,
       });
-      // 更新组照成员时自动剔除已移除成员在 sceneNotes / sceneNotesLocalized 中的残留键（V-20）。
-      if (
-        'members' in patchFields &&
-        merged['kind'] === 'series' &&
-        Array.isArray(merged['members'])
-      ) {
-        pruneOrphanSeriesSceneNotes(merged);
-      }
+      pruneOrphanSeriesSceneNotes(merged);
     }
     const parsed =
       kind === 'work'
@@ -1374,16 +1428,23 @@ export class StudioService {
       return schemaFailure(relativePath, parsed.error);
     }
     if (kind === 'page') {
-      // 页面写面版本门（W16 S7 P3 G01 残余，ADR-0078 / D-227，data-model.md §11.3-5）：
-      // v1 项目维持只读——合法标题/元数据、body、modules 与空补丁一律拒写。门在页面
-      // schema 校验**之后**（格式本来非法的请求保留既有 usage/schema 行为）、写盘与
-      // recordSaved **之前**；v1 内既有 v2 页与合法 v1 页 + layout（strict 拒收的对照）
-      // 同在此门。判定用锁内这次读盘（v2WriteGateFailure：读抛错走 env 信封、非 v2 或
-      // 读不出文档一律 precondition / invalid-state），不用 open 缓存，也不用 save()
-      // 锁外那次只为选锁用途的读。v2 项目下此处只是多一次读盘，后续行为逐字节不变。
-      const gate = await this.v2WriteGateFailure(root, relativePath);
-      if (gate !== null) {
-        return gate;
+      // 页面写面版本门（W16 S7 P3 G01，ADR-0078 / D-227）：门在页面 schema 校验之后、
+      // 写盘与 recordSaved 之前，复用锁内本次读取结果（W-51）。
+      if (pageProjectGateResult !== null && !pageProjectGateResult.ok) {
+        return pageProjectGateResult.failure;
+      }
+      // W-20：校验用户传入的页面标题与多语言译名不超过 I-03（20 字素）。
+      if ('title' in patchFields || 'titleLocalized' in patchFields) {
+        const titleErr = validateOptionalTitleLength(
+          parsed.data.title,
+          parsed.data.titleLocalized,
+          'title',
+          'titleLocalized',
+          false,
+        );
+        if (titleErr !== null) {
+          return titleErr;
+        }
       }
       if ('layout' in parsed.data) {
         // 真实 v2 的 block 草稿校验（G02 起既有）：空 blocks 不触资源，校验语义不变。
@@ -1396,24 +1457,64 @@ export class StudioService {
         if (!validation.ok) return failureOf(validation.failure);
       }
     }
-    if (kind === 'work' && 'kind' in parsed.data && parsed.data.kind === 'single') {
-      const nextAssetId = parsed.data.assetId;
-      const workFiles = await readdir(dir).catch(() => []);
-      for (const name of workFiles) {
-        if (!name.endsWith('.md') || name === `${id}.md`) {
-          continue;
+    if (kind === 'work') {
+      // W-20：校验用户传入的作品标题与多语言译名不超过 I-03（20 字素）。
+      if ('title' in patchFields || 'titleLocalized' in patchFields) {
+        const titleErr = validateOptionalTitleLength(
+          parsed.data.title,
+          parsed.data.titleLocalized,
+          'title',
+          'titleLocalized',
+          false,
+        );
+        if (titleErr !== null) {
+          return titleErr;
         }
-        const otherText = await readFile(join(dir, name), 'utf8').catch(() => null);
-        if (otherText === null) continue;
-        const otherFront = readFrontMatter(otherText);
-        if (
-          typeof otherFront === 'object' &&
-          otherFront !== null &&
-          !Array.isArray(otherFront) &&
-          (otherFront as Record<string, unknown>)['kind'] === 'single' &&
-          (otherFront as Record<string, unknown>)['assetId'] === nextAssetId
-        ) {
-          return preconditionFailure('invalid-state', relativePath);
+      }
+      // W-19：若补丁改动了 assetId 或 members，校验被引用的素材存在于 content/assets.json。
+      if (
+        ('assetId' in patchFields && 'kind' in parsed.data && parsed.data.kind === 'single') ||
+        ('members' in patchFields && 'kind' in parsed.data && parsed.data.kind === 'series')
+      ) {
+        const knownAssets = await readKnownAssetIds(root);
+        if (!knownAssets.ok) {
+          return knownAssets.failure;
+        }
+        const referenced =
+          parsed.data.kind === 'single' ? [parsed.data.assetId] : parsed.data.members;
+        if (referenced.some((assetId) => !knownAssets.ids.has(assetId))) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'not-found', path: 'content/assets.json' },
+          });
+        }
+      }
+      // W-51：仅在单图作品的 assetId 发生变更时扫描 content/works/ 检查 CHK-05 冲突，并使用大小写不敏感后缀匹配。
+      if ('kind' in parsed.data && parsed.data.kind === 'single') {
+        const prevAssetId =
+          typeof existingRecord['assetId'] === 'string' ? existingRecord['assetId'] : null;
+        const nextAssetId = parsed.data.assetId;
+        if ('assetId' in patchFields && nextAssetId !== prevAssetId) {
+          const ownFileLower = `${id.toLowerCase()}.md`;
+          const workFiles = await readdir(dir).catch(() => []);
+          for (const name of workFiles) {
+            const lower = name.toLowerCase();
+            if (!lower.endsWith('.md') || lower === ownFileLower) {
+              continue;
+            }
+            const otherText = await readFile(join(dir, name), 'utf8').catch(() => null);
+            if (otherText === null) continue;
+            const otherFront = readFrontMatter(otherText);
+            if (
+              typeof otherFront === 'object' &&
+              otherFront !== null &&
+              !Array.isArray(otherFront) &&
+              (otherFront as Record<string, unknown>)['kind'] === 'single' &&
+              (otherFront as Record<string, unknown>)['assetId'] === nextAssetId
+            ) {
+              return preconditionFailure('invalid-state', relativePath);
+            }
+          }
         }
       }
     }
@@ -1427,19 +1528,30 @@ export class StudioService {
     id: string,
     patch: Record<string, unknown>,
   ): Promise<ServiceResult<SaveValue>> {
+    // W-18：校验 id 形状（与 entity/asset 一致）。
+    if (!ID_PATTERN.test(id)) {
+      return usageFailureOf('id', 'ULID', id);
+    }
     const file = collectionsFilePath(root);
     const relativePath = toPosix(relative(root, file));
 
-    // 合集写面版本门（W16 S7 P3 G01，ADR-0078 / D-227）：v1 项目的改名/换父/排序/
-    // workIds 与空补丁一律拒写，先于读表、跨条目校验、schema 校验、落盘与 recordSaved。
-    const gate = await this.v2WriteGateFailure(root, relativePath);
-    if (gate !== null) {
-      return gate;
+    // 合集写面版本门（W16 S7 P3 G01，ADR-0078 / D-227）：锁内单次读取 project.json 并复用 sourceLocale（W-51）。
+    const checked = await this.readLockedV2Project(root, relativePath);
+    if (!checked.ok) {
+      return checked.failure;
+    }
+
+    // W-05：禁止通过补丁篡改不可变字段（id / kind / createdAt）。
+    const immutableErr = rejectImmutableKeys(patch);
+    if (immutableErr !== null) {
+      return immutableErr;
     }
 
     let list: unknown[];
     try {
-      const parsedJson: unknown = JSON.parse(await readFile(file, 'utf8'));
+      const parsedJson: unknown = JSON.parse(
+        (await readFile(file, 'utf8')).replace(/^\uFEFF/u, ''),
+      );
       if (!Array.isArray(parsedJson)) {
         return schemaFailure(relativePath, {
           issues: [{ code: 'schema.invalid', path: [] }],
@@ -1466,15 +1578,13 @@ export class StudioService {
         issues: [{ code: 'schema.invalid', path: [index] }],
       });
     }
-    // 换父的跨条目校验（studio-http.md §3，ADR-0026 §3-3 拍板，2026-10-19）：
-    // parentId 指向不存在的合集给 `invalid-parent`，指向自己或自己的后代给
-    // `parent-cycle`——树不能成环，且本地 API 与界面不是唯一调用方，界面拦截
-    // 只做第一道，服务端是最终权限。形状校验仍归 CollectionSchema（非 ULID 的
-    // 字符串走 schema 失败，不在这里抢）。
+    // 换父的跨条目校验（studio-http.md §3，ADR-0026 §3-3；W-18 增补禁止挂在已撤下父合集下）：
     if ('parentId' in patch) {
       const requested = patch['parentId'];
       if (typeof requested === 'string' && ID_PATTERN.test(requested)) {
-        if (!list.some((other) => readEntryId(other) === requested)) {
+        const parentEntry = list.find((other) => readEntryId(other) === requested);
+        const parentWithdrawn = isPlainRecord(parentEntry) && parentEntry['withdrawn'] === true;
+        if (parentEntry === undefined || parentWithdrawn) {
           return failureOf({
             errorKind: 'precondition',
             precondition: { reason: 'invalid-parent', path: relativePath },
@@ -1488,11 +1598,39 @@ export class StudioService {
         }
       }
     }
-    const projectDoc = await readProjectDocument(root).catch(() => null);
-    const sourceLocale =
-      projectDoc !== null && projectDoc.ok ? projectDoc.value.value.site.sourceLocale : 'zh-CN';
+    const sourceLocale = checked.project.site.sourceLocale;
     const existingRecord = entry as Record<string, unknown>;
     const merged: Record<string, unknown> = { ...existingRecord, ...patch };
+    // W-18：workIds 去重并校验新增/保留的作品均存在且未撤下（允许移出已悬空或已撤下的旧成员以修复合集）。
+    if (
+      'workIds' in patch &&
+      Array.isArray(patch['workIds']) &&
+      patch['workIds'].every(
+        (item): item is string => typeof item === 'string' && ID_PATTERN.test(item),
+      )
+    ) {
+      const dedupedWorkIds = [...new Set(patch['workIds'])];
+      const activeWorks = await readActiveWorkIds(root);
+      if (!activeWorks.ok) {
+        return activeWorks.failure;
+      }
+      const existingWorkIds = Array.isArray(existingRecord['workIds'])
+        ? existingRecord['workIds'].filter((item): item is string => typeof item === 'string')
+        : [];
+      const existingSet = new Set(existingWorkIds);
+      const existingInvalidCount = existingWorkIds.filter(
+        (wid) => !activeWorks.ids.has(wid),
+      ).length;
+      const nextInvalid = dedupedWorkIds.filter((wid) => !activeWorks.ids.has(wid));
+      const addedInvalid = nextInvalid.some((wid) => !existingSet.has(wid));
+      if (nextInvalid.length > 0 && (addedInvalid || nextInvalid.length >= existingInvalidCount)) {
+        return failureOf({
+          errorKind: 'precondition',
+          precondition: { reason: 'not-found', path: 'content/works' },
+        });
+      }
+      merged['workIds'] = dedupedWorkIds;
+    }
     syncPrimaryWithLocalized({
       sourceLocale,
       primaryKey: 'name',
@@ -1504,6 +1642,19 @@ export class StudioService {
     const parsed = CollectionSchema.safeParse(merged);
     if (!parsed.success) {
       return schemaFailure(relativePath, parsed.error);
+    }
+    // W-20：合集名称 trim 后必须为 1–20 个字素，多语言名称不得超过 20 个字素。
+    if ('name' in patch || 'nameLocalized' in patch) {
+      const nameErr = validateOptionalTitleLength(
+        parsed.data.name,
+        parsed.data.nameLocalized,
+        'name',
+        'nameLocalized',
+        true,
+      );
+      if (nameErr !== null) {
+        return nameErr;
+      }
     }
     list[index] = parsed.data;
     await writeTextAtomic(file, canonicalJson(list));
@@ -1522,9 +1673,9 @@ export class StudioService {
     const file = assetsIndexFilePath(root);
     const relativePath = toPosix(relative(root, file));
 
-    const gate = await this.v2WriteGateFailure(root, relativePath);
-    if (gate !== null) {
-      return gate;
+    const checked = await this.readLockedV2Project(root, relativePath);
+    if (!checked.ok) {
+      return checked.failure;
     }
 
     const allowedKeys = new Set([
@@ -1550,7 +1701,9 @@ export class StudioService {
 
     let list: unknown[];
     try {
-      const parsedJson: unknown = JSON.parse(await readFile(file, 'utf8'));
+      const parsedJson: unknown = JSON.parse(
+        (await readFile(file, 'utf8')).replace(/^\uFEFF/u, ''),
+      );
       if (!Array.isArray(parsedJson)) {
         return schemaFailure(relativePath, {
           issues: [{ code: 'schema.invalid', path: [] }],
@@ -1586,11 +1739,7 @@ export class StudioService {
     if ('titleLocalized' in patch) {
       merged['titleLocalized'] = patch['titleLocalized'];
     }
-    const projectDocForAsset = await readProjectDocument(root).catch(() => null);
-    const assetSourceLocale =
-      projectDocForAsset !== null && projectDocForAsset.ok
-        ? projectDocForAsset.value.value.site.sourceLocale
-        : 'zh-CN';
+    const assetSourceLocale = checked.project.site.sourceLocale;
     syncPrimaryWithLocalized({
       sourceLocale: assetSourceLocale,
       primaryKey: 'title',
@@ -1714,26 +1863,23 @@ export class StudioService {
         if (refreshedAmbient !== undefined) {
           nextAsset = { ...nextAsset, ambientColors: refreshedAmbient };
         }
-        const doc = await readProjectDocument(root).catch(() => null);
-        if (doc !== null && doc.ok) {
-          const content = await loadContentTolerant(root, {
-            skipPages: true,
-            includeAssetBytes: false,
-          }).catch(() => null);
-          const allAssets =
-            content !== null
-              ? content.value.assets.map((item) => (item.id === nextAsset.id ? nextAsset : item))
-              : [nextAsset];
-          const allWorks = content !== null ? content.value.works : [];
-          this.options.onFilesWritten([`assets/public/${nextAsset.sha256}`]);
-          await renderSingleAssetPublicVariants(
-            root,
-            doc.value.value,
-            nextAsset,
-            allAssets,
-            allWorks,
-          ).catch(() => undefined);
-        }
+        const content = await loadContentTolerant(root, {
+          skipPages: true,
+          includeAssetBytes: false,
+        }).catch(() => null);
+        const allAssets =
+          content !== null
+            ? content.value.assets.map((item) => (item.id === nextAsset.id ? nextAsset : item))
+            : [nextAsset];
+        const allWorks = content !== null ? content.value.works : [];
+        this.options.onFilesWritten([`assets/public/${nextAsset.sha256}`]);
+        await renderSingleAssetPublicVariants(
+          root,
+          checked.project,
+          nextAsset,
+          allAssets,
+          allWorks,
+        ).catch(() => undefined);
       }
     }
 
@@ -1982,13 +2128,14 @@ export interface CollectionSummary {
   readonly memberCount: number;
   /** 合集内的作品引用原样带出（S4 合集树点节点显示成员；只读投影，改它走 save）。 */
   readonly workIds: readonly string[];
+  readonly withdrawn: boolean;
 }
 
 /**
  * `state` 追加的作品列表行（studio-http.md §3 state 行）。`badge` 第一波恒为 `idle`，
  * 界面拿到 CHK 结果后自己标；服务端不维护第二份状态（红线 2）。
  * `coverAssetId` 是**派生投影**（ADR-0057 / D-196）：单图 = 该作品 `assetId`、组照 =
- * `coverAssetId ?? members[0] ?? null`——「封面」口径一处收口，界面不再自己推导。
+ * 属于 `members` 的 `coverAssetId` 或回退 `members[0] ?? null`——「封面」口径一处收口。
  */
 export interface WorkSummary {
   readonly id: string;
@@ -1997,6 +2144,7 @@ export interface WorkSummary {
   readonly titleLocalized?: Localized<string>;
   readonly badge: 'idle';
   readonly coverAssetId: string | null;
+  readonly withdrawn: boolean;
 }
 
 /**
@@ -2047,7 +2195,15 @@ function summariesPayload(layers: {
         assetId?: string;
         coverAssetId?: string | null;
         members?: readonly string[];
+        withdrawn?: boolean;
       };
+      const seriesCover =
+        work.coverAssetId !== null &&
+        work.coverAssetId !== undefined &&
+        Array.isArray(work.members) &&
+        work.members.includes(work.coverAssetId)
+          ? work.coverAssetId
+          : (work.members?.[0] ?? null);
       return {
         id: work.id,
         kind: work.kind,
@@ -2056,13 +2212,9 @@ function summariesPayload(layers: {
           ? {}
           : { titleLocalized: { ...work.titleLocalized } }),
         badge: 'idle' as const,
-        // 封面口径（ADR-0057 / D-196）：单图的封面就是它唯一的素材；组照显式封面
-        // 缺省时跟随首张（D-130）。schema 合法数据下 members 非空，null 终点只是
-        // 保持总函数。
-        coverAssetId:
-          work.kind === 'single'
-            ? (work.assetId ?? null)
-            : (work.coverAssetId ?? work.members?.[0] ?? null),
+        // 封面口径（ADR-0057 / D-196 / W-21）：单图取 assetId；组照仅在显式封面仍属于 members 时采用，否则回退首张。
+        coverAssetId: work.kind === 'single' ? (work.assetId ?? null) : seriesCover,
+        withdrawn: work.withdrawn === true,
       };
     }),
     pages: layers.pages.map((entry) => {
@@ -2152,6 +2304,7 @@ function summariesPayload(layers: {
         nameLocalized?: Localized<string>;
         order: number;
         workIds: readonly string[];
+        withdrawn?: boolean;
       };
       return {
         id: collection.id,
@@ -2163,6 +2316,7 @@ function summariesPayload(layers: {
         order: collection.order,
         memberCount: collection.workIds.length,
         workIds: [...collection.workIds],
+        withdrawn: collection.withdrawn === true,
       };
     }),
   };
@@ -2379,11 +2533,116 @@ async function findHomePageId(root: string): Promise<string | null> {
   return null;
 }
 
+const IMMUTABLE_ENTITY_KEYS: ReadonlySet<string> = new Set(['id', 'kind', 'createdAt']);
+const TITLE_MAX_GRAPHEMES = 20;
+
+function rejectImmutableKeys(patch: Record<string, unknown>): StudioFailure | null {
+  for (const key of Object.keys(patch)) {
+    if (IMMUTABLE_ENTITY_KEYS.has(key)) {
+      return usageFailureOf(key, 'immutable field cannot be patched', key);
+    }
+  }
+  return null;
+}
+
+function validateOptionalTitleLength(
+  primaryValue: string,
+  localizedValue: Readonly<Record<string, string | undefined>> | undefined,
+  primaryArg: 'title' | 'name',
+  localizedArg: 'titleLocalized' | 'nameLocalized',
+  requireNonEmptyPrimary: boolean,
+): StudioFailure | null {
+  const trimmedPrimary = primaryValue.trim();
+  const primaryLen = graphemeCount(trimmedPrimary);
+  if ((requireNonEmptyPrimary && primaryLen === 0) || primaryLen > TITLE_MAX_GRAPHEMES) {
+    return usageFailureOf(
+      primaryArg,
+      requireNonEmptyPrimary ? 'trim 后 1–20 个字素（I-03）' : '≤ 20 个字素（I-03）',
+      `${primaryLen} 个字素`,
+    );
+  }
+  if (graphemeCount(primaryValue) > TITLE_MAX_GRAPHEMES) {
+    return usageFailureOf(
+      primaryArg,
+      '≤ 20 个字素（I-03）',
+      `${graphemeCount(primaryValue)} 个字素`,
+    );
+  }
+  if (localizedValue !== undefined) {
+    for (const val of Object.values(localizedValue)) {
+      if (typeof val !== 'string') continue;
+      const len = graphemeCount(val);
+      if (len > TITLE_MAX_GRAPHEMES) {
+        return usageFailureOf(localizedArg, '≤ 20 个字素（I-03）', `${len} 个字素`);
+      }
+    }
+  }
+  return null;
+}
+
+async function readKnownAssetIds(
+  root: string,
+): Promise<
+  | { readonly ok: true; readonly ids: ReadonlySet<string> }
+  | { readonly ok: false; readonly failure: StudioFailure }
+> {
+  const file = assetsIndexFilePath(root);
+  const relativePath = toPosix(relative(root, file));
+  try {
+    const parsedJson: unknown = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/u, ''));
+    if (!Array.isArray(parsedJson)) {
+      return {
+        ok: false,
+        failure: schemaFailure(relativePath, { issues: [{ code: 'schema.invalid', path: [] }] }),
+      };
+    }
+    const ids = new Set<string>();
+    for (const item of parsedJson) {
+      const entryId = readEntryId(item);
+      if (typeof entryId === 'string') {
+        ids.add(entryId);
+      }
+    }
+    return { ok: true, ids };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { ok: true, ids: new Set() };
+    }
+    if (error instanceof SyntaxError) {
+      return {
+        ok: false,
+        failure: schemaFailure(relativePath, { issues: [{ code: 'schema.invalid', path: [] }] }),
+      };
+    }
+    return { ok: false, failure: ioFailure(error) };
+  }
+}
+
+async function readActiveWorkIds(
+  root: string,
+): Promise<
+  | { readonly ok: true; readonly ids: ReadonlySet<string> }
+  | { readonly ok: false; readonly failure: StudioFailure }
+> {
+  try {
+    const content = await loadContentTolerant(root, {
+      skipPages: true,
+      includeAssetBytes: false,
+    });
+    return {
+      ok: true,
+      ids: new Set(content.value.works.filter((work) => !work.withdrawn).map((work) => work.id)),
+    };
+  } catch (error) {
+    return { ok: false, failure: ioFailure(error) };
+  }
+}
+
 /**
  * 清理并同步单值主字段（`title` / `name`）与可选多语言映射（`titleLocalized` / `nameLocalized`）：
  * - 空串/纯空白条目自动剔除，全空时删除可选字段以保持老站点摘要字节不变；
  * - 若传入非法形状（非字符串值或非映射），原样交给后续 Zod `safeParse` 报 `schema` 失败；
- * - 源语言值保持主字段与映射同步，确保历史只读路径读出一致。
+ * - 源语言值保持主字段与映射确定性双向同步（含显式清空与双字段同发调和，W-50）。
  */
 function syncPrimaryWithLocalized(options: {
   readonly sourceLocale: string;
@@ -2394,7 +2653,10 @@ function syncPrimaryWithLocalized(options: {
   readonly merged: Record<string, unknown>;
 }): void {
   const { sourceLocale, primaryKey, localizedKey, existing, patch, merged } = options;
-  if (localizedKey in patch) {
+  const hasPrimary = primaryKey in patch;
+  const hasLocalized = localizedKey in patch;
+
+  if (hasLocalized) {
     const rawLocalized = patch[localizedKey];
     if (rawLocalized === null || rawLocalized === undefined) {
       delete merged[localizedKey];
@@ -2414,20 +2676,60 @@ function syncPrimaryWithLocalized(options: {
         cleaned[loc] = trimmed;
       }
     }
+    const sourceExplicitlyProvided = Object.prototype.hasOwnProperty.call(
+      rawLocalized,
+      sourceLocale,
+    );
+    const localizedSourceVal = cleaned[sourceLocale] ?? '';
+
+    if (hasPrimary && typeof patch[primaryKey] === 'string') {
+      const primaryTrimmed = patch[primaryKey].trim();
+      const existingPrimaryTrimmed =
+        typeof existing[primaryKey] === 'string' ? existing[primaryKey].trim() : '';
+      const existingLocalizedRecord = isPlainRecord(existing[localizedKey])
+        ? existing[localizedKey]
+        : null;
+      const existingLocalizedSource =
+        existingLocalizedRecord !== null &&
+        typeof existingLocalizedRecord[sourceLocale] === 'string'
+          ? existingLocalizedRecord[sourceLocale].trim()
+          : '';
+
+      if (sourceExplicitlyProvided) {
+        if (primaryTrimmed === localizedSourceVal) {
+          merged[primaryKey] = localizedSourceVal;
+        } else if (
+          primaryTrimmed !== existingPrimaryTrimmed &&
+          localizedSourceVal === existingLocalizedSource
+        ) {
+          // 主字段发生实质修改而多语言源语言值维持旧值 → 主字段胜出并同步进映射
+          if (primaryTrimmed === '') {
+            delete cleaned[sourceLocale];
+          } else {
+            cleaned[sourceLocale] = primaryTrimmed;
+          }
+          merged[primaryKey] = primaryTrimmed;
+        } else {
+          // 其余冲突（仅改多语言或两侧均改）→ 确定性以多语言源语言值为准并同步主字段
+          merged[primaryKey] = localizedSourceVal;
+        }
+      } else if (primaryTrimmed !== '') {
+        cleaned[sourceLocale] = primaryTrimmed;
+      }
+    } else if (!hasPrimary && sourceExplicitlyProvided) {
+      // 仅传多语言映射且显式包含源语言键（含清空为 '' / 空白）→ 同步主字段
+      merged[primaryKey] = localizedSourceVal;
+    }
+
     if (Object.keys(cleaned).length === 0) {
       delete merged[localizedKey];
     } else {
       merged[localizedKey] = cleaned;
     }
-    if (!(primaryKey in patch)) {
-      const sourceVal = cleaned[sourceLocale];
-      if (sourceVal !== undefined && sourceVal !== '') {
-        merged[primaryKey] = sourceVal;
-      }
-    }
     return;
   }
-  if (primaryKey in patch && typeof patch[primaryKey] === 'string') {
+
+  if (hasPrimary && typeof patch[primaryKey] === 'string') {
     const existingLocalized = existing[localizedKey];
     if (!isPlainRecord(existingLocalized)) {
       return;
@@ -2521,7 +2823,7 @@ function pruneOrphanSeriesSceneNotes(merged: Record<string, unknown>): void {
   }
 }
 
-/** 清理并同步组照 `sceneNotes` 与可选 `sceneNotesLocalized`。 */
+/** 清理并同步组照 `sceneNotes` 与可选 `sceneNotesLocalized`（含新增键镜像与双字段同发调和，W-50）。 */
 function syncSceneNotesWithLocalized(options: {
   readonly sourceLocale: string;
   readonly existing: Record<string, unknown>;
@@ -2529,17 +2831,21 @@ function syncSceneNotesWithLocalized(options: {
   readonly merged: Record<string, unknown>;
 }): void {
   const { sourceLocale, existing, patch, merged } = options;
-  if ('sceneNotesLocalized' in patch) {
+  const hasNotes = 'sceneNotes' in patch;
+  const hasLocalized = 'sceneNotesLocalized' in patch;
+  const existingLocalized = isPlainRecord(existing['sceneNotesLocalized'])
+    ? existing['sceneNotesLocalized']
+    : null;
+  const existingNotes = isPlainRecord(existing['sceneNotes']) ? existing['sceneNotes'] : null;
+
+  if (hasLocalized) {
     const raw = patch['sceneNotesLocalized'];
-    const existingLocalized = isPlainRecord(existing['sceneNotesLocalized'])
-      ? existing['sceneNotesLocalized']
-      : null;
     if (raw === null || raw === undefined) {
       delete merged['sceneNotesLocalized'];
-      if (!('sceneNotes' in patch) && existingLocalized !== null) {
+      if (!hasNotes && existingLocalized !== null) {
         const nextNotes: Record<string, string> = {};
-        if (isPlainRecord(existing['sceneNotes'])) {
-          for (const [assetId, val] of Object.entries(existing['sceneNotes'])) {
+        if (existingNotes !== null) {
+          for (const [assetId, val] of Object.entries(existingNotes)) {
             if (typeof val === 'string') {
               nextNotes[assetId] = val;
             }
@@ -2581,15 +2887,77 @@ function syncSceneNotesWithLocalized(options: {
         cleanedAll[assetId] = cleanedOne;
       }
     }
-    if (Object.keys(cleanedAll).length === 0) {
-      delete merged['sceneNotesLocalized'];
-    } else {
-      merged['sceneNotesLocalized'] = cleanedAll;
-    }
-    if (!('sceneNotes' in patch)) {
+
+    if (hasNotes && isPlainRecord(patch['sceneNotes'])) {
+      const patchNotes = patch['sceneNotes'];
+      if (!Object.values(patchNotes).every((val) => typeof val === 'string')) {
+        return;
+      }
       const nextNotes: Record<string, string> = {};
-      if (isPlainRecord(existing['sceneNotes'])) {
-        for (const [assetId, val] of Object.entries(existing['sceneNotes'])) {
+      const allAssetIds = new Set<string>([
+        ...Object.keys(patchNotes),
+        ...Object.keys(raw),
+        ...Object.keys(cleanedAll),
+      ]);
+      for (const assetId of allAssetIds) {
+        const rawPrimary = patchNotes[assetId];
+        const primaryTrimmed = typeof rawPrimary === 'string' ? rawPrimary.trim() : '';
+        const rawLocMap = isPlainRecord(raw[assetId]) ? raw[assetId] : null;
+        const sourceExplicit =
+          rawLocMap !== null && Object.prototype.hasOwnProperty.call(rawLocMap, sourceLocale);
+        const localizedSourceVal = cleanedAll[assetId]?.[sourceLocale] ?? '';
+
+        const prevPrimaryTrimmed =
+          existingNotes !== null && typeof existingNotes[assetId] === 'string'
+            ? existingNotes[assetId].trim()
+            : '';
+        const prevLocMap =
+          existingLocalized !== null && isPlainRecord(existingLocalized[assetId])
+            ? existingLocalized[assetId]
+            : null;
+        const prevLocalizedSource =
+          prevLocMap !== null && typeof prevLocMap[sourceLocale] === 'string'
+            ? prevLocMap[sourceLocale].trim()
+            : '';
+
+        if (sourceExplicit) {
+          if (primaryTrimmed === localizedSourceVal) {
+            if (localizedSourceVal !== '') {
+              nextNotes[assetId] = localizedSourceVal;
+            }
+          } else if (
+            primaryTrimmed !== prevPrimaryTrimmed &&
+            localizedSourceVal === prevLocalizedSource
+          ) {
+            // 主 sceneNotes 改动而多语言源语言保持旧值 → 主值胜出并同步进多语言映射
+            if (primaryTrimmed !== '') {
+              nextNotes[assetId] = primaryTrimmed;
+              cleanedAll[assetId] = {
+                ...(cleanedAll[assetId] ?? {}),
+                [sourceLocale]: primaryTrimmed,
+              };
+            } else if (cleanedAll[assetId] !== undefined) {
+              delete cleanedAll[assetId][sourceLocale];
+              if (Object.keys(cleanedAll[assetId]).length === 0) {
+                delete cleanedAll[assetId];
+              }
+            }
+          } else {
+            // 确定性以多语言源语言为准并同步回 sceneNotes
+            if (localizedSourceVal !== '') {
+              nextNotes[assetId] = localizedSourceVal;
+            }
+          }
+        } else if (primaryTrimmed !== '') {
+          nextNotes[assetId] = primaryTrimmed;
+          cleanedAll[assetId] = { ...(cleanedAll[assetId] ?? {}), [sourceLocale]: primaryTrimmed };
+        }
+      }
+      merged['sceneNotes'] = nextNotes;
+    } else if (!hasNotes) {
+      const nextNotes: Record<string, string> = {};
+      if (existingNotes !== null) {
+        for (const [assetId, val] of Object.entries(existingNotes)) {
           if (typeof val === 'string') {
             nextNotes[assetId] = val;
           }
@@ -2620,23 +2988,36 @@ function syncSceneNotesWithLocalized(options: {
       }
       merged['sceneNotes'] = nextNotes;
     }
+
+    if (Object.keys(cleanedAll).length === 0) {
+      delete merged['sceneNotesLocalized'];
+    } else {
+      merged['sceneNotesLocalized'] = cleanedAll;
+    }
     return;
   }
-  if ('sceneNotes' in patch && isPlainRecord(patch['sceneNotes'])) {
-    const existingLocalized = existing['sceneNotesLocalized'];
-    if (!isPlainRecord(existingLocalized)) {
+
+  if (hasNotes && isPlainRecord(patch['sceneNotes'])) {
+    if (existingLocalized === null) {
       return;
     }
     const patchNotes = patch['sceneNotes'];
+    if (!Object.values(patchNotes).every((val) => typeof val === 'string')) {
+      return;
+    }
+    const allAssetIds = new Set<string>([
+      ...Object.keys(existingLocalized),
+      ...Object.keys(patchNotes),
+    ]);
     const nextAll: Record<string, Record<string, string>> = {};
-    for (const [assetId, locMap] of Object.entries(existingLocalized)) {
-      if (!isPlainRecord(locMap)) {
-        continue;
-      }
+    for (const assetId of allAssetIds) {
       const copy: Record<string, string> = {};
-      for (const [loc, val] of Object.entries(locMap)) {
-        if (typeof val === 'string' && val.trim() !== '') {
-          copy[loc] = val.trim();
+      const prevLocMap = existingLocalized[assetId];
+      if (isPlainRecord(prevLocMap)) {
+        for (const [loc, val] of Object.entries(prevLocMap)) {
+          if (typeof val === 'string' && val.trim() !== '') {
+            copy[loc] = val.trim();
+          }
         }
       }
       const primaryNote = patchNotes[assetId];

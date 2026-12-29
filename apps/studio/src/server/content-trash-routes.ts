@@ -8,7 +8,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, unlink } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import {
@@ -29,12 +29,13 @@ import {
   restoreWorkFromTrash,
   trashContentEntityPath,
   trashManifestPath,
+  unlinkWithRetry,
   worksDirPath,
   writeTextAtomic,
   type ContentTrashKind,
   type TrashKind,
 } from '@psb/project-io';
-import { withWriteLock } from '@psb/skill-cli';
+import { withWriteLock, writePendingHistory } from '@psb/skill-cli';
 
 import { isRecord, notFound, sendEnvelope, sendTransportFailure, usageFailure } from './http.js';
 import type { AiRouteContext } from './routes-ai/types.js';
@@ -123,15 +124,19 @@ function broadcastStateChanged(
   ctx: AiRouteContext,
   reason: string,
   id: string,
-  path: string,
+  path: string | undefined,
+  options?: { readonly commit?: string | null; readonly emitFileChanged?: boolean },
 ): void {
   ctx.deps.hub.broadcast({
     type: 'state.changed',
     reason,
     id,
-    path,
+    ...(path === undefined ? {} : { path }),
+    ...(options?.commit !== undefined && options.commit !== null ? { commit: options.commit } : {}),
   });
-  ctx.deps.hub.broadcast({ type: 'file.changed', path });
+  if (options?.emitFileChanged === true && path !== undefined && !path.startsWith('.trash/')) {
+    ctx.deps.hub.broadcast({ type: 'file.changed', path });
+  }
 }
 
 interface DiskBackup {
@@ -191,7 +196,7 @@ async function capturePreRestoreBackup(
 async function rollbackDiskBackup(backup: DiskBackup): Promise<string[]> {
   const errors: string[] = [];
   if (backup.createdTargetAbs !== null) {
-    await unlink(backup.createdTargetAbs).catch((error) => {
+    await unlinkWithRetry(backup.createdTargetAbs).catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         errors.push(
           `${backup.createdTargetAbs}: ${error instanceof Error ? error.message : String(error)}`,
@@ -205,7 +210,7 @@ async function rollbackDiskBackup(backup: DiskBackup): Promise<string[]> {
         await mkdir(dirname(file.absPath), { recursive: true });
         await writeTextAtomic(file.absPath, file.content);
       } else if (!file.existed) {
-        await unlink(file.absPath).catch((error) => {
+        await unlinkWithRetry(file.absPath).catch((error) => {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
             throw error;
           }
@@ -218,10 +223,31 @@ async function rollbackDiskBackup(backup: DiskBackup): Promise<string[]> {
   return errors;
 }
 
-async function commitContentTrashRestore(
+async function capturePrePurgeBackup(
+  root: string,
+  kind: ContentTrashKind,
+  id: string,
+): Promise<DiskBackup> {
+  const trashAbs =
+    kind === 'work'
+      ? join(trashContentEntityPath(root, 'works'), `${id}.md`)
+      : kind === 'collection'
+        ? join(trashContentEntityPath(root, 'collections'), `${id}.json`)
+        : join(trashContentEntityPath(root, 'pages'), `${id}.md`);
+  const watchedPaths = [trashManifestPath(root), projectFilePath(root), trashAbs];
+  const files = await Promise.all(
+    watchedPaths.map(async (absPath) => ({
+      absPath,
+      ...(await readOptionalUtf8(absPath)),
+    })),
+  );
+  return { files, createdTargetAbs: null };
+}
+
+async function commitContentTrashHistory(
   root: string,
   changedPaths: readonly string[],
-  kind: ContentTrashKind,
+  command: string,
   summary: string,
 ): Promise<string | null> {
   if (changedPaths.length === 0 || !existsSync(join(root, '.git'))) {
@@ -232,7 +258,7 @@ async function commitContentTrashRestore(
   try {
     const result = await gitCommitPathsIsolated(root, {
       message: formatCommitMessage({
-        command: `trash restore ${kind}`,
+        command,
         summary,
         details: { paths: uniquePaths.join(', ') },
       }),
@@ -240,6 +266,30 @@ async function commitContentTrashRestore(
       indexFile: join(tempDir, 'git-index'),
     });
     return result.commitId;
+  } catch (error) {
+    // W-22：空仓库（unborn-head）或无效 .git 占位跳过历史提交，不阻断恢复/清理（对齐 state.ts）。
+    if (
+      error instanceof GitIsolatedCommitError &&
+      (error.reason === 'unborn-head' || error.reason === 'no-repository')
+    ) {
+      return null;
+    }
+    // W-22：HEAD 已推进但真实索引刷新失败时落盘 pendingHistory 恢复标记（对齐 asset-trash-routes.ts / state.ts）。
+    if (
+      error instanceof GitIsolatedCommitError &&
+      error.headUpdated &&
+      error.indexRefreshFailed &&
+      error.commitId !== null
+    ) {
+      const targetPath = uniquePaths[0] ?? 'project.json';
+      const indexBefore = error.indexBefore?.[targetPath];
+      await writePendingHistory(root, {
+        commitId: error.commitId,
+        path: targetPath,
+        ...(indexBefore === undefined ? {} : { indexBefore }),
+      }).catch(() => undefined);
+    }
+    throw error;
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -330,195 +380,223 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
       const primaryLivePath =
         kind === 'collection' ? 'content/collections.json' : `content/${routeKind}/${id}.md`;
 
-      const outcome = await withWriteLock<LockTrashResult<ContentRestorePayload>>(
-        root,
-        { appVersion: ctx.deps.service.appVersion },
-        { waitSeconds: 0, ...(purposeDoc.isV2 ? { purpose: 'block-project' as const } : {}) },
-        async () => {
-          const gate = await v2WriteGateFailure(root, primaryLivePath);
-          if (gate !== null) {
-            return { ok: false, failure: gate };
-          }
-          const restoredAt = ctx.deps.service.importDeps.now().toISOString();
-          const backup = await capturePreRestoreBackup(root, kind, id);
+      const outcome = await ctx.deps.service.serializeWrite(() =>
+        withWriteLock<LockTrashResult<ContentRestorePayload>>(
+          root,
+          { appVersion: ctx.deps.service.appVersion },
+          { waitSeconds: 0, ...(purposeDoc.isV2 ? { purpose: 'block-project' as const } : {}) },
+          async () => {
+            const gate = await v2WriteGateFailure(root, primaryLivePath);
+            if (gate !== null) {
+              return { ok: false, failure: gate };
+            }
+            const restoredAt = ctx.deps.service.importDeps.now().toISOString();
+            let backup: DiskBackup;
+            try {
+              backup = await capturePreRestoreBackup(root, kind, id);
+            } catch (error) {
+              return { ok: false, failure: ioFailure(error) };
+            }
 
-          let payload: Omit<ContentRestorePayload, 'commit'>;
-          if (kind === 'work') {
-            const restored = await restoreWorkFromTrash(root, id, { restoredAt });
-            if (!restored.ok) {
-              switch (restored.reason) {
-                case 'invalid-id':
-                  return { ok: false, failure: usageFailure('id', 'ULID', id) };
-                case 'not-found':
-                  return { ok: false, failure: customPrecondition('not-found', trashDisplayPath) };
-                case 'already-exists':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('already-exists', primaryLivePath),
-                  };
-                case 'file-missing':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('file-missing', trashDisplayPath),
-                  };
-                case 'missing-asset':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('missing-asset', primaryLivePath, {
-                      missingAssetIds: restored.missingAssetIds ?? [],
-                    }),
-                  };
-                case 'single-asset-conflict':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('single-asset-conflict', primaryLivePath, {
-                      conflictingWorkId: restored.conflictingWorkId,
-                    }),
-                  };
-                case 'path-escape':
-                  return {
-                    ok: false,
-                    failure: preconditionFailure('invalid-state', restored.detail ?? 'path-escape'),
-                  };
-                case 'unreadable':
-                  return {
-                    ok: false,
-                    failure: ioFailure(new Error(restored.detail ?? 'work restore failed')),
-                  };
+            let payload: Omit<ContentRestorePayload, 'commit'>;
+            if (kind === 'work') {
+              const restored = await restoreWorkFromTrash(root, id, { restoredAt });
+              if (!restored.ok) {
+                switch (restored.reason) {
+                  case 'invalid-id':
+                    return { ok: false, failure: usageFailure('id', 'ULID', id) };
+                  case 'not-found':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('not-found', trashDisplayPath),
+                    };
+                  case 'already-exists':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('already-exists', primaryLivePath),
+                    };
+                  case 'file-missing':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('file-missing', trashDisplayPath),
+                    };
+                  case 'missing-asset':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('missing-asset', primaryLivePath, {
+                        missingAssetIds: restored.missingAssetIds ?? [],
+                      }),
+                    };
+                  case 'single-asset-conflict':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('single-asset-conflict', primaryLivePath, {
+                        conflictingWorkId: restored.conflictingWorkId,
+                      }),
+                    };
+                  case 'path-escape':
+                    return {
+                      ok: false,
+                      failure: preconditionFailure(
+                        'invalid-state',
+                        restored.detail ?? 'path-escape',
+                      ),
+                    };
+                  case 'unreadable':
+                    return {
+                      ok: false,
+                      failure: ioFailure(new Error(restored.detail ?? 'work restore failed')),
+                    };
+                }
               }
-            }
-            payload = {
-              kind: 'work',
-              id: restored.id,
-              title: restored.title,
-              changedPaths: restored.changedPaths,
-              reattachedCollectionIds: restored.reattachedCollectionIds,
-              skippedCollectionIds: restored.skippedCollectionIds,
-              adjustedAddresses: restored.adjustedAddresses,
-            };
-          } else if (kind === 'collection') {
-            const restored = await restoreCollectionFromTrash(root, id, { restoredAt });
-            if (!restored.ok) {
-              switch (restored.reason) {
-                case 'invalid-id':
-                  return { ok: false, failure: usageFailure('id', 'ULID', id) };
-                case 'not-found':
-                  return { ok: false, failure: customPrecondition('not-found', trashDisplayPath) };
-                case 'already-exists':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('already-exists', primaryLivePath),
-                  };
-                case 'file-missing':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('file-missing', trashDisplayPath),
-                  };
-                case 'path-escape':
-                  return {
-                    ok: false,
-                    failure: preconditionFailure('invalid-state', restored.detail ?? 'path-escape'),
-                  };
-                case 'unreadable':
-                  return {
-                    ok: false,
-                    failure: ioFailure(new Error(restored.detail ?? 'collection restore failed')),
-                  };
+              payload = {
+                kind: 'work',
+                id: restored.id,
+                title: restored.title,
+                changedPaths: restored.changedPaths,
+                reattachedCollectionIds: restored.reattachedCollectionIds,
+                skippedCollectionIds: restored.skippedCollectionIds,
+                adjustedAddresses: restored.adjustedAddresses,
+              };
+            } else if (kind === 'collection') {
+              const restored = await restoreCollectionFromTrash(root, id, { restoredAt });
+              if (!restored.ok) {
+                switch (restored.reason) {
+                  case 'invalid-id':
+                    return { ok: false, failure: usageFailure('id', 'ULID', id) };
+                  case 'not-found':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('not-found', trashDisplayPath),
+                    };
+                  case 'already-exists':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('already-exists', primaryLivePath),
+                    };
+                  case 'file-missing':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('file-missing', trashDisplayPath),
+                    };
+                  case 'path-escape':
+                    return {
+                      ok: false,
+                      failure: preconditionFailure(
+                        'invalid-state',
+                        restored.detail ?? 'path-escape',
+                      ),
+                    };
+                  case 'unreadable':
+                    return {
+                      ok: false,
+                      failure: ioFailure(new Error(restored.detail ?? 'collection restore failed')),
+                    };
+                }
               }
-            }
-            payload = {
-              kind: 'collection',
-              id: restored.id,
-              title: restored.title,
-              changedPaths: restored.changedPaths,
-              parentPromotedToRoot: restored.parentPromotedToRoot,
-              reattachedWorkIds: restored.reattachedWorkIds,
-              skippedWorkIds: restored.skippedWorkIds,
-            };
-          } else {
-            const restored = await restorePageFromTrash(root, id, { restoredAt });
-            if (!restored.ok) {
-              switch (restored.reason) {
-                case 'invalid-id':
-                  return { ok: false, failure: usageFailure('id', 'ULID', id) };
-                case 'not-found':
-                  return { ok: false, failure: customPrecondition('not-found', trashDisplayPath) };
-                case 'already-exists':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('already-exists', primaryLivePath),
-                  };
-                case 'file-missing':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('file-missing', trashDisplayPath),
-                  };
-                case 'home-protected':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('home-protected', primaryLivePath),
-                  };
-                case 'detail-preset-exists':
-                  return {
-                    ok: false,
-                    failure: customPrecondition('detail-preset-exists', primaryLivePath),
-                  };
-                case 'path-escape':
-                  return {
-                    ok: false,
-                    failure: preconditionFailure('invalid-state', restored.detail ?? 'path-escape'),
-                  };
-                case 'unreadable':
-                  return {
-                    ok: false,
-                    failure: ioFailure(new Error(restored.detail ?? 'page restore failed')),
-                  };
+              payload = {
+                kind: 'collection',
+                id: restored.id,
+                title: restored.title,
+                changedPaths: restored.changedPaths,
+                parentPromotedToRoot: restored.parentPromotedToRoot,
+                reattachedWorkIds: restored.reattachedWorkIds,
+                skippedWorkIds: restored.skippedWorkIds,
+              };
+            } else {
+              const restored = await restorePageFromTrash(root, id, { restoredAt });
+              if (!restored.ok) {
+                switch (restored.reason) {
+                  case 'invalid-id':
+                    return { ok: false, failure: usageFailure('id', 'ULID', id) };
+                  case 'not-found':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('not-found', trashDisplayPath),
+                    };
+                  case 'already-exists':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('already-exists', primaryLivePath),
+                    };
+                  case 'file-missing':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('file-missing', trashDisplayPath),
+                    };
+                  case 'home-protected':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('home-protected', primaryLivePath),
+                    };
+                  case 'detail-preset-exists':
+                    return {
+                      ok: false,
+                      failure: customPrecondition('detail-preset-exists', primaryLivePath),
+                    };
+                  case 'path-escape':
+                    return {
+                      ok: false,
+                      failure: preconditionFailure(
+                        'invalid-state',
+                        restored.detail ?? 'path-escape',
+                      ),
+                    };
+                  case 'unreadable':
+                    return {
+                      ok: false,
+                      failure: ioFailure(new Error(restored.detail ?? 'page restore failed')),
+                    };
+                }
               }
+              payload = {
+                kind: 'page',
+                id: restored.id,
+                title: restored.title,
+                changedPaths: restored.changedPaths,
+                parentPromotedToRoot: restored.parentPromotedToRoot,
+                hadNavigationSlots: restored.hadNavigationSlots,
+                adjustedAddresses: restored.adjustedAddresses,
+                checkRecommended: restored.checkRecommended,
+              };
             }
-            payload = {
-              kind: 'page',
-              id: restored.id,
-              title: restored.title,
-              changedPaths: restored.changedPaths,
-              parentPromotedToRoot: restored.parentPromotedToRoot,
-              hadNavigationSlots: restored.hadNavigationSlots,
-              adjustedAddresses: restored.adjustedAddresses,
-              checkRecommended: restored.checkRecommended,
-            };
-          }
 
-          let commitId: string | null;
-          try {
-            commitId = await commitContentTrashRestore(
-              root,
-              payload.changedPaths,
-              kind,
-              payload.title.trim() === '' ? id : payload.title.trim(),
-            );
-          } catch (error) {
-            if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
-              const rollbackErrors = await rollbackDiskBackup(backup);
-              if (rollbackErrors.length > 0) {
-                const baseMessage = error instanceof Error ? error.message : String(error);
-                return {
-                  ok: false,
-                  failure: ioFailure(
-                    new Error(`${baseMessage} (rollback errors: ${rollbackErrors.join('; ')})`),
-                  ),
-                };
-              }
-            }
-            return { ok: false, failure: ioFailure(error) };
-          }
+            // W-22：在锁内、Git 提交前先抑制 ProjectWatcher，避免长 Git 操作期间产生竞态 file.changed。
+            ctx.deps.service.importDeps.onFilesWritten(payload.changedPaths);
 
-          return {
-            ok: true,
-            value: {
-              ...payload,
-              commit: commitId,
-            },
-          };
-        },
+            let commitId: string | null;
+            try {
+              commitId = await commitContentTrashHistory(
+                root,
+                payload.changedPaths,
+                `trash restore ${kind}`,
+                payload.title.trim() === '' ? id : payload.title.trim(),
+              );
+            } catch (error) {
+              if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
+                const rollbackErrors = await rollbackDiskBackup(backup);
+                if (rollbackErrors.length > 0) {
+                  const baseMessage = error instanceof Error ? error.message : String(error);
+                  return {
+                    ok: false,
+                    failure: ioFailure(
+                      new Error(`${baseMessage} (rollback errors: ${rollbackErrors.join('; ')})`),
+                    ),
+                  };
+                }
+              }
+              return { ok: false, failure: ioFailure(error) };
+            }
+
+            return {
+              ok: true,
+              value: {
+                ...payload,
+                commit: commitId,
+              },
+            };
+          },
+        ),
       );
 
       if (!outcome.ok) {
@@ -531,8 +609,10 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
         return;
       }
       ctx.deps.service.bumpRevision();
-      ctx.deps.service.importDeps.onFilesWritten(inner.value.changedPaths);
-      broadcastStateChanged(ctx, `${kind}.restored`, inner.value.id, primaryLivePath);
+      broadcastStateChanged(ctx, `${kind}.restored`, inner.value.id, primaryLivePath, {
+        commit: inner.value.commit,
+        emitFileChanged: true,
+      });
       sendEnvelope(ctx.res, inner);
     });
     return true;
@@ -603,45 +683,88 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
           ? `.trash/content/collections/${id}.json`
           : `.trash/content/${routeKind}/${id}.md`;
 
-      const outcome = await withWriteLock<
-        LockTrashResult<{
-          readonly kind: ContentTrashKind;
-          readonly id: string;
-          readonly removedFile: boolean;
-        }>
-      >(
-        root,
-        { appVersion: ctx.deps.service.appVersion },
-        { waitSeconds: 0, ...(purposeDoc.isV2 ? { purpose: 'block-project' as const } : {}) },
-        async () => {
-          const gate = await v2WriteGateFailure(root, trashDisplayPath);
-          if (gate !== null) {
-            return { ok: false, failure: gate };
-          }
-          const purged = await purgeTrashedContent(root, kind, id);
-          if (!purged.ok) {
-            switch (purged.reason) {
-              case 'invalid-id':
-                return { ok: false, failure: usageFailure('id', 'ULID', id) };
-              case 'not-found':
-                return { ok: false, failure: customPrecondition('not-found', trashDisplayPath) };
-              case 'path-escape':
-                return {
-                  ok: false,
-                  failure: preconditionFailure('invalid-state', purged.detail ?? 'path-escape'),
-                };
-              case 'unreadable':
-                return {
-                  ok: false,
-                  failure: ioFailure(new Error(purged.detail ?? `${kind} purge failed`)),
-                };
+      const outcome = await ctx.deps.service.serializeWrite(() =>
+        withWriteLock<
+          LockTrashResult<{
+            readonly kind: ContentTrashKind;
+            readonly id: string;
+            readonly removedFile: boolean;
+            readonly changedPaths: readonly string[];
+            readonly commit: string | null;
+          }>
+        >(
+          root,
+          { appVersion: ctx.deps.service.appVersion },
+          { waitSeconds: 0, ...(purposeDoc.isV2 ? { purpose: 'block-project' as const } : {}) },
+          async () => {
+            const gate = await v2WriteGateFailure(root, trashDisplayPath);
+            if (gate !== null) {
+              return { ok: false, failure: gate };
             }
-          }
-          return {
-            ok: true,
-            value: { kind: purged.kind, id: purged.id, removedFile: purged.removedFile },
-          };
-        },
+            let backup: DiskBackup;
+            try {
+              backup = await capturePrePurgeBackup(root, kind, id);
+            } catch (error) {
+              return { ok: false, failure: ioFailure(error) };
+            }
+            const purged = await purgeTrashedContent(root, kind, id);
+            if (!purged.ok) {
+              switch (purged.reason) {
+                case 'invalid-id':
+                  return { ok: false, failure: usageFailure('id', 'ULID', id) };
+                case 'not-found':
+                  return { ok: false, failure: customPrecondition('not-found', trashDisplayPath) };
+                case 'path-escape':
+                  return {
+                    ok: false,
+                    failure: preconditionFailure('invalid-state', purged.detail ?? 'path-escape'),
+                  };
+                case 'unreadable':
+                  return {
+                    ok: false,
+                    failure: ioFailure(new Error(purged.detail ?? `${kind} purge failed`)),
+                  };
+              }
+            }
+            // W-10：若彻底清理同时裁剪了 project.addresses（changedPaths 非空），先在锁内抑制监听再做隔离提交。
+            let commitId: string | null = null;
+            if (purged.changedPaths.length > 0) {
+              ctx.deps.service.importDeps.onFilesWritten(purged.changedPaths);
+              try {
+                commitId = await commitContentTrashHistory(
+                  root,
+                  purged.changedPaths,
+                  `trash purge ${kind}`,
+                  id,
+                );
+              } catch (error) {
+                if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
+                  const rollbackErrors = await rollbackDiskBackup(backup);
+                  if (rollbackErrors.length > 0) {
+                    const baseMessage = error instanceof Error ? error.message : String(error);
+                    return {
+                      ok: false,
+                      failure: ioFailure(
+                        new Error(`${baseMessage} (rollback errors: ${rollbackErrors.join('; ')})`),
+                      ),
+                    };
+                  }
+                }
+                return { ok: false, failure: ioFailure(error) };
+              }
+            }
+            return {
+              ok: true,
+              value: {
+                kind: purged.kind,
+                id: purged.id,
+                removedFile: purged.removedFile,
+                changedPaths: purged.changedPaths,
+                commit: commitId,
+              },
+            };
+          },
+        ),
       );
 
       if (!outcome.ok) {
@@ -654,8 +777,22 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
         return;
       }
       ctx.deps.service.bumpRevision();
-      broadcastStateChanged(ctx, `${kind}.purged`, inner.value.id, trashDisplayPath);
-      sendEnvelope(ctx.res, inner);
+      // W-49：彻底清理不广播 `.trash/` 的 `file.changed`，统一改发 `state.changed`。
+      broadcastStateChanged(ctx, `${kind}.purged`, inner.value.id, inner.value.changedPaths[0], {
+        commit: inner.value.commit,
+        emitFileChanged: false,
+      });
+      sendEnvelope(ctx.res, {
+        ok: true,
+        value: {
+          kind: inner.value.kind,
+          id: inner.value.id,
+          removedFile: inner.value.removedFile,
+          ...(inner.value.changedPaths.length > 0
+            ? { changedPaths: inner.value.changedPaths }
+            : {}),
+        },
+      });
     });
     return true;
   }

@@ -111,14 +111,14 @@ describe('GET /api/state 的 assets / collections 投影', () => {
     });
   });
 
-  it('collections 字段照抄 CollectionSummary（id, parentId, name, order, memberCount, workIds），memberCount 是 workIds 长度（S4 起带 workIds）', async () => {
+  it('collections 字段照抄 CollectionSummary（id, parentId, name, order, memberCount, workIds, withdrawn），memberCount 是 workIds 长度', async () => {
     const response = await api(server, 'GET', '/api/state');
     const envelope = response.json() as Envelope;
     const collections = envelope.value?.collections;
     expect(collections).toHaveLength(2);
     for (const collection of collections ?? []) {
       expect(Object.keys(collection).sort()).toEqual(
-        ['id', 'memberCount', 'name', 'order', 'parentId', 'workIds'].sort(),
+        ['id', 'memberCount', 'name', 'order', 'parentId', 'withdrawn', 'workIds'].sort(),
       );
     }
     expect(collections).toEqual([
@@ -129,6 +129,7 @@ describe('GET /api/state 的 assets / collections 投影', () => {
         order: 0,
         memberCount: 3,
         workIds: [WORK_RIDGE_SERIES, WORK_WILDERNESS, WORK_SINGLE_FRAME],
+        withdrawn: false,
       },
       {
         id: COLLECTION_CHILD,
@@ -137,6 +138,7 @@ describe('GET /api/state 的 assets / collections 投影', () => {
         order: 0,
         memberCount: 2,
         workIds: [WORK_RIVERSIDE, WORK_NIGHT_WINDOW],
+        withdrawn: false,
       },
     ]);
   });

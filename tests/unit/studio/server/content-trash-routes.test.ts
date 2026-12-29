@@ -303,7 +303,7 @@ describe('统一回收站服务端路由（ADR-0121）', () => {
     expect(existsSync(join(root, 'content', 'pages', `${PAGE_CUSTOM}.md`))).toBe(true);
     expect(gitCommitCount(root)).toBe(commitsBefore + 3);
 
-    // 再次删除页面，测试 purge 缺少 permanent: true 被拒绝，传齐后成功单条清理且不增 Git 提交
+    // 再次删除页面，测试 purge 缺少 permanent: true 被拒绝；传齐后清理并同步裁剪残留地址（W-10）
     expect(
       (
         await api(server, 'POST', `/api/content/page/${PAGE_CUSTOM}/delete`, {
@@ -327,10 +327,41 @@ describe('统一回收站服务端路由（ADR-0121）', () => {
     ).json();
     expect(purged).toMatchObject({
       ok: true,
-      value: { kind: 'page', id: PAGE_CUSTOM, removedFile: true },
+      value: {
+        kind: 'page',
+        id: PAGE_CUSTOM,
+        removedFile: true,
+        changedPaths: ['project.json'],
+      },
     });
     expect(existsSync(join(root, '.trash', 'content', 'pages', `${PAGE_CUSTOM}.md`))).toBe(false);
-    expect(gitCommitCount(root)).toBe(commitsBeforePurge);
+    // PAGE_CUSTOM 恢复时分配了 project.addresses 条目，彻底清除时同步裁剪 project.json 并落盘提交
+    expect(gitCommitCount(root)).toBe(commitsBeforePurge + 1);
+    const projectAfterPagePurge = JSON.parse(
+      await readFile(join(root, 'project.json'), 'utf8'),
+    ) as { addresses: Record<string, Record<string, string>> };
+    expect(projectAfterPagePurge.addresses['zh-CN']?.[PAGE_CUSTOM]).toBeUndefined();
+
+    // 彻底清除无 project.addresses 变更的合集时不增加 Git 提交
+    expect(
+      (
+        await api(server, 'POST', `/api/content/collection/${COL_1}/delete`, {
+          body: { confirm: true },
+        })
+      ).json(),
+    ).toMatchObject({ ok: true });
+    const commitsBeforeColPurge = gitCommitCount(root);
+    const colPurged = (
+      await api(server, 'POST', `/api/trash/collections/${COL_1}/purge`, {
+        body: { confirm: true, permanent: true },
+      })
+    ).json() as { ok: boolean; value: { kind: string; id: string; changedPaths?: string[] } };
+    expect(colPurged).toMatchObject({
+      ok: true,
+      value: { kind: 'collection', id: COL_1 },
+    });
+    expect(colPurged.value.changedPaths).toBeUndefined();
+    expect(gitCommitCount(root)).toBe(commitsBeforeColPurge);
   }, 90_000);
 
   it('AI 会话锁激活时 POST /api/trash/:kind/:id/{restore,purge} 返回 HTTP 423', async () => {

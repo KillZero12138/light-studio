@@ -44,6 +44,7 @@ import {
   setHomePage,
   updatePageAddress,
   updatePageStructure,
+  updateWorkAddress,
 } from './content.js';
 import { exportSiteZip } from './export.js';
 import { checkExportedSiteForStudio } from './export-check.js';
@@ -1094,9 +1095,64 @@ export async function handleRequest(
     return;
   }
 
-  // POST /api/content/work/:id/delete（studio-http.md §3）：confirm 门在 body 校验里。
+  // POST /api/content/work/:id/address（W-06 / studio-http.md §3）：按语言改作品地址（单段 slug）。
+  const contentWorkAddress = /^\/api\/content\/work\/([^/]+)\/address$/u.exec(pathname);
+  if (contentWorkAddress !== null) {
+    if (hasEncodedTraversal(rawPathname)) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
+    await respondWrite(res, req, method, pathname, async (body) => {
+      if (deps.service.root === null) {
+        sendEnvelope(res, notOpen());
+        return;
+      }
+      if (!isRecord(body)) {
+        sendEnvelope(res, usageFailure('body', 'object', describeType(body)));
+        return;
+      }
+      const extraKeys = Object.keys(body).filter((key) => key !== 'locale' && key !== 'address');
+      if (extraKeys.length > 0) {
+        sendEnvelope(res, usageFailure(extraKeys[0]!, 'locale | address', 'unexpected-field'));
+        return;
+      }
+      const locale = body['locale'];
+      if (typeof locale !== 'string') {
+        sendEnvelope(res, usageFailure('locale', 'string', describeType(locale)));
+        return;
+      }
+      const address = body['address'];
+      if (typeof address !== 'string') {
+        sendEnvelope(res, usageFailure('address', 'string', describeType(address)));
+        return;
+      }
+      let id: string;
+      try {
+        id = decodeURIComponent(contentWorkAddress[1] ?? '');
+      } catch {
+        sendTransportFailure(res, notFound(`${method} ${pathname}`));
+        return;
+      }
+      sendEnvelope(
+        res,
+        await updateWorkAddress(
+          deps.service.root,
+          id,
+          { locale, address },
+          deps.service.importDeps,
+        ),
+      );
+    });
+    return;
+  }
+
+  // POST /api/content/work/:id/delete（studio-http.md §3）：严格 { confirm: true } + 编码穿越校验 + SSE/修订号同步。
   const contentWorkDelete = /^\/api\/content\/work\/([^/]+)\/delete$/u.exec(pathname);
   if (contentWorkDelete !== null) {
+    if (hasEncodedTraversal(rawPathname)) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
     await respondWrite(res, req, method, pathname, async (body) => {
       if (deps.service.root === null) {
         sendEnvelope(res, notOpen());
@@ -1112,6 +1168,11 @@ export async function handleRequest(
             isRecord(body) ? describeType(confirm) : describeType(body),
           ),
         );
+        return;
+      }
+      const extraKeys = Object.keys(body).filter((key) => key !== 'confirm');
+      if (extraKeys.length > 0) {
+        sendEnvelope(res, usageFailure(extraKeys[0]!, 'confirm', 'unexpected-field'));
         return;
       }
       let id: string;
@@ -1121,14 +1182,34 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      sendEnvelope(res, await deleteWork(deps.service.root, id, deps.service.importDeps));
+      let commitId: string | null = null;
+      const result = await deleteWork(deps.service.root, id, deps.service.importDeps, {
+        onCommitted: (sha) => {
+          commitId = sha;
+        },
+      });
+      if (result.ok) {
+        deps.service.bumpRevision();
+        deps.hub.broadcast({
+          type: 'state.changed',
+          reason: 'work.deleted',
+          id: result.value.id,
+          path: `content/works/${result.value.id}.md`,
+          ...(commitId !== null ? { commit: commitId } : {}),
+        });
+      }
+      sendEnvelope(res, result);
     });
     return;
   }
 
-  // POST /api/content/collection/:id/delete（studio-http.md §3）：同 work delete 的 confirm 门。
+  // POST /api/content/collection/:id/delete（studio-http.md §3）：严格 { confirm: true } + 编码穿越校验 + SSE/修订号同步。
   const collectionDelete = /^\/api\/content\/collection\/([^/]+)\/delete$/u.exec(pathname);
   if (collectionDelete !== null) {
+    if (hasEncodedTraversal(rawPathname)) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
     await respondWrite(res, req, method, pathname, async (body) => {
       if (deps.service.root === null) {
         sendEnvelope(res, notOpen());
@@ -1146,6 +1227,11 @@ export async function handleRequest(
         );
         return;
       }
+      const extraKeys = Object.keys(body).filter((key) => key !== 'confirm');
+      if (extraKeys.length > 0) {
+        sendEnvelope(res, usageFailure(extraKeys[0]!, 'confirm', 'unexpected-field'));
+        return;
+      }
       let id: string;
       try {
         id = decodeURIComponent(collectionDelete[1] ?? '');
@@ -1153,7 +1239,23 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      sendEnvelope(res, await deleteCollection(deps.service.root, id, deps.service.importDeps));
+      let commitId: string | null = null;
+      const result = await deleteCollection(deps.service.root, id, deps.service.importDeps, {
+        onCommitted: (sha) => {
+          commitId = sha;
+        },
+      });
+      if (result.ok) {
+        deps.service.bumpRevision();
+        deps.hub.broadcast({
+          type: 'state.changed',
+          reason: 'collection.deleted',
+          id: result.value.id,
+          path: 'content/collections.json',
+          ...(commitId !== null ? { commit: commitId } : {}),
+        });
+      }
+      sendEnvelope(res, result);
     });
     return;
   }
@@ -2536,8 +2638,12 @@ export async function handleRequest(
           return;
         }
         const members = body['members'];
-        if (!Array.isArray(members) || members.some((member) => typeof member !== 'string')) {
-          sendEnvelope(res, usageFailure('members', 'string[]', describeType(members)));
+        if (
+          !Array.isArray(members) ||
+          members.length === 0 ||
+          members.some((member) => typeof member !== 'string')
+        ) {
+          sendEnvelope(res, usageFailure('members', 'non-empty string[]', describeType(members)));
           return;
         }
         const coverAssetId = body['coverAssetId'];

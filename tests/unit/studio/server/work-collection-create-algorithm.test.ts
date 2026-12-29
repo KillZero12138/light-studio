@@ -186,18 +186,19 @@ describe('真实 v2 夹具：作品创建算法完整回归（真实锁 + 真实
     await rm(root, { recursive: true, force: true });
   });
 
-  it('建单图作品：ULID + createdAt 服务端生成，title 取素材标题（旷野），正文为空，works 目录 +1 老文件不动', async () => {
+  it('建单图作品：ULID + createdAt 服务端生成，title 取素材标题，正文为空，同时分配 project.addresses，works 目录 +1 老文件不动', async () => {
     const before = await worksDirFileNames(root);
 
-    const result = await createWork(root, { kind: 'single', assetId: ASSET_WILDERNESS }, deps);
+    // 夹具中 ASSET_WILDERNESS 已有单图 DW002（W-07 拦截重复单图）；选用未归属单图的 ASSET_RIDGE_02 创建新单图。
+    const result = await createWork(root, { kind: 'single', assetId: ASSET_RIDGE_02 }, deps);
     expect(result).toMatchObject({ ok: true, value: { id: idCalls[0] } });
     const id = idCalls[0] ?? '';
     expect(id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
 
     const text = await readFile(join(root, 'content', 'works', `${id}.md`), 'utf8');
     expect(text).toContain('kind: single');
-    expect(text).toContain(`assetId: ${ASSET_WILDERNESS}`);
-    expect(text).toContain('title: 旷野');
+    expect(text).toContain(`assetId: ${ASSET_RIDGE_02}`);
+    expect(text).toContain('title: 山径 02');
     expect(text).toContain(`createdAt: ${FIXED_NOW.toISOString()}`);
     expect(text).toContain('customFields: []');
     // 夹具里没有的新文件，且老文件一个不动
@@ -207,9 +208,14 @@ describe('真实 v2 夹具：作品创建算法完整回归（真实锁 + 真实
     const read = await readWorkContent(root, id);
     expect(read).toMatchObject({ ok: true, value: { id, body: '' } });
     if (!read.ok) return;
-    expect(read.value.frontmatter['title']).toBe('旷野');
-    // 真实通知回调收到新作品相对路径；loader 替身恰好一次（门放行后新鲜读取）
-    expect(written).toEqual([`content/works/${id}.md`]);
+    expect(read.value.frontmatter['title']).toBe('山径 02');
+    // W-06：同锁为新建作品在 project.json 分配基名优先地址
+    const projectAfter = JSON.parse(await readFile(join(root, 'project.json'), 'utf8')) as {
+      addresses: Record<string, Record<string, string>>;
+    };
+    expect(projectAfter.addresses['zh-CN']?.[id]).toBe(`work-${id.toLowerCase()}`);
+    // 真实通知回调收到新作品相对路径与 project.json；loader 替身恰好一次（门放行后新鲜读取）
+    expect(written).toEqual([`content/works/${id}.md`, 'project.json']);
     expect(loaderCallsFor(root)).toBe(1);
   });
 

@@ -131,8 +131,8 @@ async function seedV2Site(root: string): Promise<{
     const updatedProject = {
       ...projectDoc.value.value,
       addresses: {
-        'zh-CN': { ...(projectDoc.value.value.addresses['zh-CN'] ?? {}), [workId]: 'works/user-1' },
-        en: { ...(projectDoc.value.value.addresses['en'] ?? {}), [workId]: 'works/user-1' },
+        'zh-CN': { ...(projectDoc.value.value.addresses['zh-CN'] ?? {}), [workId]: 'user-1' },
+        en: { ...(projectDoc.value.value.addresses['en'] ?? {}), [workId]: 'user-1' },
       },
     };
     await writeFile(join(root, 'project.json'), JSON.stringify(updatedProject, null, 2), 'utf8');

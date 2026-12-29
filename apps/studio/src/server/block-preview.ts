@@ -16,6 +16,8 @@ import {
   PageCompositionSchema,
   SiteButtonKitIdSchema,
   SiteFooterLinksSchema,
+  checkAddressFormat,
+  effectiveAssetDimensions,
   type Asset,
   type AssetArtifactFile,
   type Binding,
@@ -65,6 +67,7 @@ import {
 
 import { resolveManifestVariantId } from './block-thumb.js';
 import type { BinaryResponse } from './http.js';
+import { readAssetImage } from './media.js';
 import {
   PREVIEW_LOCALES,
   PREVIEW_PAGE_IDS,
@@ -79,6 +82,11 @@ import {
   type PreviewOverlayMediaFile,
   type PreviewTone,
 } from './preview-samples/index.js';
+import {
+  MAX_PREVIEW_SITE_ASSETS,
+  previewFormatForMime,
+  sortPreviewCandidates,
+} from './preview-samples/site-source.js';
 import type { StudioFailure } from './types.js';
 
 export const PREVIEW_ASSET_BASE_PATH = '/api/blocks/preview-asset';
@@ -1377,6 +1385,36 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
       if (work !== undefined) {
         state.works.set(item.targetId, structuredClone(work));
       }
+      // W-23：为提案新增作品在预览项目里补齐 project.addresses，使详情链接与路由解析有效。
+      const nextAddresses: Record<string, Record<string, string>> = {};
+      for (const [loc, table] of Object.entries(state.project.addresses)) {
+        nextAddresses[loc] = { ...table };
+      }
+      const patchAddresses = isPreviewRecord(patch?.['addresses']) ? patch['addresses'] : undefined;
+      for (const locale of state.project.site.locales) {
+        const table = (nextAddresses[locale] ??= {});
+        const explicit = patchAddresses?.[locale];
+        if (typeof explicit === 'string' && explicit.trim() !== '') {
+          table[item.targetId] = explicit.trim();
+          continue;
+        }
+        if (table[item.targetId] === undefined) {
+          const taken = new Set(Object.values(table));
+          const base = `work-${item.targetId.toLowerCase()}`;
+          if (checkAddressFormat(base) && !taken.has(base)) {
+            table[item.targetId] = base;
+          } else {
+            for (let suffix = 2; suffix < 1000; suffix += 1) {
+              const candidate = `${base}-${String(suffix)}`;
+              if (checkAddressFormat(candidate) && !taken.has(candidate)) {
+                table[item.targetId] = candidate;
+                break;
+              }
+            }
+          }
+        }
+      }
+      state.project = { ...state.project, addresses: nextAddresses };
       if (typeof patch?.['collectionId'] === 'string') {
         const colId = patch['collectionId'];
         state.collections = state.collections.map((c) =>
@@ -1502,6 +1540,14 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
           state.pages.set(item.targetId, {
             ...page,
             ...(typeof patch?.['title'] === 'string' ? { title: patch['title'] } : {}),
+            ...(isPreviewRecord(patch?.['titleLocalized'])
+              ? {
+                  titleLocalized: applyPreviewLocalizedPatch(
+                    page.titleLocalized,
+                    patch['titleLocalized'],
+                  ),
+                }
+              : {}),
             ...(isPreviewRecord(patch?.['intro'])
               ? { intro: applyPreviewLocalizedPatch(page.intro, patch['intro']) }
               : {}),
@@ -1510,18 +1556,67 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
       } else if (item.targetKind === 'work') {
         const work = state.works.get(item.targetId);
         if (work !== undefined) {
-          state.works.set(item.targetId, {
+          const nextTitleLocalized = isPreviewRecord(patch?.['titleLocalized'])
+            ? applyPreviewLocalizedPatch(work.titleLocalized, patch['titleLocalized'])
+            : work.titleLocalized;
+          const baseWorkUpdate = {
             ...work,
             ...(typeof patch?.['title'] === 'string' ? { title: patch['title'] } : {}),
+            ...(nextTitleLocalized === undefined ? {} : { titleLocalized: nextTitleLocalized }),
             ...(isPreviewRecord(patch?.['text'])
               ? { text: applyPreviewLocalizedPatch(work.text, patch['text']) }
               : {}),
-          });
+          };
+          if (baseWorkUpdate.kind === 'series') {
+            const nextSceneNotes = isPreviewRecord(patch?.['sceneNotes'])
+              ? applyPreviewLocalizedPatch(baseWorkUpdate.sceneNotes, patch['sceneNotes'])
+              : baseWorkUpdate.sceneNotes;
+            let nextSceneNotesLocalized = baseWorkUpdate.sceneNotesLocalized;
+            if (isPreviewRecord(patch?.['sceneNotesLocalized'])) {
+              const mergedLocalized: Record<string, Record<string, string>> = {};
+              if (baseWorkUpdate.sceneNotesLocalized !== undefined) {
+                for (const [assetId, locMap] of Object.entries(
+                  baseWorkUpdate.sceneNotesLocalized,
+                )) {
+                  mergedLocalized[assetId] = applyPreviewLocalizedPatch(locMap, undefined);
+                }
+              }
+              for (const [assetId, locMap] of Object.entries(patch['sceneNotesLocalized'])) {
+                if (isPreviewRecord(locMap)) {
+                  mergedLocalized[assetId] = applyPreviewLocalizedPatch(
+                    mergedLocalized[assetId],
+                    locMap,
+                  );
+                }
+              }
+              nextSceneNotesLocalized = mergedLocalized;
+            }
+            state.works.set(item.targetId, {
+              ...baseWorkUpdate,
+              sceneNotes: nextSceneNotes,
+              ...(nextSceneNotesLocalized === undefined
+                ? {}
+                : { sceneNotesLocalized: nextSceneNotesLocalized }),
+            });
+          } else {
+            state.works.set(item.targetId, baseWorkUpdate);
+          }
         }
-      } else if (item.targetKind === 'collection' && typeof patch?.['name'] === 'string') {
-        state.collections = state.collections.map((c) =>
-          c.id === item.targetId ? { ...c, name: patch['name'] as string } : c,
-        );
+      } else if (
+        item.targetKind === 'collection' &&
+        (typeof patch?.['name'] === 'string' || isPreviewRecord(patch?.['nameLocalized']))
+      ) {
+        state.collections = state.collections.map((c) => {
+          if (c.id !== item.targetId) return c;
+          const nextNameLocalized = isPreviewRecord(patch?.['nameLocalized'])
+            ? applyPreviewLocalizedPatch(c.nameLocalized, patch['nameLocalized'])
+            : c.nameLocalized;
+          return {
+            ...c,
+            ...(typeof patch?.['name'] === 'string' ? { name: patch['name'] } : {}),
+            ...(nextNameLocalized === undefined ? {} : { nameLocalized: nextNameLocalized }),
+          };
+        });
       }
       return;
     }
@@ -1620,6 +1715,9 @@ function renderFallbackStateHtml(
             )
             .join('');
 
+  const activeWorksCount = works.filter((work) => !work.withdrawn).length;
+  const activeCollectionsCount = collections.filter((collection) => !collection.withdrawn).length;
+
   return `<!DOCTYPE html>
 <html lang="${escapeHtmlText(locale)}">
 <head>
@@ -1644,8 +1742,8 @@ function renderFallbackStateHtml(
     <div class="meta-bar">
       <span>${escapeHtmlText(project.site.name)}</span>
       <span>色盘: ${escapeHtmlText(palette)}</span>
-      <span>作品: ${String(works.length)}</span>
-      <span>合集: ${String(collections.length)}</span>
+      <span>作品: ${String(activeWorksCount)}</span>
+      <span>合集: ${String(activeCollectionsCount)}</span>
     </div>
   </header>
   ${blockCards}
@@ -1834,36 +1932,6 @@ export async function renderProposalPreview(
     return notFoundProposalPreview(options.proposal.id);
   }
   const pageDocs = await readPageDocuments(options.projectRoot).catch(() => []);
-  const diskAssetFiles = await loadAssetFiles(options.projectRoot, content.value.assets).catch(
-    (): Readonly<Record<string, readonly AssetArtifactFile[]>> => ({}),
-  );
-
-  const previewAssetFiles: Record<string, AssetArtifactFile[]> = {};
-  const mediaFiles = new Map<string, PreviewOverlayMediaFile>();
-  for (const asset of content.value.assets) {
-    const files = diskAssetFiles[asset.id] ?? [];
-    const mapped: AssetArtifactFile[] = [];
-    for (const f of files) {
-      try {
-        const bytes = new Uint8Array(await readFile(join(options.projectRoot, f.path)));
-        const flatPath = `assets/${asset.sha256.slice(0, 12)}-${String(f.w)}.${f.format}`;
-        mediaFiles.set(flatPath, {
-          bytes,
-          mime: mimeForPreviewFormat(f.format),
-          sha256: f.sha256,
-        });
-        mapped.push({
-          ...f,
-          path: flatPath,
-        });
-      } catch {
-        // 忽略单个缺档文件
-      }
-    }
-    if (mapped.length > 0) {
-      previewAssetFiles[asset.id] = mapped;
-    }
-  }
 
   const beforePages = new Map<string, PageV2>();
   for (const doc of pageDocs) {
@@ -1963,6 +2031,139 @@ export async function renderProposalPreview(
     beforeState.pages.keys().next().value ??
     afterState.pages.keys().next().value ??
     '';
+
+  // W-23：按候选预览页与活动作品/合集收窄待读入内存的资产集合（上限 MAX_PREVIEW_SITE_ASSETS，每张单档），
+  // 避免提案预览在 500+ 照片站一次性将全库全宽全格式读入内存。
+  const prioritizedAssetIds: string[] = [];
+  const collectPageAndActiveAssets = (state: PreviewSiteState): void => {
+    const page = state.pages.get(candidatePageId);
+    if (page !== undefined) {
+      for (const block of page.layout.blocks) {
+        if (block.source === 'system') continue;
+        for (const binding of Object.values(block.bindings)) {
+          if (binding.type === 'assets') {
+            prioritizedAssetIds.push(...binding.assetIds);
+          } else if (binding.type === 'works') {
+            for (const wid of binding.workIds) {
+              const work = state.works.get(wid);
+              if (work === undefined || work.withdrawn) continue;
+              if (work.kind === 'single') prioritizedAssetIds.push(work.assetId);
+              else {
+                if (work.coverAssetId !== null) prioritizedAssetIds.push(work.coverAssetId);
+                prioritizedAssetIds.push(...work.members);
+              }
+            }
+          } else if (binding.type === 'collection') {
+            const col = state.collections.find((c) => c.id === binding.collectionId);
+            if (col !== undefined && !col.withdrawn) {
+              for (const wid of col.workIds) {
+                const work = state.works.get(wid);
+                if (work === undefined || work.withdrawn) continue;
+                if (work.kind === 'single') prioritizedAssetIds.push(work.assetId);
+                else {
+                  if (work.coverAssetId !== null) prioritizedAssetIds.push(work.coverAssetId);
+                  prioritizedAssetIds.push(...work.members);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const work of state.works.values()) {
+      if (work.withdrawn) continue;
+      if (work.kind === 'single') prioritizedAssetIds.push(work.assetId);
+      else {
+        if (work.coverAssetId !== null) prioritizedAssetIds.push(work.coverAssetId);
+        prioritizedAssetIds.push(...work.members);
+      }
+    }
+  };
+  collectPageAndActiveAssets(beforeState);
+  collectPageAndActiveAssets(afterState);
+
+  const assetById = new Map<string, Asset>(content.value.assets.map((asset) => [asset.id, asset]));
+  const selectedPreviewAssets: Asset[] = [];
+  const selectedPreviewAssetIds = new Set<string>();
+  const addPreviewAsset = (assetId: string): void => {
+    if (
+      selectedPreviewAssets.length >= MAX_PREVIEW_SITE_ASSETS ||
+      selectedPreviewAssetIds.has(assetId)
+    ) {
+      return;
+    }
+    const asset = assetById.get(assetId);
+    if (asset !== undefined) {
+      selectedPreviewAssetIds.add(assetId);
+      selectedPreviewAssets.push(asset);
+    }
+  };
+  for (const assetId of prioritizedAssetIds) addPreviewAsset(assetId);
+  for (const asset of content.value.assets) {
+    if (asset.pickFlag === 'rejected') continue;
+    addPreviewAsset(asset.id);
+  }
+
+  const diskAssetFiles = await loadAssetFiles(options.projectRoot, selectedPreviewAssets).catch(
+    (): Readonly<Record<string, readonly AssetArtifactFile[]>> => ({}),
+  );
+
+  const previewAssetFiles: Record<string, AssetArtifactFile[]> = {};
+  const mediaFiles = new Map<string, PreviewOverlayMediaFile>();
+  for (const asset of selectedPreviewAssets) {
+    const candidates = sortPreviewCandidates(diskAssetFiles[asset.id] ?? []);
+    const mapped: AssetArtifactFile[] = [];
+    for (const f of candidates) {
+      try {
+        const bytes = new Uint8Array(await readFile(join(options.projectRoot, f.path)));
+        const flatPath = `assets/${asset.sha256.slice(0, 12)}-${String(f.w)}.${f.format}`;
+        mediaFiles.set(flatPath, {
+          bytes,
+          mime: mimeForPreviewFormat(f.format),
+          sha256: f.sha256,
+        });
+        mapped.push({
+          ...f,
+          path: flatPath,
+        });
+        break;
+      } catch {
+        // 忽略单个缺档文件，尝试下一个档位
+      }
+    }
+    if (mapped.length === 0) {
+      const fallback = await readAssetImage(options.projectRoot, asset.id, 960).catch(() => null);
+      if (fallback !== null && fallback.ok) {
+        const format = previewFormatForMime(fallback.value.contentType);
+        if (format !== null) {
+          const bytes = new Uint8Array(fallback.value.bytes);
+          const digest = sha256Hex(bytes);
+          const effective = effectiveAssetDimensions({
+            width: asset.width,
+            height: asset.height,
+            rotation: asset.rotation,
+          });
+          const fallbackWidth = Math.max(1, Math.min(960, effective.width));
+          const flatPath = `assets/${asset.sha256.slice(0, 12)}-${String(fallbackWidth)}.${format}`;
+          mediaFiles.set(flatPath, {
+            bytes,
+            mime: fallback.value.contentType,
+            sha256: digest,
+          });
+          mapped.push({
+            path: flatPath,
+            w: fallbackWidth,
+            format,
+            bytes: bytes.byteLength,
+            sha256: digest,
+          });
+        }
+      }
+    }
+    if (mapped.length > 0) {
+      previewAssetFiles[asset.id] = mapped;
+    }
+  }
 
   const locale =
     options.locale !== undefined &&

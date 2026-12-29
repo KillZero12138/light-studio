@@ -444,10 +444,10 @@ describe('路由层校验保留在门之前（v1 实例）', () => {
     }
   });
 
-  it('id 不是 ULID → usage id（先于门，两路同形）', async () => {
+  it('id 不是 ULID → usage id（先于门，两路同形）；路径编码穿越 → 404（对齐回收站路由安全守卫）', async () => {
     for (const url of [
-      '/api/content/work/..%2Fescaped/delete',
-      '/api/content/collection/..%2Fescaped/delete',
+      '/api/content/work/not-a-ulid/delete',
+      '/api/content/collection/not-a-ulid/delete',
     ]) {
       const response = await api(server, 'POST', url, { body: { confirm: true } });
       expect(response.status).toBe(200);
@@ -455,6 +455,13 @@ describe('路由层校验保留在门之前（v1 实例）', () => {
       expect(envelope.ok).toBe(false);
       expect(envelope.errorKind).toBe('usage');
       expect(envelope.usage?.arg).toBe('id');
+    }
+    for (const url of [
+      '/api/content/work/..%2Fescaped/delete',
+      '/api/content/collection/..%2Fescaped/delete',
+    ]) {
+      const response = await api(server, 'POST', url, { body: { confirm: true } });
+      expect(response.status).toBe(404);
     }
   });
 });

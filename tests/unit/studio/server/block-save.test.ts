@@ -9,6 +9,7 @@ import { api, startServerOnTypical, stopServer } from './helpers.js';
 
 const ID = '01JD8Q2W3X4Y5Z6A7B8C9DV301';
 const INSTANCE = '01JD8Q2W3X4Y5Z6A7B8C9DV302';
+const CUSTOM_ID = '01JD8Q2W3X4Y5Z6A7B8C9DV303';
 
 describe('v2 Studio strict block save', () => {
   it('shares CLI validation, rejects invalid params/kind/bindings and preserves bytes on failure', async () => {
@@ -51,7 +52,7 @@ describe('v2 Studio strict block save', () => {
         },
         navigation: [],
         settings: { params: { enabled: true } },
-        addresses: { 'zh-CN': { [ID]: 'index' } },
+        addresses: { 'zh-CN': { [ID]: 'index', [CUSTOM_ID]: 'custom' } },
       });
       const directory = join(root, 'content/pages');
       await rm(directory, { recursive: true, force: true });
@@ -73,6 +74,14 @@ describe('v2 Studio strict block save', () => {
       };
       const file = join(directory, ID + '.md');
       await writeFile(file, writeFrontMatter(initial, 'body'));
+      const customInitial = {
+        ...initial,
+        id: CUSTOM_ID,
+        kind: 'custom',
+        title: 'custom',
+      };
+      const customFile = join(directory, CUSTOM_ID + '.md');
+      await writeFile(customFile, writeFrontMatter(customInitial, 'body'));
       expect((await api(server, 'POST', '/api/open', { body: { root } })).json()).toMatchObject({
         ok: true,
       });
@@ -109,11 +118,28 @@ describe('v2 Studio strict block save', () => {
         });
         expect(await readFile(file, 'utf8')).toBe(before);
       }
+      // W-05: immutable page.kind cannot be mutated via POST /api/save
       const wrongKind = await save({ kind: 'custom' });
       expect(wrongKind.json()).toMatchObject({
         ok: false,
+        errorKind: 'usage',
+      });
+      expect(await readFile(file, 'utf8')).toBe(before);
+      // Saving a home-only block onto a custom page still reports block.incompatible (page-kind)
+      const customBefore = await readFile(customFile, 'utf8');
+      const incompatibleKind = await api(server, 'POST', '/api/save', {
+        body: {
+          kind: 'page',
+          id: CUSTOM_ID,
+          patch: { layout: { ...customInitial.layout, blocks: [block] } },
+        },
+      });
+      expect(incompatibleKind.json()).toMatchObject({
+        ok: false,
+        errorKind: 'diagnostics',
         diagnostics: [{ code: 'block.incompatible', params: { reason: 'page-kind' } }],
       });
+      expect(await readFile(customFile, 'utf8')).toBe(customBefore);
       const duplicate = await save({ layout: { ...initial.layout, blocks: [block, block] } });
       const duplicateResult = duplicate.json() as {
         ok: boolean;

@@ -18,8 +18,9 @@
  * 一条坏 YAML 不许把素材引用查询或删除判定整个打挂。
  */
 
-import { readFile, unlink } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { dirname, join, relative, sep } from 'node:path';
 
 import {
   AssetSchema,
@@ -52,6 +53,14 @@ import {
   type Work,
 } from '@psb/core-schema';
 import {
+  formatCommitMessage,
+  gitCommitPathsIsolated,
+  GitIsolatedCommitError,
+  resolveCommitIdentity,
+  runGit,
+} from '@psb/git-service';
+import {
+  GITIGNORE_FILE_NAME,
   ID_PATTERN,
   PROJECT_FILE_NAME,
   canonicalJson,
@@ -62,6 +71,9 @@ import {
   readFrontMatterBody,
   readPageDocument,
   readProjectDocument,
+  renameWithRetry,
+  trashManifestPath,
+  unlinkWithRetry,
   writeProjectV2,
   readPageDocuments,
   worksDirPath,
@@ -83,6 +95,7 @@ import {
   loadLayersTolerant,
   loadProjectBlock,
   withWriteLock,
+  writePendingHistory,
   type ReapplyProtectionSummary,
 } from '@psb/skill-cli';
 
@@ -159,6 +172,322 @@ function toPosix(path: string): string {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const TITLE_MAX_GRAPHEMES = 20;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+function truncateTitleGraphemes(text: string, maxGraphemes = TITLE_MAX_GRAPHEMES): string {
+  const trimmed = text.trim();
+  let count = 0;
+  let end = 0;
+  for (const segment of GRAPHEME_SEGMENTER.segment(trimmed)) {
+    if (count >= maxGraphemes) {
+      break;
+    }
+    count += 1;
+    end = segment.index + segment.segment.length;
+  }
+  return trimmed.slice(0, end);
+}
+
+function runSerialized<T>(
+  deps: Pick<Partial<ImportDeps>, 'serializeWrite'>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return deps.serializeWrite !== undefined ? deps.serializeWrite(fn) : fn();
+}
+
+function singleAssetConflictFailure(conflictingWorkId: string, path: string): StudioFailure {
+  return {
+    ok: false,
+    errorKind: 'precondition',
+    precondition: { reason: 'single-asset-conflict', path },
+    conflictingWorkId,
+  } as unknown as StudioFailure;
+}
+
+/**
+ * 为新建作品在所有声明语言下分配无冲突的 `work-<id>` 地址（W-06）：
+ * - 空闲时优先使用基名 `work-<id>`，仅冲突时追加 `-2`、`-3`……；
+ * - 已存在该作品地址的语言保持不动；
+ * - 返回新的 addresses 浅拷贝表；若超 60 字素返回 null。
+ */
+function allocateWorkAddresses(
+  project: ProjectV2,
+  workIds: readonly string[],
+): Record<string, Record<string, string>> | null {
+  const nextAddresses: Record<string, Record<string, string>> = {};
+  for (const [locale, table] of Object.entries(project.addresses)) {
+    nextAddresses[locale] = { ...table };
+  }
+  for (const locale of project.site.locales) {
+    const table = (nextAddresses[locale] ??= {});
+    const taken = new Set(Object.values(table));
+    for (const workId of workIds) {
+      if (table[workId] !== undefined) {
+        continue;
+      }
+      const candidate = nextFreeAddress(`work-${workId.toLowerCase()}`, taken);
+      if (candidate === null) {
+        return null;
+      }
+      table[workId] = candidate;
+      taken.add(candidate);
+    }
+  }
+  return nextAddresses;
+}
+
+interface DeleteSnapshot {
+  readonly absPath: string;
+  readonly existed: boolean;
+  readonly content: string | null;
+}
+
+async function readDeleteSnapshot(absPath: string): Promise<DeleteSnapshot> {
+  try {
+    return { absPath, existed: true, content: await readFile(absPath, 'utf8') };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { absPath, existed: false, content: null };
+    }
+    throw error;
+  }
+}
+
+async function rollbackDeleteSnapshots(
+  root: string,
+  trashRelPath: string | null,
+  originalRelPath: string | null,
+  snapshots: readonly DeleteSnapshot[],
+): Promise<string[]> {
+  const errors: string[] = [];
+  if (trashRelPath !== null && originalRelPath !== null) {
+    const trashAbs = join(root, ...trashRelPath.split('/'));
+    const origAbs = join(root, ...originalRelPath.split('/'));
+    try {
+      if (existsSync(trashAbs) && !existsSync(origAbs)) {
+        await mkdir(dirname(origAbs), { recursive: true });
+        await renameWithRetry(trashAbs, origAbs);
+      } else if (existsSync(trashAbs) && existsSync(origAbs)) {
+        await unlinkWithRetry(trashAbs).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw error;
+          }
+        });
+      }
+    } catch (error) {
+      errors.push(`trash-file: ${describe(error)}`);
+    }
+  } else if (trashRelPath !== null) {
+    const trashAbs = join(root, ...trashRelPath.split('/'));
+    await unlinkWithRetry(trashAbs).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        errors.push(`trash-snapshot: ${describe(error)}`);
+      }
+    });
+  }
+  for (const snap of snapshots) {
+    try {
+      if (snap.existed && snap.content !== null) {
+        await mkdir(dirname(snap.absPath), { recursive: true });
+        await writeTextAtomic(snap.absPath, snap.content);
+      } else if (!snap.existed) {
+        await unlinkWithRetry(snap.absPath).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw error;
+          }
+        });
+      }
+    } catch (error) {
+      errors.push(`${snap.absPath}: ${describe(error)}`);
+    }
+  }
+  return errors;
+}
+
+/**
+ * 作品/合集移入回收站后的隔离 Git 提交（W-49）：
+ * - 对全部仍存在的改动文件走 `gitCommitPathsIsolated`；
+ * - 若包含被移走的作品 `.md` 文件（已从工作区删除），仅当该路径在 HEAD 中受跟踪时用独立
+ *   `GIT_INDEX_FILE` 组合 `read-tree HEAD` + `add` + `rm --cached` + `commit-tree` + CAS `update-ref`
+ *   提交并局部对齐真实索引，绝不夹带用户其他未提交暂存；
+ * - 无 `.git`、空仓库（`unborn-head`）或无效 `.git`（`no-repository`）直接返回 `null`。
+ */
+async function commitContentDeleteHistory(
+  root: string,
+  changedPaths: readonly string[],
+  command: string,
+  summary: string,
+): Promise<string | null> {
+  if (changedPaths.length === 0 || !existsSync(join(root, '.git'))) {
+    return null;
+  }
+  const uniquePaths = Array.from(new Set(changedPaths));
+  const existingPaths = uniquePaths.filter((rel) => existsSync(join(root, ...rel.split('/'))));
+  const missingPaths = uniquePaths.filter((rel) => !existsSync(join(root, ...rel.split('/'))));
+
+  const tempDir = join(root, '.txn', 'studio-content-delete');
+  const message = formatCommitMessage({
+    command,
+    summary,
+    details: { paths: uniquePaths.join(', ') },
+  });
+
+  if (missingPaths.length === 0) {
+    try {
+      const committed = await gitCommitPathsIsolated(root, {
+        message,
+        paths: existingPaths,
+        indexFile: join(tempDir, 'git-index'),
+      });
+      return committed.commitId;
+    } catch (error) {
+      if (
+        error instanceof GitIsolatedCommitError &&
+        (error.reason === 'unborn-head' || error.reason === 'no-repository')
+      ) {
+        return null;
+      }
+      if (
+        error instanceof GitIsolatedCommitError &&
+        error.headUpdated &&
+        error.indexRefreshFailed &&
+        error.commitId !== null
+      ) {
+        const targetPath = existingPaths[0] ?? 'content/collections.json';
+        const indexBefore = error.indexBefore?.[targetPath];
+        await writePendingHistory(root, {
+          commitId: error.commitId,
+          path: targetPath,
+          ...(indexBefore === undefined ? {} : { indexBefore }),
+        }).catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  // 包含被删除路径（如移入回收站的作品文件）：先探测 HEAD 与受跟踪删除路径。
+  try {
+    const headRes = await runGit(root, ['rev-parse', 'HEAD']);
+    if (headRes.exitCode !== 0) {
+      return null;
+    }
+    const parentHead = headRes.stdout.trim();
+    const lsTreeRes = await runGit(root, [
+      'ls-tree',
+      '--name-only',
+      parentHead,
+      '--',
+      ...missingPaths,
+    ]);
+    const trackedMissing =
+      lsTreeRes.exitCode === 0
+        ? lsTreeRes.stdout
+            .split(/\r?\n/u)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0)
+        : [];
+
+    if (trackedMissing.length === 0) {
+      if (existingPaths.length === 0) {
+        return null;
+      }
+      try {
+        const committed = await gitCommitPathsIsolated(root, {
+          message,
+          paths: existingPaths,
+          indexFile: join(tempDir, 'git-index'),
+        });
+        return committed.commitId;
+      } catch (error) {
+        if (
+          error instanceof GitIsolatedCommitError &&
+          (error.reason === 'unborn-head' || error.reason === 'no-repository')
+        ) {
+          return null;
+        }
+        if (
+          error instanceof GitIsolatedCommitError &&
+          error.headUpdated &&
+          error.indexRefreshFailed &&
+          error.commitId !== null
+        ) {
+          const targetPath = existingPaths[0] ?? 'content/collections.json';
+          const indexBefore = error.indexBefore?.[targetPath];
+          await writePendingHistory(root, {
+            commitId: error.commitId,
+            path: targetPath,
+            ...(indexBefore === undefined ? {} : { indexBefore }),
+          }).catch(() => undefined);
+        }
+        throw error;
+      }
+    }
+
+    const indexFile = join(tempDir, 'git-index');
+    await mkdir(tempDir, { recursive: true });
+    const env = { GIT_INDEX_FILE: indexFile };
+
+    const readTree = await runGit(root, ['read-tree', parentHead], { env });
+    if (readTree.exitCode !== 0) {
+      throw new GitIsolatedCommitError('git-failed', 'read-tree', readTree.stderr);
+    }
+    if (existingPaths.length > 0) {
+      const addRes = await runGit(root, ['add', '--', ...existingPaths], { env });
+      if (addRes.exitCode !== 0) {
+        throw new GitIsolatedCommitError('git-failed', 'add', addRes.stderr);
+      }
+    }
+    const rmRes = await runGit(root, ['rm', '--cached', '--quiet', '--', ...trackedMissing], {
+      env,
+    });
+    if (rmRes.exitCode !== 0) {
+      throw new GitIsolatedCommitError('git-failed', 'rm --cached', rmRes.stderr);
+    }
+    const writeTree = await runGit(root, ['write-tree'], { env });
+    if (writeTree.exitCode !== 0) {
+      throw new GitIsolatedCommitError('git-failed', 'write-tree', writeTree.stderr);
+    }
+    const treeId = writeTree.stdout.trim();
+    const identity = await resolveCommitIdentity(root);
+    const define: (readonly [string, string])[] = [['commit.gpgsign', 'false']];
+    if (identity !== null) {
+      define.push(['user.name', identity.name], ['user.email', identity.email]);
+    }
+    const commitRes = await runGit(root, ['commit-tree', treeId, '-p', parentHead], {
+      env,
+      define,
+      input: `${message.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n`,
+    });
+    if (commitRes.exitCode !== 0) {
+      throw new GitIsolatedCommitError('git-failed', 'commit-tree', commitRes.stderr);
+    }
+    const commitId = commitRes.stdout.trim();
+    const updateRes = await runGit(root, ['update-ref', 'HEAD', commitId, parentHead], { env });
+    if (updateRes.exitCode !== 0) {
+      throw new GitIsolatedCommitError('head-moved', updateRes.stderr.trim(), updateRes.stderr);
+    }
+    const committedPaths = [...existingPaths, ...trackedMissing];
+    const alignRes = await runGit(root, ['reset', '-q', 'HEAD', '--', ...committedPaths]);
+    if (alignRes.exitCode !== 0) {
+      await writePendingHistory(root, {
+        commitId,
+        path: committedPaths[0] ?? 'content/collections.json',
+      }).catch(() => undefined);
+      throw new GitIsolatedCommitError('verify-failed', 'reset HEAD', alignRes.stderr, {
+        headUpdated: true,
+        commitId,
+        indexRefreshFailed: true,
+      });
+    }
+    return commitId;
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 /** id 直接拼进文件路径：不是 ULID 一律拒收（路径遍历在这里就死掉，save 同款）。 */
@@ -333,27 +662,84 @@ export async function readPageFallbackDigests(
  */
 export interface AssetUsage {
   readonly singleWorkId: string | null;
+  readonly singleWorkWithdrawn?: true;
   readonly seriesWorkIds: readonly string[];
+}
+
+const EMPTY_ASSET_USAGE: AssetUsage = { singleWorkId: null, seriesWorkIds: [] };
+
+/**
+ * 单遍索引全部作品的素材反向引用表（W-21 / W-51，$O(W \times M)$）：
+ * - 单图优先命中未撤下作品（绝不被已撤下单图遮挡）；若仅有已撤下单图，仍回传该 id 并附
+ *   `singleWorkWithdrawn: true` 以保留 CHK-05 唯一性感知；
+ * - 组照仅统计未撤下组照，并按作品去重。
+ */
+export function buildAssetUsageMap(works: readonly Work[]): ReadonlyMap<string, AssetUsage> {
+  const activeSingle = new Map<string, string>();
+  const withdrawnSingle = new Map<string, string>();
+  const seriesByAsset = new Map<string, string[]>();
+
+  for (const work of works) {
+    if (work.kind === 'single') {
+      if (work.withdrawn) {
+        if (!withdrawnSingle.has(work.assetId)) {
+          withdrawnSingle.set(work.assetId, work.id);
+        }
+      } else if (!activeSingle.has(work.assetId)) {
+        activeSingle.set(work.assetId, work.id);
+      }
+      continue;
+    }
+    if (work.withdrawn) {
+      continue;
+    }
+    const seenMembers = new Set<string>();
+    for (const memberId of work.members) {
+      if (seenMembers.has(memberId)) {
+        continue;
+      }
+      seenMembers.add(memberId);
+      const list = seriesByAsset.get(memberId);
+      if (list === undefined) {
+        seriesByAsset.set(memberId, [work.id]);
+      } else {
+        list.push(work.id);
+      }
+    }
+  }
+
+  const allAssetIds = new Set<string>([
+    ...activeSingle.keys(),
+    ...withdrawnSingle.keys(),
+    ...seriesByAsset.keys(),
+  ]);
+  const out = new Map<string, AssetUsage>();
+  for (const assetId of allAssetIds) {
+    const activeId = activeSingle.get(assetId) ?? null;
+    const withdrawnId = withdrawnSingle.get(assetId) ?? null;
+    const seriesWorkIds = seriesByAsset.get(assetId) ?? [];
+    if (activeId !== null) {
+      out.set(assetId, { singleWorkId: activeId, seriesWorkIds });
+    } else if (withdrawnId !== null) {
+      out.set(assetId, {
+        singleWorkId: withdrawnId,
+        singleWorkWithdrawn: true,
+        seriesWorkIds,
+      });
+    } else {
+      out.set(assetId, { singleWorkId: null, seriesWorkIds });
+    }
+  }
+  return out;
 }
 
 /**
  * works 反向引用的唯一实现（studio-http.md §3 的 `usage`）：单图看 `assetId`、
  * 组照看 `members` 含该 id。`GET /api/content/asset/:id` 与 `GET /api/library`
- * 共用这一个函数，不造第二套（红线 2）。
+ * 共用同一套索引口径（红线 2）。
  */
 export function assetUsageFromWorks(works: readonly Work[], assetId: string): AssetUsage {
-  let singleWorkId: string | null = null;
-  const seriesWorkIds: string[] = [];
-  for (const work of works) {
-    if (work.kind === 'single') {
-      if (singleWorkId === null && work.assetId === assetId) {
-        singleWorkId = work.id;
-      }
-    } else if (work.members.includes(assetId)) {
-      seriesWorkIds.push(work.id);
-    }
-  }
-  return { singleWorkId, seriesWorkIds };
+  return buildAssetUsageMap(works).get(assetId) ?? EMPTY_ASSET_USAGE;
 }
 
 /**
@@ -505,6 +891,7 @@ export interface LibraryAsset {
 export interface SeriesSummary {
   readonly id: string;
   readonly memberCount: number;
+  readonly withdrawn?: true;
 }
 
 export interface LibraryPayload {
@@ -537,6 +924,8 @@ export async function readLibrary(
   }
   const kindPrefix = query.kind === undefined ? null : `${query.kind}/`;
   const needle = (query.q ?? '').trim().toLowerCase();
+  // W-51：单遍构建资产反向引用索引（O(A + W × M) 替代原先 O(A × W × M)）。
+  const usageByAssetId = buildAssetUsageMap(layers.layers.works);
   const assets = layers.layers.assets
     .filter((asset) => kindPrefix === null || asset.mime.startsWith(kindPrefix))
     .filter(
@@ -550,11 +939,15 @@ export async function readLibrary(
     )
     .map((asset) => ({
       ...projectAssetView(asset),
-      usage: assetUsageFromWorks(layers.layers.works, asset.id),
+      usage: usageByAssetId.get(asset.id) ?? EMPTY_ASSET_USAGE,
     }));
-  const series = layers.layers.works
+  const series: SeriesSummary[] = layers.layers.works
     .filter((work) => work.kind === 'series')
-    .map((work) => ({ id: work.id, memberCount: work.members.length }));
+    .map((work) => ({
+      id: work.id,
+      memberCount: work.members.length,
+      ...(work.withdrawn ? { withdrawn: true as const } : {}),
+    }));
   return { ok: true, value: { assets, series } };
 }
 
@@ -585,19 +978,21 @@ export async function createWork(
   if (root === null) {
     return preconditionFailure('not-a-project');
   }
-  let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
-  try {
-    lockOptions = await pageWriteOptions(root);
-  } catch (error) {
-    return ioFailure(error);
-  }
-  const outcome = await withWriteLock(root, { appVersion: deps.appVersion }, lockOptions, () =>
-    createWorkInsideLock(root, input, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
+    try {
+      lockOptions = await pageWriteOptions(root);
+    } catch (error) {
+      return ioFailure(error);
+    }
+    const outcome = await withWriteLock(root, { appVersion: deps.appVersion }, lockOptions, () =>
+      createWorkInsideLock(root, input, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 async function createWorkInsideLock(
@@ -605,14 +1000,23 @@ async function createWorkInsideLock(
   input: CreateWorkInput,
   deps: ImportDeps,
 ): Promise<ContentResult<CreatedId>> {
-  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227，data-model.md §11.3-5）：v1 项目下
-  // 创建一律拒写，path 用 project.json（新 id 此刻还没生成）。首个业务步骤，
-  // 先于内容读取（loadContentTolerant）、素材存在性 / cover 校验、ID 与时间生成、
-  // 目录创建、schema 校验、落盘与 `onFilesWritten`。
-  const gate = await contentWriteVersionGate(root, PROJECT_FILE_NAME);
-  if (gate !== null) {
-    return gate;
+  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227）：锁内读一次 project.json 并复用给地址分配（W-06）。
+  let projectDocument: Awaited<ReturnType<typeof readProjectDocument>>;
+  try {
+    projectDocument = await readProjectDocument(root);
+  } catch (error) {
+    return ioFailure(error);
   }
+  if (!projectDocument.ok || projectDocument.value.kind !== 'v2') {
+    return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
+  }
+  const project = projectDocument.value.value;
+
+  if (input.kind === 'series' && input.members.length === 0) {
+    return usageFailureOf('members', 'non-empty ULID[]', '[]');
+  }
+  const uniqueMembers = input.kind === 'series' ? [...new Set(input.members)] : [];
+
   let content: Awaited<ReturnType<typeof loadContentTolerant>>;
   try {
     content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
@@ -628,7 +1032,7 @@ async function createWorkInsideLock(
     input.kind === 'single'
       ? [input.assetId]
       : [
-          ...input.members,
+          ...uniqueMembers,
           ...(input.coverAssetId === null || input.coverAssetId === undefined
             ? []
             : [input.coverAssetId]),
@@ -639,11 +1043,20 @@ async function createWorkInsideLock(
       precondition: { reason: 'not-found', path: ASSETS_INDEX_REL },
     });
   }
+  // W-07 / CHK-05：单图作品跨全部在册作品（含 withdrawn: true）强制素材唯一。
+  if (input.kind === 'single') {
+    const existingSingle = content.value.works.find(
+      (work) => work.kind === 'single' && work.assetId === input.assetId,
+    );
+    if (existingSingle !== undefined) {
+      return singleAssetConflictFailure(existingSingle.id, ASSETS_INDEX_REL);
+    }
+  }
   if (
     input.kind === 'series' &&
     input.coverAssetId !== undefined &&
     input.coverAssetId !== null &&
-    !input.members.includes(input.coverAssetId)
+    !uniqueMembers.includes(input.coverAssetId)
   ) {
     return failureOf({
       errorKind: 'precondition',
@@ -663,16 +1076,17 @@ async function createWorkInsideLock(
       ? {
           ...base,
           kind: 'single' as const,
-          // 「素材文件名」= 导入时按文件名落进 Asset.title 的那份（原件已是内容寻址名，
-          // 原始文件名无处可查；I-03 的 20 字显示上限是检查器的事，不在 schema）。
-          title: assets.find((asset) => asset.id === input.assetId)?.title ?? '',
+          // W-20：自动派生的素材标题按 20 字素截断（对齐 V-02 / I-03），防止新建即触发 CHK-04 阻断。
+          title: truncateTitleGraphemes(
+            assets.find((asset) => asset.id === input.assetId)?.title ?? '',
+          ),
           assetId: input.assetId,
         }
       : {
           ...base,
           kind: 'series' as const,
           title: SERIES_UNTITLED_TITLE,
-          members: [...input.members],
+          members: uniqueMembers,
           coverAssetId: input.coverAssetId ?? null,
           sceneNotes: {},
         };
@@ -682,13 +1096,151 @@ async function createWorkInsideLock(
   if (!parsed.success) {
     return schemaFailure(relativePath, parsed.error);
   }
+
+  // W-06：同锁为新建作品在全部声明语言分配无冲突地址，并在 project.json 写失败时回滚新作品文件。
+  const nextAddresses = allocateWorkAddresses(project, [workId]);
+  if (nextAddresses === null) {
+    return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
+  }
+  const parsedProject = ProjectV2Schema.safeParse({ ...project, addresses: nextAddresses });
+  if (!parsedProject.success) {
+    return schemaFailure(PROJECT_FILE_NAME, parsedProject.error);
+  }
+
   try {
     await writeTextAtomic(workFile, writeFrontMatter(parsed.data, ''));
   } catch (error) {
     return ioFailure(error);
   }
-  deps.onFilesWritten([relativePath]);
+  try {
+    await writeProjectV2(root, parsedProject.data);
+  } catch (error) {
+    await unlinkWithRetry(workFile).catch(() => undefined);
+    return ioFailure(error);
+  }
+  deps.onFilesWritten([relativePath, PROJECT_FILE_NAME]);
+  deps.bumpRevision?.();
   return { ok: true, value: { id: workId } };
+}
+
+export interface UpdateWorkAddressInput {
+  readonly locale: string;
+  readonly address: string;
+}
+
+/**
+ * —— POST /api/content/work/:id/address：按语言改作品地址（W-06 / studio-http.md §3）——
+ *
+ * 锁内仅修改 `project.addresses[locale][workId]`，作品文件不动。校验：
+ * - 作品存在（not-found）；
+ * - `locale` 属于 `project.site.locales`（usage）；
+ * - 单段 slug（不得含 `/`）、符合 I-02（`checkAddressFormat` ≤60 字素）且首段非保留字（usage）；
+ * - 同语言下跨全部页面与作品唯一（I-01 → `precondition / duplicate-address`）。
+ */
+export async function updateWorkAddress(
+  root: string | null,
+  rawId: string,
+  input: UpdateWorkAddressInput,
+  deps: ImportDeps,
+): Promise<ContentResult<CreatedId>> {
+  if (root === null) {
+    return preconditionFailure('not-a-project');
+  }
+  if (!ID_PATTERN.test(rawId)) {
+    return idShapeFailure(rawId);
+  }
+  return runSerialized(deps, async () => {
+    let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
+    try {
+      lockOptions = await pageWriteOptions(root);
+    } catch (error) {
+      return ioFailure(error);
+    }
+    const outcome = await withWriteLock(root, { appVersion: deps.appVersion }, lockOptions, () =>
+      updateWorkAddressInsideLock(root, rawId, input, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
+}
+
+async function updateWorkAddressInsideLock(
+  root: string,
+  rawId: string,
+  input: UpdateWorkAddressInput,
+  deps: ImportDeps,
+): Promise<ContentResult<CreatedId>> {
+  const sourceRelative = `${WORKS_REL_PREFIX}/${rawId}.md`;
+  let projectDocument: Awaited<ReturnType<typeof readProjectDocument>>;
+  try {
+    projectDocument = await readProjectDocument(root);
+  } catch (error) {
+    return ioFailure(error);
+  }
+  if (!projectDocument.ok || projectDocument.value.kind !== 'v2') {
+    return preconditionFailure('invalid-state', sourceRelative);
+  }
+  const project = projectDocument.value.value;
+
+  const workFile = join(worksDirPath(root), `${rawId}.md`);
+  if (!existsSync(workFile)) {
+    return failureOf({
+      errorKind: 'precondition',
+      precondition: { reason: 'not-found', path: sourceRelative },
+    });
+  }
+
+  if (!project.site.locales.includes(input.locale)) {
+    return usageFailureOf(
+      'locale',
+      `site.locales 之一（${project.site.locales.join(' | ')}）`,
+      input.locale,
+    );
+  }
+  if (input.address.includes('/')) {
+    return usageFailureOf('address', '单段地址（不含 /）', input.address);
+  }
+  if (!checkAddressFormat(input.address)) {
+    return usageFailureOf(
+      'address',
+      'I-02 的地址格式（小写字母数字连字符分段、≤60 字素）',
+      input.address,
+    );
+  }
+  const firstSegment = (input.address.split('/')[0] ?? '').toLowerCase();
+  const reservedLower = RESERVED_ADDRESSES.map((word) => word.toLowerCase());
+  if (reservedLower.includes(firstSegment)) {
+    return usageFailureOf('address', '非保留字（RESERVED_ADDRESSES，ADR-0010）', input.address);
+  }
+
+  const table = project.addresses[input.locale] ?? {};
+  for (const [entityId, existing] of Object.entries(table)) {
+    if (entityId !== rawId && existing === input.address) {
+      return failureOf({
+        errorKind: 'precondition',
+        precondition: { reason: 'duplicate-address', path: PROJECT_FILE_NAME },
+      });
+    }
+  }
+
+  const addresses = {
+    ...project.addresses,
+    [input.locale]: { ...table, [rawId]: input.address },
+  };
+  const parsedProject = ProjectV2Schema.safeParse({ ...project, addresses });
+  if (!parsedProject.success) {
+    return schemaFailure(PROJECT_FILE_NAME, parsedProject.error);
+  }
+  try {
+    await writeProjectV2(root, parsedProject.data);
+  } catch (error) {
+    return ioFailure(error);
+  }
+  deps.onFilesWritten([PROJECT_FILE_NAME]);
+  deps.bumpRevision?.();
+  return { ok: true, value: { id: rawId } };
 }
 
 export interface AssignTopicInput {
@@ -703,106 +1255,180 @@ export async function assignTopic(
   deps: ImportDeps,
 ): Promise<ContentResult<{ workIds: string[] }>> {
   if (root === null) return preconditionFailure('not-a-project');
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    { waitSeconds: 0, purpose: 'block-project' },
-    async (): Promise<ContentResult<{ workIds: string[] }>> => {
-      try {
-        const document = await readProjectDocument(root);
-        if (!document.ok || document.value.kind !== 'v2')
-          return preconditionFailure('invalid-state');
+  if (!ID_PATTERN.test(input.collectionId)) return idShapeFailure(input.collectionId);
+  const uniqueIds = [...new Set(input.ids)];
+  if (uniqueIds.length === 0) return usageFailureOf('ids', 'non-empty ULID[]', '[]');
+  for (const id of uniqueIds) {
+    if (!ID_PATTERN.test(id)) return idShapeFailure(id);
+  }
+  return runSerialized(deps, async () => {
+    let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
+    try {
+      lockOptions = await pageWriteOptions(root);
+    } catch (error) {
+      return ioFailure(error);
+    }
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      lockOptions,
+      async (): Promise<ContentResult<{ workIds: string[] }>> => {
+        let document: Awaited<ReturnType<typeof readProjectDocument>>;
+        let content: Awaited<ReturnType<typeof loadContentTolerant>>;
+        try {
+          document = await readProjectDocument(root);
+          if (!document.ok || document.value.kind !== 'v2') {
+            return preconditionFailure('invalid-state');
+          }
+          content = await loadContentTolerant(root, {
+            skipPages: true,
+            includeAssetBytes: false,
+          });
+        } catch (error) {
+          return ioFailure(error);
+        }
         const project = document.value.value;
-        const content = await loadContentTolerant(root, {
-          skipPages: true,
-          includeAssetBytes: false,
-        });
-        if (content.issues.length > 0) return preconditionFailure('invalid-state');
+        const criticalIssue = content.issues.find(
+          (issue) =>
+            issue.sourceFile === COLLECTIONS_INDEX_REL ||
+            (input.mode !== 'works' && issue.sourceFile === ASSETS_INDEX_REL),
+        );
+        if (criticalIssue !== undefined) {
+          return failureOf({ errorKind: 'schema', issues: [criticalIssue] });
+        }
         const { assets, works, collections } = content.value;
         const collection = collections.find((entry) => entry.id === input.collectionId);
-        if (collection === undefined || collection.withdrawn)
+        if (collection === undefined || collection.withdrawn) {
           return failureOf({
             errorKind: 'precondition',
             precondition: { reason: 'not-found', path: COLLECTIONS_INDEX_REL },
           });
-        const ids = [...new Set(input.ids)];
-        if (ids.length === 0) return preconditionFailure('invalid-state');
+        }
         const images = new Map(
           assets
             .filter((asset) => asset.mime.startsWith('image/'))
             .map((asset) => [asset.id, asset]),
         );
         const active = works.filter((work) => !work.withdrawn);
-        if (input.mode === 'works' && ids.some((id) => !works.some((work) => work.id === id)))
+        // W-18：mode='works' 校验 active 而非全量 works，严格拒绝已撤下作品（studio-http.md:55）。
+        if (
+          input.mode === 'works' &&
+          uniqueIds.some((id) => !active.some((work) => work.id === id))
+        ) {
           return failureOf({
             errorKind: 'precondition',
             precondition: { reason: 'not-found', path: 'content/works' },
           });
-        if (input.mode !== 'works' && ids.some((id) => !images.has(id)))
+        }
+        if (input.mode !== 'works' && uniqueIds.some((id) => !images.has(id))) {
           return failureOf({
             errorKind: 'precondition',
             precondition: { reason: 'not-found', path: ASSETS_INDEX_REL },
           });
+        }
+
         const additions: Work[] = [];
-        const remember = (fields: object): string => {
+        let schemaErr: StudioFailure | null = null;
+        const remember = (fields: object): string | null => {
           const id = deps.newId();
-          additions.push(
-            WorkSchema.parse({
-              id,
-              text: {},
-              customFields: [],
-              createdAt: deps.now().toISOString(),
-              ...fields,
-            }),
-          );
+          const parsed = WorkSchema.safeParse({
+            id,
+            text: {},
+            customFields: [],
+            createdAt: deps.now().toISOString(),
+            ...fields,
+          });
+          if (!parsed.success) {
+            schemaErr = schemaFailure(`${WORKS_REL_PREFIX}/${id}.md`, parsed.error);
+            return null;
+          }
+          additions.push(parsed.data);
           return id;
         };
+
         let workIds: string[];
-        if (input.mode === 'works') workIds = ids;
-        else if (input.mode === 'series') {
+        if (input.mode === 'works') {
+          workIds = uniqueIds;
+        } else if (input.mode === 'series') {
           const existing = active.find(
             (work) =>
               work.kind === 'series' &&
-              work.members.length === ids.length &&
-              work.members.every((id, index) => id === ids[index]),
+              work.members.length === uniqueIds.length &&
+              work.members.every((id, index) => id === uniqueIds[index]),
           );
-          workIds = [
-            existing?.id ??
-              remember({
-                kind: 'series',
-                title: SERIES_UNTITLED_TITLE,
-                members: ids,
-                coverAssetId: null,
-                sceneNotes: {},
-              }),
-          ];
+          if (existing !== undefined) {
+            workIds = [existing.id];
+          } else {
+            const created = remember({
+              kind: 'series',
+              title: SERIES_UNTITLED_TITLE,
+              members: uniqueIds,
+              coverAssetId: null,
+              sceneNotes: {},
+            });
+            if (created === null) {
+              return schemaErr ?? preconditionFailure('invalid-state');
+            }
+            workIds = [created];
+          }
         } else {
-          workIds = ids.map(
-            (assetId) =>
-              active.find((work) => work.kind === 'single' && work.assetId === assetId)?.id ??
-              remember({ kind: 'single', assetId, title: images.get(assetId)?.title ?? '' }),
-          );
+          // W-07：跨全部在册单图作品检查唯一性——若资产已归属于已撤下单图，拒绝再建第二个单图！
+          workIds = [];
+          for (const assetId of uniqueIds) {
+            const activeSingle = active.find(
+              (work) => work.kind === 'single' && work.assetId === assetId,
+            );
+            if (activeSingle !== undefined) {
+              workIds.push(activeSingle.id);
+              continue;
+            }
+            const withdrawnSingle = works.find(
+              (work) => work.kind === 'single' && work.assetId === assetId && work.withdrawn,
+            );
+            if (withdrawnSingle !== undefined) {
+              return singleAssetConflictFailure(withdrawnSingle.id, ASSETS_INDEX_REL);
+            }
+            const created = remember({
+              kind: 'single',
+              assetId,
+              // W-20：截断自动派生的资产标题至 ≤20 字素。
+              title: truncateTitleGraphemes(images.get(assetId)?.title ?? ''),
+            });
+            if (created === null) {
+              return schemaErr ?? preconditionFailure('invalid-state');
+            }
+            workIds.push(created);
+          }
         }
 
-        const collectionOriginal = await readFile(collectionsFilePath(root), 'utf8');
-        const rawCollections = JSON.parse(collectionOriginal.replace(/^\uFEFF/u, '')) as Record<
-          string,
-          unknown
-        >[];
+        let collectionOriginal: string;
+        let rawCollections: Record<string, unknown>[];
+        try {
+          collectionOriginal = await readFile(collectionsFilePath(root), 'utf8');
+          const parsedCollections: unknown = JSON.parse(collectionOriginal.replace(/^\uFEFF/u, ''));
+          if (!Array.isArray(parsedCollections)) {
+            return schemaFailure(COLLECTIONS_INDEX_REL, {
+              issues: [{ code: 'schema.invalid', path: [] }],
+            });
+          }
+          rawCollections = parsedCollections as Record<string, unknown>[];
+        } catch (error) {
+          if (error instanceof SyntaxError) {
+            return schemaFailure(COLLECTIONS_INDEX_REL, {
+              issues: [{ code: 'schema.invalid', path: [] }],
+            });
+          }
+          return ioFailure(error);
+        }
+
         const memberIds = [...new Set([...collection.workIds, ...workIds])];
         const nextCollections = rawCollections.map((entry) =>
           entry['id'] === collection.id ? { ...entry, workIds: memberIds } : entry,
         );
-        for (const locale of project.site.locales) {
-          const addresses = (project.addresses[locale] ??= {});
-          const taken = new Set(Object.values(addresses));
-          for (const id of workIds) {
-            if (addresses[id] !== undefined) continue;
-            const address = nextFreeAddress(`work-${id.toLowerCase()}`, taken);
-            if (address === null) return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
-            addresses[id] = address;
-            taken.add(address);
-          }
+        // W-06：基名优先分配地址（`work-<id>` 空闲时优先，冲突才加 `-2`、`-3`……）。
+        const nextAddresses = allocateWorkAddresses(project, workIds);
+        if (nextAddresses === null) {
+          return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
         }
 
         const changes = [
@@ -815,7 +1441,7 @@ export async function assignTopic(
             path: join(root, PROJECT_FILE_NAME),
             next: canonicalJson({
               ...(document.value.rawDocument as Record<string, unknown>),
-              addresses: project.addresses,
+              addresses: nextAddresses,
             }),
             before: document.value.rawText,
           },
@@ -839,11 +1465,11 @@ export async function assignTopic(
           }
         } catch (error) {
           const recoveryErrors: unknown[] = [];
-          for (const change of written.reverse()) {
+          for (const change of [...written].reverse()) {
             try {
               if ((await readFile(change.path, 'utf8')) !== change.next)
                 throw new Error(change.path, { cause: error });
-              if (change.before === null) await unlink(change.path);
+              if (change.before === null) await unlinkWithRetry(change.path);
               else await writeTextAtomic(change.path, change.before);
             } catch (recoveryError) {
               recoveryErrors.push(recoveryError);
@@ -858,29 +1484,28 @@ export async function assignTopic(
           return ioFailure(error);
         }
         deps.onFilesWritten(written.map((change) => toPosix(relative(root, change.path))));
+        deps.bumpRevision?.();
         return { ok: true, value: { workIds } };
-      } catch (error) {
-        return ioFailure(error);
-      }
-    },
-  );
-  return outcome.ok ? outcome.value : failureOf(outcome.failure);
+      },
+    );
+    return outcome.ok ? outcome.value : failureOf(outcome.failure);
+  });
+}
+
+export interface DeleteContentHooks {
+  readonly onCommitted?: (commitId: string | null) => void;
 }
 
 /**
  * —— POST /api/content/work/:id/delete：移入回收区，不是销毁 ——
  *
- * 走 project-io 的 `moveWorkToTrash`（与 CLI 同一条写路径，ADR-0041 §2.3）：文件按
- * 原相对路径移入 `.trash/content/works/<id>.md`，从所属合集 `workIds` 移除并在返回值
- * 里记 `detached`，`project.addresses` 条目保留（ADR-0038 §2.4）。仍被页面 `fixed`
- * 引用时**拒绝删除**并回 `paths`（引用它的页面文件，studio-http.md §3）；页面引用
- * 作品只有这一条通道（模块 `source.mode === 'fixed'` 的 `workIds`，data-model.md §6.3）。
- * 锁语义不变：仍是一次删除一把 `.lock`，写路径自身不查锁。
+ * 走 project-io 的 `moveWorkToTrash`（与 CLI 同一条写路径，ADR-0041 §2.3）。
  */
 export async function deleteWork(
   root: string | null,
   rawId: string,
   deps: ImportDeps,
+  hooks?: DeleteContentHooks,
 ): Promise<ContentResult<DeletedEntityPayload> | BlockedDeleteFailure> {
   if (root === null) {
     return preconditionFailure('not-a-project');
@@ -888,17 +1513,19 @@ export async function deleteWork(
   if (!ID_PATTERN.test(rawId)) {
     return idShapeFailure(rawId);
   }
-  try {
-    const outcome = await withWriteLock(
-      root,
-      { appVersion: deps.appVersion },
-      await pageWriteOptions(root),
-      () => deleteWorkInsideLock(root, rawId, deps),
-    );
-    return outcome.ok ? outcome.value : failureOf(outcome.failure);
-  } catch (error) {
-    return ioFailure(error);
-  }
+  return runSerialized(deps, async () => {
+    try {
+      const outcome = await withWriteLock(
+        root,
+        { appVersion: deps.appVersion },
+        await pageWriteOptions(root),
+        () => deleteWorkInsideLock(root, rawId, deps, hooks),
+      );
+      return outcome.ok ? outcome.value : failureOf(outcome.failure);
+    } catch (error) {
+      return ioFailure(error);
+    }
+  });
 }
 
 /**
@@ -957,14 +1584,24 @@ async function deleteWorkInsideLock(
   root: string,
   rawId: string,
   deps: ImportDeps,
+  hooks?: DeleteContentHooks,
 ): Promise<ContentResult<DeletedEntityPayload> | BlockedDeleteFailure> {
-  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227，data-model.md §11.3-5）：v1 项目下
-  // 删除一律拒写，path 用目标作品相对路径。先于回收区写路径（业务 referenced /
-  // not-found 检查、.trash 目录与清单、.gitignore、collections.json 摘除）与
-  // `onFilesWritten`。
+  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227）：v1 项目下删除一律拒写，path 用目标作品相对路径。
   const gate = await contentWriteVersionGate(root, `${WORKS_REL_PREFIX}/${rawId}.md`);
   if (gate !== null) {
     return gate;
+  }
+  let snapshots: DeleteSnapshot[] = [];
+  if (existsSync(join(root, '.git'))) {
+    try {
+      snapshots = await Promise.all([
+        readDeleteSnapshot(join(root, GITIGNORE_FILE_NAME)),
+        readDeleteSnapshot(collectionsFilePath(root)),
+        readDeleteSnapshot(trashManifestPath(root)),
+      ]);
+    } catch (error) {
+      return ioFailure(error);
+    }
   }
   let outcome: TrashOutcome;
   try {
@@ -977,6 +1614,30 @@ async function deleteWorkInsideLock(
     return trashFailureToEnvelope(outcome);
   }
   deps.onFilesWritten(suppressPathsOf(outcome.record));
+  try {
+    const commitId = await commitContentDeleteHistory(
+      root,
+      outcome.record.changedPaths,
+      'work trash',
+      outcome.record.title.trim() === '' ? rawId : outcome.record.title.trim(),
+    );
+    hooks?.onCommitted?.(commitId);
+  } catch (error) {
+    if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
+      const rollbackErrors = await rollbackDeleteSnapshots(
+        root,
+        outcome.record.trashPath,
+        outcome.record.originalPath,
+        snapshots,
+      );
+      if (rollbackErrors.length > 0) {
+        return ioFailure(
+          new Error(`${describe(error)} (rollback errors: ${rollbackErrors.join('; ')})`),
+        );
+      }
+    }
+    return ioFailure(error);
+  }
   return { ok: true, value: trashedValue(outcome.record) };
 }
 
@@ -999,19 +1660,21 @@ export async function createCollection(
   if (root === null) {
     return preconditionFailure('not-a-project');
   }
-  let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
-  try {
-    lockOptions = await pageWriteOptions(root);
-  } catch (error) {
-    return ioFailure(error);
-  }
-  const outcome = await withWriteLock(root, { appVersion: deps.appVersion }, lockOptions, () =>
-    createCollectionInsideLock(root, input, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
+    try {
+      lockOptions = await pageWriteOptions(root);
+    } catch (error) {
+      return ioFailure(error);
+    }
+    const outcome = await withWriteLock(root, { appVersion: deps.appVersion }, lockOptions, () =>
+      createCollectionInsideLock(root, input, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 async function createCollectionInsideLock(
@@ -1019,12 +1682,16 @@ async function createCollectionInsideLock(
   input: CreateCollectionInput,
   deps: ImportDeps,
 ): Promise<ContentResult<CreatedId>> {
-  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227，data-model.md §11.3-5）：v1 项目下
-  // 创建一律拒写，path 用合集索引相对路径。首个业务步骤，先于父合集存在性
-  // 校验、order 计算、ID 与时间生成、schema 校验、整表写回与 `onFilesWritten`。
+  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227）：v1 项目下创建一律拒写，path 用合集索引相对路径。
   const gate = await contentWriteVersionGate(root, COLLECTIONS_INDEX_REL);
   if (gate !== null) {
     return gate;
+  }
+  // W-20：合集名称 trim 后必须为 1–20 个字素（I-03）。
+  const trimmedName = input.name.trim();
+  const nameLength = graphemeCount(trimmedName);
+  if (nameLength === 0 || nameLength > TITLE_MAX_GRAPHEMES) {
+    return usageFailureOf('name', 'trim 后 1–20 个字素（I-03）', `${nameLength} 个字素`);
   }
   let content: Awaited<ReturnType<typeof loadContentTolerant>>;
   try {
@@ -1040,11 +1707,21 @@ async function createCollectionInsideLock(
   }
   const collections = [...content.value.collections];
   const parentId = input.parentId ?? null;
-  if (parentId !== null && !collections.some((collection) => collection.id === parentId)) {
-    return failureOf({
-      errorKind: 'precondition',
-      precondition: { reason: 'not-found', path: COLLECTIONS_INDEX_REL },
-    });
+  if (parentId !== null) {
+    const parent = collections.find((collection) => collection.id === parentId);
+    if (parent === undefined) {
+      return failureOf({
+        errorKind: 'precondition',
+        precondition: { reason: 'not-found', path: COLLECTIONS_INDEX_REL },
+      });
+    }
+    // W-18：禁止在已撤下的父合集下创建子合集。
+    if (parent.withdrawn) {
+      return failureOf({
+        errorKind: 'precondition',
+        precondition: { reason: 'invalid-parent', path: COLLECTIONS_INDEX_REL },
+      });
+    }
   }
   const siblingOrders = collections
     .filter((collection) => collection.parentId === parentId)
@@ -1055,7 +1732,7 @@ async function createCollectionInsideLock(
   const parsed = CollectionSchema.safeParse({
     id: collectionId,
     parentId,
-    name: input.name,
+    name: trimmedName,
     order,
     workIds: [],
   });
@@ -1070,23 +1747,18 @@ async function createCollectionInsideLock(
     return ioFailure(error);
   }
   deps.onFilesWritten([toPosix(relative(root, file))]);
+  deps.bumpRevision?.();
   return { ok: true, value: { id: collectionId } };
 }
 
 /**
  * —— POST /api/content/collection/:id/delete：移入回收区 ——
- *
- * 走 project-io 的 `moveCollectionToTrash`（ADR-0041 §2.3）：条目从 `collections.json`
- * 移除、单实体快照落 `.trash/content/collections/<id>.json`（原条目含 order 等全部
- * 字段原样保留），成员作品原地保留并在返回值里记 `detached`（脱管清单，D-131 不级联）。
- * 有子合集**或仍被页面 `follow` 引用**时拒绝删除（ADR-0037 §2.3 ⑥）：前者回 `children`、
- * 后者回 `paths`（引用它的页面文件）——follow 拦截是接回收区写路径带来的收紧，此前
- * 硬删不查页面引用。锁语义不变。
  */
 export async function deleteCollection(
   root: string | null,
   rawId: string,
   deps: ImportDeps,
+  hooks?: DeleteContentHooks,
 ): Promise<ContentResult<DeletedEntityPayload> | BlockedDeleteFailure> {
   if (root === null) {
     return preconditionFailure('not-a-project');
@@ -1094,31 +1766,43 @@ export async function deleteCollection(
   if (!ID_PATTERN.test(rawId)) {
     return idShapeFailure(rawId);
   }
-  try {
-    const outcome = await withWriteLock(
-      root,
-      { appVersion: deps.appVersion },
-      await pageWriteOptions(root),
-      () => deleteCollectionInsideLock(root, rawId, deps),
-    );
-    return outcome.ok ? outcome.value : failureOf(outcome.failure);
-  } catch (error) {
-    return ioFailure(error);
-  }
+  return runSerialized(deps, async () => {
+    try {
+      const outcome = await withWriteLock(
+        root,
+        { appVersion: deps.appVersion },
+        await pageWriteOptions(root),
+        () => deleteCollectionInsideLock(root, rawId, deps, hooks),
+      );
+      return outcome.ok ? outcome.value : failureOf(outcome.failure);
+    } catch (error) {
+      return ioFailure(error);
+    }
+  });
 }
 
 async function deleteCollectionInsideLock(
   root: string,
   rawId: string,
   deps: ImportDeps,
+  hooks?: DeleteContentHooks,
 ): Promise<ContentResult<DeletedEntityPayload> | BlockedDeleteFailure> {
-  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227，data-model.md §11.3-5）：v1 项目下
-  // 删除一律拒写，path 用合集索引相对路径。先于回收区写路径（业务 has-children /
-  // referenced / not-found 检查、.trash 目录与清单、.gitignore、整表写回）与
-  // `onFilesWritten`。
+  // 版本门（W16 S7 P3 G01，ADR-0078 / D-227）：v1 项目下删除一律拒写，path 用合集索引相对路径。
   const gate = await contentWriteVersionGate(root, COLLECTIONS_INDEX_REL);
   if (gate !== null) {
     return gate;
+  }
+  let snapshots: DeleteSnapshot[] = [];
+  if (existsSync(join(root, '.git'))) {
+    try {
+      snapshots = await Promise.all([
+        readDeleteSnapshot(join(root, GITIGNORE_FILE_NAME)),
+        readDeleteSnapshot(collectionsFilePath(root)),
+        readDeleteSnapshot(trashManifestPath(root)),
+      ]);
+    } catch (error) {
+      return ioFailure(error);
+    }
   }
   let outcome: TrashOutcome;
   try {
@@ -1131,6 +1815,30 @@ async function deleteCollectionInsideLock(
     return trashFailureToEnvelope(outcome);
   }
   deps.onFilesWritten(suppressPathsOf(outcome.record));
+  try {
+    const commitId = await commitContentDeleteHistory(
+      root,
+      outcome.record.changedPaths,
+      'collection trash',
+      outcome.record.title.trim() === '' ? rawId : outcome.record.title.trim(),
+    );
+    hooks?.onCommitted?.(commitId);
+  } catch (error) {
+    if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
+      const rollbackErrors = await rollbackDeleteSnapshots(
+        root,
+        outcome.record.trashPath,
+        null,
+        snapshots,
+      );
+      if (rollbackErrors.length > 0) {
+        return ioFailure(
+          new Error(`${describe(error)} (rollback errors: ${rollbackErrors.join('; ')})`),
+        );
+      }
+    }
+    return ioFailure(error);
+  }
   return { ok: true, value: trashedValue(outcome.record) };
 }
 
@@ -1159,16 +1867,18 @@ export async function createPage(
   if (root === null) {
     return preconditionFailure('not-a-project');
   }
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    await pageWriteOptions(root),
-    () => createPageInsideLock(root, input, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      await pageWriteOptions(root),
+      () => createPageInsideLock(root, input, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 async function createPageInsideLock(
@@ -1345,16 +2055,18 @@ export async function duplicatePage(
   if (!ID_PATTERN.test(rawId)) {
     return idShapeFailure(rawId);
   }
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    await pageWriteOptions(root),
-    () => duplicatePageInsideLock(root, rawId, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      await pageWriteOptions(root),
+      () => duplicatePageInsideLock(root, rawId, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 async function duplicatePageInsideLock(
@@ -1594,11 +2306,13 @@ async function duplicateV2PageInsideLock(
 }
 
 /**
- * 地址自增候选（ADR-0056 §2.2-2）：`base` 最后一段追加 `-2`、`-3`……直到该语言
- * 不冲突。候选超 I-02 的 60 字素返回 `null`——继续加序号只会更长，调用方拒绝且
- * 不静默截断用户选的地址。
+ * 地址候选（ADR-0056 §2.2-2 / W-06）：优先尝试 `base` 本身，若已被占用则在最后一段
+ * 依次追加 `-2`、`-3`……直到该语言不冲突；候选超 I-02 的 60 字素返回 `null`。
  */
 function nextFreeAddress(base: string, taken: ReadonlySet<string>): string | null {
+  if (checkAddressFormat(base) && !taken.has(base)) {
+    return base;
+  }
   for (let suffix = 2; ; suffix += 1) {
     const candidate = `${base}-${suffix}`;
     if (!checkAddressFormat(candidate)) {
@@ -1692,16 +2406,18 @@ export async function updatePageStructure(
   if (!ID_PATTERN.test(rawId)) {
     return idShapeFailure(rawId);
   }
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    await pageWriteOptions(root),
-    () => updatePageStructureInsideLock(root, rawId, input, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      await pageWriteOptions(root),
+      () => updatePageStructureInsideLock(root, rawId, input, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 async function updatePageStructureInsideLock(
@@ -1941,16 +2657,18 @@ export async function updatePageAddress(
   if (!ID_PATTERN.test(rawId)) {
     return idShapeFailure(rawId);
   }
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    await pageWriteOptions(root),
-    () => updatePageAddressInsideLock(root, rawId, input, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      await pageWriteOptions(root),
+      () => updatePageAddressInsideLock(root, rawId, input, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 async function updatePageAddressInsideLock(
@@ -2101,16 +2819,18 @@ export async function deletePage(
   if (!ID_PATTERN.test(rawId)) {
     return idShapeFailure(rawId);
   }
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    await pageWriteOptions(root),
-    () => deletePageInsideLock(root, rawId, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      await pageWriteOptions(root),
+      () => deletePageInsideLock(root, rawId, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 async function deletePageInsideLock(
@@ -2248,16 +2968,18 @@ export async function setHomePage(
   if (!ID_PATTERN.test(rawId)) {
     return idShapeFailure(rawId);
   }
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    await pageWriteOptions(root),
-    () => setHomePageInsideLock(root, rawId, deps),
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      await pageWriteOptions(root),
+      () => setHomePageInsideLock(root, rawId, deps),
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 /** `Page` / `PageV2` 的形状判别：v2 页面带 `layout`（v1 是 `modules`）。 */
@@ -2731,115 +3453,118 @@ export async function batchUpdateAssets(
     return usageFailureOf('patch', 'rating | pickFlag | locationName | text', 'empty');
   }
 
-  let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
-  try {
-    lockOptions = await pageWriteOptions(root);
-  } catch (error) {
-    return ioFailure(error);
-  }
+  return runSerialized(deps, async () => {
+    let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
+    try {
+      lockOptions = await pageWriteOptions(root);
+    } catch (error) {
+      return ioFailure(error);
+    }
 
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    lockOptions,
-    async (): Promise<ContentResult<BatchUpdateAssetsPayload>> => {
-      const gate = await contentWriteVersionGate(root, ASSETS_INDEX_REL);
-      if (gate !== null) {
-        return gate;
-      }
-      const indexFile = join(root, ASSETS_INDEX_REL);
-      let rawList: unknown[];
-      try {
-        const parsedJson: unknown = JSON.parse(
-          (await readFile(indexFile, 'utf8')).replace(/^\uFEFF/u, ''),
-        );
-        if (!Array.isArray(parsedJson)) {
-          return schemaFailure(ASSETS_INDEX_REL, {
-            issues: [{ code: 'schema.invalid', path: [] }],
-          });
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      lockOptions,
+      async (): Promise<ContentResult<BatchUpdateAssetsPayload>> => {
+        const gate = await contentWriteVersionGate(root, ASSETS_INDEX_REL);
+        if (gate !== null) {
+          return gate;
         }
-        rawList = parsedJson;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          return preconditionFailure('invalid-state', ASSETS_INDEX_REL);
+        const indexFile = join(root, ASSETS_INDEX_REL);
+        let rawList: unknown[];
+        try {
+          const parsedJson: unknown = JSON.parse(
+            (await readFile(indexFile, 'utf8')).replace(/^\uFEFF/u, ''),
+          );
+          if (!Array.isArray(parsedJson)) {
+            return schemaFailure(ASSETS_INDEX_REL, {
+              issues: [{ code: 'schema.invalid', path: [] }],
+            });
+          }
+          rawList = parsedJson;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            return preconditionFailure('invalid-state', ASSETS_INDEX_REL);
+          }
+          if (error instanceof SyntaxError) {
+            return schemaFailure(ASSETS_INDEX_REL, {
+              issues: [{ code: 'schema.invalid', path: [] }],
+            });
+          }
+          return ioFailure(error);
         }
-        if (error instanceof SyntaxError) {
-          return schemaFailure(ASSETS_INDEX_REL, {
-            issues: [{ code: 'schema.invalid', path: [] }],
-          });
-        }
-        return ioFailure(error);
-      }
 
-      const idIndexMap = new Map<string, number>();
-      rawList.forEach((entry, idx) => {
-        if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
-          const entryId = (entry as Record<string, unknown>)['id'];
-          if (typeof entryId === 'string') {
-            idIndexMap.set(entryId, idx);
+        const idIndexMap = new Map<string, number>();
+        rawList.forEach((entry, idx) => {
+          if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+            const entryId = (entry as Record<string, unknown>)['id'];
+            if (typeof entryId === 'string') {
+              idIndexMap.set(entryId, idx);
+            }
+          }
+        });
+
+        for (const id of uniqueIds) {
+          if (!idIndexMap.has(id)) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'not-found', path: ASSETS_INDEX_REL },
+            });
           }
         }
-      });
 
-      for (const id of uniqueIds) {
-        if (!idIndexMap.has(id)) {
-          return failureOf({
-            errorKind: 'precondition',
-            precondition: { reason: 'not-found', path: ASSETS_INDEX_REL },
-          });
-        }
-      }
-
-      const nextList: Asset[] = [];
-      for (let i = 0; i < rawList.length; i += 1) {
-        const parsedEntry = AssetSchema.safeParse(rawList[i]);
-        if (!parsedEntry.success) {
-          return schemaFailure(ASSETS_INDEX_REL, parsedEntry.error);
-        }
-        nextList.push(parsedEntry.data);
-      }
-
-      for (const id of uniqueIds) {
-        const idx = idIndexMap.get(id)!;
-        const current = nextList[idx]!;
-        const updated: Record<string, unknown> = { ...current };
-        if (input.rating !== undefined) {
-          updated['rating'] = input.rating;
-        }
-        if (input.pickFlag !== undefined) {
-          updated['pickFlag'] = input.pickFlag;
-        }
-        if (input.locationName !== undefined) {
-          const mergedLoc = mergeLocalizedPatch(current.locationName, input.locationName, true);
-          if (Object.keys(mergedLoc).length === 0) {
-            delete updated['locationName'];
-          } else {
-            updated['locationName'] = mergedLoc;
+        const nextList: Asset[] = [];
+        for (let i = 0; i < rawList.length; i += 1) {
+          const parsedEntry = AssetSchema.safeParse(rawList[i]);
+          if (!parsedEntry.success) {
+            return schemaFailure(ASSETS_INDEX_REL, parsedEntry.error);
           }
+          nextList.push(parsedEntry.data);
         }
-        if (input.text !== undefined) {
-          updated['text'] = mergeLocalizedPatch(current.text, input.text, false);
-        }
-        const validated = AssetSchema.safeParse(updated);
-        if (!validated.success) {
-          return schemaFailure(ASSETS_INDEX_REL, validated.error);
-        }
-        nextList[idx] = validated.data;
-      }
 
-      try {
-        await writeAssetsIndex(root, nextList);
-      } catch (error) {
-        return ioFailure(error);
-      }
-      deps.onFilesWritten([ASSETS_INDEX_REL]);
-      return { ok: true, value: { updatedIds: uniqueIds } };
-    },
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+        for (const id of uniqueIds) {
+          const idx = idIndexMap.get(id)!;
+          const current = nextList[idx]!;
+          const updated: Record<string, unknown> = { ...current };
+          if (input.rating !== undefined) {
+            updated['rating'] = input.rating;
+          }
+          if (input.pickFlag !== undefined) {
+            updated['pickFlag'] = input.pickFlag;
+          }
+          if (input.locationName !== undefined) {
+            const mergedLoc = mergeLocalizedPatch(current.locationName, input.locationName, true);
+            if (Object.keys(mergedLoc).length === 0) {
+              delete updated['locationName'];
+            } else {
+              updated['locationName'] = mergedLoc;
+            }
+          }
+          if (input.text !== undefined) {
+            updated['text'] = mergeLocalizedPatch(current.text, input.text, false);
+          }
+          const validated = AssetSchema.safeParse(updated);
+          if (!validated.success) {
+            return schemaFailure(ASSETS_INDEX_REL, validated.error);
+          }
+          nextList[idx] = validated.data;
+        }
+
+        try {
+          await writeAssetsIndex(root, nextList);
+        } catch (error) {
+          return ioFailure(error);
+        }
+        deps.onFilesWritten([ASSETS_INDEX_REL]);
+        deps.bumpRevision?.();
+        return { ok: true, value: { updatedIds: uniqueIds } };
+      },
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 export type BatchCreateWorksInput =
@@ -2874,64 +3599,116 @@ export async function batchCreateWorks(
       return idShapeFailure(id);
     }
   }
-
-  let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
-  try {
-    lockOptions = await pageWriteOptions(root);
-  } catch (error) {
-    return ioFailure(error);
+  // W-20：批量建组照若显式传入 title，必须 trim 后为 1–20 个字素（I-03）。
+  if (input.mode === 'series' && input.title !== undefined) {
+    const trimmedTitle = input.title.trim();
+    const titleLen = graphemeCount(trimmedTitle);
+    if (titleLen === 0 || titleLen > TITLE_MAX_GRAPHEMES) {
+      return usageFailureOf('title', 'trim 后 1–20 个字素（I-03）', `${titleLen} 个字素`);
+    }
   }
 
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    lockOptions,
-    async (): Promise<ContentResult<BatchCreateWorksPayload>> => {
-      const gate = await contentWriteVersionGate(root, PROJECT_FILE_NAME);
-      if (gate !== null) {
-        return gate;
-      }
-      let content: Awaited<ReturnType<typeof loadContentTolerant>>;
-      try {
-        content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
-      } catch (error) {
-        return ioFailure(error);
-      }
-      const assetMap = new Map(content.value.assets.map((asset) => [asset.id, asset]));
-      if (uniqueAssetIds.some((id) => !assetMap.has(id))) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'not-found', path: ASSETS_INDEX_REL },
-        });
-      }
+  return runSerialized(deps, async () => {
+    let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
+    try {
+      lockOptions = await pageWriteOptions(root);
+    } catch (error) {
+      return ioFailure(error);
+    }
 
-      const activeSingleAssetIds = new Set(
-        content.value.works.flatMap((work) =>
-          work.kind === 'single' && !work.withdrawn ? [work.assetId] : [],
-        ),
-      );
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      lockOptions,
+      async (): Promise<ContentResult<BatchCreateWorksPayload>> => {
+        let projectDocument: Awaited<ReturnType<typeof readProjectDocument>>;
+        try {
+          projectDocument = await readProjectDocument(root);
+        } catch (error) {
+          return ioFailure(error);
+        }
+        if (!projectDocument.ok || projectDocument.value.kind !== 'v2') {
+          return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
+        }
+        const project = projectDocument.value.value;
 
-      const newWorks: {
-        readonly path: string;
-        readonly rel: string;
-        readonly content: string;
-        readonly id: string;
-      }[] = [];
-      const skippedAssetIds: string[] = [];
+        let content: Awaited<ReturnType<typeof loadContentTolerant>>;
+        try {
+          content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
+        } catch (error) {
+          return ioFailure(error);
+        }
+        const assetMap = new Map(content.value.assets.map((asset) => [asset.id, asset]));
+        if (uniqueAssetIds.some((id) => !assetMap.has(id))) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'not-found', path: ASSETS_INDEX_REL },
+          });
+        }
 
-      if (input.mode === 'single') {
-        for (const assetId of uniqueAssetIds) {
-          if (activeSingleAssetIds.has(assetId)) {
-            skippedAssetIds.push(assetId);
-            continue;
+        // W-07：跨全部在册单图作品（含 withdrawn: true）跳过已占用资产，避免产生 CHK-05 冲突。
+        const ownedSingleAssetIds = new Set(
+          content.value.works.flatMap((work) => (work.kind === 'single' ? [work.assetId] : [])),
+        );
+
+        const newWorks: {
+          readonly path: string;
+          readonly rel: string;
+          readonly content: string;
+          readonly id: string;
+        }[] = [];
+        const skippedAssetIds: string[] = [];
+
+        if (input.mode === 'single') {
+          for (const assetId of uniqueAssetIds) {
+            if (ownedSingleAssetIds.has(assetId)) {
+              skippedAssetIds.push(assetId);
+              continue;
+            }
+            const workId = deps.newId();
+            const asset = assetMap.get(assetId)!;
+            const parsed = WorkSchema.safeParse({
+              id: workId,
+              kind: 'single',
+              // W-20：自动派生标题按 20 字素截断。
+              title: truncateTitleGraphemes(asset.title),
+              assetId,
+              text: {},
+              customFields: [],
+              createdAt: deps.now().toISOString(),
+            });
+            if (!parsed.success) {
+              return schemaFailure(`${WORKS_REL_PREFIX}/${workId}.md`, parsed.error);
+            }
+            const workFile = join(worksDirPath(root), `${workId}.md`);
+            newWorks.push({
+              id: workId,
+              path: workFile,
+              rel: toPosix(relative(root, workFile)),
+              content: writeFrontMatter(parsed.data, ''),
+            });
+          }
+        } else {
+          if (
+            input.coverAssetId !== undefined &&
+            input.coverAssetId !== null &&
+            !uniqueAssetIds.includes(input.coverAssetId)
+          ) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'cover-not-in-members' },
+            });
           }
           const workId = deps.newId();
-          const asset = assetMap.get(assetId)!;
+          const seriesTitle =
+            input.title !== undefined ? input.title.trim() : SERIES_UNTITLED_TITLE;
           const parsed = WorkSchema.safeParse({
             id: workId,
-            kind: 'single',
-            title: asset.title,
-            assetId,
+            kind: 'series',
+            title: seriesTitle,
+            members: uniqueAssetIds,
+            coverAssetId: input.coverAssetId ?? null,
+            sceneNotes: {},
             text: {},
             customFields: [],
             createdAt: deps.now().toISOString(),
@@ -2947,66 +3724,67 @@ export async function batchCreateWorks(
             content: writeFrontMatter(parsed.data, ''),
           });
         }
-      } else {
-        if (
-          input.coverAssetId !== undefined &&
-          input.coverAssetId !== null &&
-          !uniqueAssetIds.includes(input.coverAssetId)
-        ) {
-          return failureOf({
-            errorKind: 'precondition',
-            precondition: { reason: 'cover-not-in-members' },
-          });
-        }
-        const workId = deps.newId();
-        const trimmedTitle = input.title?.trim() ?? '';
-        const parsed = WorkSchema.safeParse({
-          id: workId,
-          kind: 'series',
-          title: trimmedTitle.length > 0 ? trimmedTitle : SERIES_UNTITLED_TITLE,
-          members: uniqueAssetIds,
-          coverAssetId: input.coverAssetId ?? null,
-          sceneNotes: {},
-          text: {},
-          customFields: [],
-          createdAt: deps.now().toISOString(),
-        });
-        if (!parsed.success) {
-          return schemaFailure(`${WORKS_REL_PREFIX}/${workId}.md`, parsed.error);
-        }
-        const workFile = join(worksDirPath(root), `${workId}.md`);
-        newWorks.push({
-          id: workId,
-          path: workFile,
-          rel: toPosix(relative(root, workFile)),
-          content: writeFrontMatter(parsed.data, ''),
-        });
-      }
 
-      if (newWorks.length > 0) {
-        try {
-          for (const item of newWorks) {
-            await writeTextAtomic(item.path, item.content);
+        if (newWorks.length > 0) {
+          // W-06：同锁为本批新建作品跨全部语言分配无冲突地址。
+          const nextAddresses = allocateWorkAddresses(
+            project,
+            newWorks.map((item) => item.id),
+          );
+          if (nextAddresses === null) {
+            return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
           }
-        } catch (error) {
-          return ioFailure(error);
-        }
-        deps.onFilesWritten(newWorks.map((item) => item.rel));
-      }
+          const parsedProject = ProjectV2Schema.safeParse({ ...project, addresses: nextAddresses });
+          if (!parsedProject.success) {
+            return schemaFailure(PROJECT_FILE_NAME, parsedProject.error);
+          }
 
-      return {
-        ok: true,
-        value: {
-          createdIds: newWorks.map((item) => item.id),
-          skippedAssetIds,
-        },
-      };
-    },
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+          // W-48：任一作品或 project.json 写失败时逆序用 unlinkWithRetry 回滚全部已落盘新作品文件。
+          const writtenPaths: string[] = [];
+          try {
+            for (const item of newWorks) {
+              await writeTextAtomic(item.path, item.content);
+              writtenPaths.push(item.path);
+            }
+            await writeProjectV2(root, parsedProject.data);
+          } catch (error) {
+            const recoveryErrors: unknown[] = [];
+            for (const path of [...writtenPaths].reverse()) {
+              try {
+                await unlinkWithRetry(path);
+              } catch (rollbackError) {
+                if ((rollbackError as NodeJS.ErrnoException).code !== 'ENOENT') {
+                  recoveryErrors.push(rollbackError);
+                }
+              }
+            }
+            if (recoveryErrors.length > 0) {
+              return ioFailure(
+                new Error('批量创建失败，部分作品文件回滚未完成', {
+                  cause: new AggregateError([error, ...recoveryErrors]),
+                }),
+              );
+            }
+            return ioFailure(error);
+          }
+          deps.onFilesWritten([...newWorks.map((item) => item.rel), PROJECT_FILE_NAME]);
+          deps.bumpRevision?.();
+        }
+
+        return {
+          ok: true,
+          value: {
+            createdIds: newWorks.map((item) => item.id),
+            skippedAssetIds,
+          },
+        };
+      },
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 export interface RemoveFromCollectionInput {
@@ -3036,150 +3814,164 @@ export async function removeWorksFromCollection(
   if (uniqueWorkIds.length === 0) {
     return usageFailureOf('workIds', 'non-empty ULID[]', '[]');
   }
-
-  let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
-  try {
-    lockOptions = await pageWriteOptions(root);
-  } catch (error) {
-    return ioFailure(error);
+  // W-52：校验每个 workId 均为合法 ULID。
+  for (const workId of uniqueWorkIds) {
+    if (!ID_PATTERN.test(workId)) {
+      return idShapeFailure(workId);
+    }
   }
 
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    lockOptions,
-    async (): Promise<ContentResult<RemoveFromCollectionPayload>> => {
-      const gate = await contentWriteVersionGate(root, COLLECTIONS_INDEX_REL);
-      if (gate !== null) {
-        return gate;
-      }
-      let rawText: string;
-      let rawList: unknown[];
-      try {
-        rawText = await readFile(collectionsFilePath(root), 'utf8');
-        const parsedJson: unknown = JSON.parse(rawText.replace(/^\uFEFF/u, ''));
-        if (!Array.isArray(parsedJson)) {
-          return schemaFailure(COLLECTIONS_INDEX_REL, {
-            issues: [{ code: 'schema.invalid', path: [] }],
-          });
-        }
-        rawList = parsedJson;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          return preconditionFailure('invalid-state', COLLECTIONS_INDEX_REL);
-        }
-        if (error instanceof SyntaxError) {
-          return schemaFailure(COLLECTIONS_INDEX_REL, {
-            issues: [{ code: 'schema.invalid', path: [] }],
-          });
-        }
-        return ioFailure(error);
-      }
+  return runSerialized(deps, async () => {
+    let lockOptions: { waitSeconds: number; purpose?: 'block-project' };
+    try {
+      lockOptions = await pageWriteOptions(root);
+    } catch (error) {
+      return ioFailure(error);
+    }
 
-      const targetIdx = rawList.findIndex(
-        (entry) =>
-          typeof entry === 'object' &&
-          entry !== null &&
-          !Array.isArray(entry) &&
-          (entry as Record<string, unknown>)['id'] === input.collectionId,
-      );
-      if (targetIdx < 0) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'not-found', path: COLLECTIONS_INDEX_REL },
-        });
-      }
-      const targetParsed = CollectionSchema.safeParse(rawList[targetIdx]);
-      if (!targetParsed.success) {
-        return schemaFailure(COLLECTIONS_INDEX_REL, targetParsed.error);
-      }
-      if (targetParsed.data.withdrawn) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'not-found', path: COLLECTIONS_INDEX_REL },
-        });
-      }
-
-      const removeSet = new Set(uniqueWorkIds);
-      const removedIds = targetParsed.data.workIds.filter((id) => removeSet.has(id));
-      const nextWorkIds = targetParsed.data.workIds.filter((id) => !removeSet.has(id));
-      const nextCollection = CollectionSchema.safeParse({
-        ...targetParsed.data,
-        workIds: nextWorkIds,
-      });
-      if (!nextCollection.success) {
-        return schemaFailure(COLLECTIONS_INDEX_REL, nextCollection.error);
-      }
-
-      if (removedIds.length > 0) {
-        const nextList = rawList.map((entry, idx) =>
-          idx === targetIdx ? nextCollection.data : entry,
-        );
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      lockOptions,
+      async (): Promise<ContentResult<RemoveFromCollectionPayload>> => {
+        const gate = await contentWriteVersionGate(root, COLLECTIONS_INDEX_REL);
+        if (gate !== null) {
+          return gate;
+        }
+        let rawText: string;
+        let rawList: unknown[];
         try {
-          await writeTextAtomic(collectionsFilePath(root), canonicalJson(nextList));
+          rawText = await readFile(collectionsFilePath(root), 'utf8');
+          const parsedJson: unknown = JSON.parse(rawText.replace(/^\uFEFF/u, ''));
+          if (!Array.isArray(parsedJson)) {
+            return schemaFailure(COLLECTIONS_INDEX_REL, {
+              issues: [{ code: 'schema.invalid', path: [] }],
+            });
+          }
+          rawList = parsedJson;
         } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            return preconditionFailure('invalid-state', COLLECTIONS_INDEX_REL);
+          }
+          if (error instanceof SyntaxError) {
+            return schemaFailure(COLLECTIONS_INDEX_REL, {
+              issues: [{ code: 'schema.invalid', path: [] }],
+            });
+          }
           return ioFailure(error);
         }
-        deps.onFilesWritten([COLLECTIONS_INDEX_REL]);
-      }
 
-      return {
-        ok: true,
-        value: {
-          collectionId: input.collectionId,
-          removedIds,
-          memberCount: nextWorkIds.length,
-        },
-      };
-    },
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+        const targetIdx = rawList.findIndex(
+          (entry) =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            !Array.isArray(entry) &&
+            (entry as Record<string, unknown>)['id'] === input.collectionId,
+        );
+        if (targetIdx < 0) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'not-found', path: COLLECTIONS_INDEX_REL },
+          });
+        }
+        const targetParsed = CollectionSchema.safeParse(rawList[targetIdx]);
+        if (!targetParsed.success) {
+          return schemaFailure(COLLECTIONS_INDEX_REL, targetParsed.error);
+        }
+        if (targetParsed.data.withdrawn) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'not-found', path: COLLECTIONS_INDEX_REL },
+          });
+        }
+
+        const removeSet = new Set(uniqueWorkIds);
+        const removedIds = targetParsed.data.workIds.filter((id) => removeSet.has(id));
+        const nextWorkIds = targetParsed.data.workIds.filter((id) => !removeSet.has(id));
+        const nextCollection = CollectionSchema.safeParse({
+          ...targetParsed.data,
+          workIds: nextWorkIds,
+        });
+        if (!nextCollection.success) {
+          return schemaFailure(COLLECTIONS_INDEX_REL, nextCollection.error);
+        }
+
+        if (removedIds.length > 0) {
+          const nextList = rawList.map((entry, idx) =>
+            idx === targetIdx ? nextCollection.data : entry,
+          );
+          try {
+            await writeTextAtomic(collectionsFilePath(root), canonicalJson(nextList));
+          } catch (error) {
+            return ioFailure(error);
+          }
+          deps.onFilesWritten([COLLECTIONS_INDEX_REL]);
+          deps.bumpRevision?.();
+        }
+
+        return {
+          ok: true,
+          value: {
+            collectionId: input.collectionId,
+            removedIds,
+            memberCount: nextWorkIds.length,
+          },
+        };
+      },
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }
 
 /** —— POST /api/media-protection/reapply：按当前配置重绘 assets/public 派生图（原片只读不改）—— */
 export async function reapplyProjectMediaProtection(
   root: string | null,
-  deps: Pick<ImportDeps, 'appVersion'> & Partial<Pick<ImportDeps, 'onFilesWritten'>>,
+  deps: Pick<ImportDeps, 'appVersion'> &
+    Partial<Pick<ImportDeps, 'onFilesWritten' | 'serializeWrite' | 'bumpRevision'>>,
 ): Promise<ContentResult<ReapplyProtectionSummary>> {
   if (root === null) {
     return preconditionFailure('not-a-project');
   }
-  const initialDoc = await readProjectDocument(root);
-  if (!initialDoc.ok || initialDoc.value.kind !== 'v2') {
-    return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
-  }
-  const outcome = await withWriteLock(
-    root,
-    { appVersion: deps.appVersion },
-    { waitSeconds: 0, purpose: 'block-project' },
-    async (): Promise<ContentResult<ReapplyProtectionSummary>> => {
-      const document = await readProjectDocument(root);
-      if (!document.ok || document.value.kind !== 'v2') {
-        return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
-      }
-      try {
-        const content = await loadContentTolerant(root, {
-          skipPages: true,
-          includeAssetBytes: false,
-        });
-        deps.onFilesWritten?.(content.value.assets.map((asset) => `assets/public/${asset.sha256}`));
-        const summary = await ensureProjectProtectedVariants(
-          root,
-          document.value.value,
-          content.value.assets,
-          content.value.works,
-        );
-        return { ok: true, value: summary };
-      } catch (error) {
-        return ioFailure(error);
-      }
-    },
-  );
-  if (!outcome.ok) {
-    return failureOf(outcome.failure);
-  }
-  return outcome.value;
+  return runSerialized(deps, async () => {
+    const initialDoc = await readProjectDocument(root);
+    if (!initialDoc.ok || initialDoc.value.kind !== 'v2') {
+      return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
+    }
+    const outcome = await withWriteLock(
+      root,
+      { appVersion: deps.appVersion },
+      { waitSeconds: 0, purpose: 'block-project' },
+      async (): Promise<ContentResult<ReapplyProtectionSummary>> => {
+        const document = await readProjectDocument(root);
+        if (!document.ok || document.value.kind !== 'v2') {
+          return preconditionFailure('invalid-state', PROJECT_FILE_NAME);
+        }
+        try {
+          const content = await loadContentTolerant(root, {
+            skipPages: true,
+            includeAssetBytes: false,
+          });
+          deps.onFilesWritten?.(
+            content.value.assets.map((asset) => `assets/public/${asset.sha256}`),
+          );
+          const summary = await ensureProjectProtectedVariants(
+            root,
+            document.value.value,
+            content.value.assets,
+            content.value.works,
+          );
+          return { ok: true, value: summary };
+        } catch (error) {
+          return ioFailure(error);
+        }
+      },
+    );
+    if (!outcome.ok) {
+      return failureOf(outcome.failure);
+    }
+    return outcome.value;
+  });
 }

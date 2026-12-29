@@ -123,6 +123,14 @@ export interface ImportDeps {
   readonly newId: () => string;
   readonly onFilesWritten: (paths: readonly string[]) => void;
   /**
+   * 进程内写队列串行器（W-48）：与 `StudioService.saveQueue`、`activeBuildPromise` 和
+   * `inProcessSaveDepth` 共享同一串行通道，避免并发保存/建作品/删合集碰撞报 `locked` 或
+   * 被误报为外部进程锁；单测直调可省略。
+   */
+  readonly serializeWrite?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** 写操作成功后递增服务修订号（单测直调可省略）。 */
+  readonly bumpRevision?: () => void;
+  /**
    * 生产样式族目录（ADR-0087 / D-243）：set-home 的板块兼容预校验按站点样式族
    * 的 block manifest 判据执行，与 compositions/export 同源透传；缺省为空数组
    * ——此时家族目录定位不到，预校验按「无法证明兼容」拒绝（宁可拒绝不放行）。
