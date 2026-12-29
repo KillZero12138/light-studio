@@ -33,6 +33,8 @@ export const AI_POLICY_FILE_NAME = 'ai-policy.json';
 export const AI_PROTOTYPES_DIR_NAME = 'ai-prototypes';
 export const MCP_TOKENS_FILE_NAME = 'mcp-tokens.json';
 export const TXN_DIR_NAME = '.txn';
+/** 同会话并发写入的跨进程短命子锁文件名（位于 `<root>/.txn/` 下，V-19）。 */
+export const SESSION_WRITE_LOCK_FILE_NAME = 'session-write.lock';
 export const GIT_DIR_NAME = '.git';
 /** 删除回收区目录（`project-layout.md` §2、ADR-0038 §2.1）。 */
 export const TRASH_DIR_NAME = '.trash';
@@ -133,6 +135,11 @@ export function mcpTokensFilePath(root: string): string {
 /** `<root>/.txn`。 */
 export function txnDirPath(root: string): string {
   return join(root, TXN_DIR_NAME);
+}
+
+/** `<root>/.txn/session-write.lock`：同一 session 并行写操作之间的短命互斥子锁（V-19）。 */
+export function sessionWriteMutexPath(root: string): string {
+  return join(txnDirPath(root), SESSION_WRITE_LOCK_FILE_NAME);
 }
 
 /** `<root>/compositions`：v2 用户组合配方。 */

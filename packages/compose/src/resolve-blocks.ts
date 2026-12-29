@@ -491,6 +491,10 @@ export function resolvePageBlocks(
     instances: page.layout.blocks.map((instance) => instance.instanceId),
     withdrawn: page.withdrawn,
   });
+  const mediaProtectionLogoSha256 =
+    options.mediaProtectionLogoSha256 !== undefined
+      ? options.mediaProtectionLogoSha256
+      : snapshot.mediaProtectionLogoSha256;
   dependencies.add('project', 'project/site', {
     name: snapshot.project.site.name,
     author: snapshot.project.site.author,
@@ -504,7 +508,15 @@ export function resolvePageBlocks(
       : { localeSwitcher: snapshot.project.settings.localeSwitcher }),
     ...(snapshot.project.settings.mediaProtection === undefined
       ? {}
-      : { mediaProtection: snapshot.project.settings.mediaProtection }),
+      : {
+          mediaProtection:
+            mediaProtectionLogoSha256 === undefined
+              ? snapshot.project.settings.mediaProtection
+              : {
+                  ...snapshot.project.settings.mediaProtection,
+                  logoSha256: mediaProtectionLogoSha256,
+                },
+        }),
     ...(snapshot.project.settings.defaultLightbox === undefined
       ? {}
       : { defaultLightbox: snapshot.project.settings.defaultLightbox }),

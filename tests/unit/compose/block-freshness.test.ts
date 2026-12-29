@@ -342,4 +342,72 @@ describe('block input closure and freshness', () => {
     const serialized = JSON.stringify(digest(fixed, input));
     expect(serialized).not.toMatch(/originals|private-|[A-Z]:[\\/]|A4|unused/);
   });
+
+  it('tracks mediaProtectionLogoSha256 for in-place logo replacements while staying backward-compatible when omitted (P2-04)', () => {
+    const protectedInput: BlockSourceSnapshot = {
+      ...input,
+      project: {
+        ...input.project,
+        settings: {
+          ...input.project.settings,
+          mediaProtection: {
+            watermark: {
+              enabled: true,
+              mode: 'logo',
+              text: '',
+              position: 'bottom-right',
+              opacity: 0.45,
+              scale: 0.16,
+              margin: 0.03,
+              logoPath: 'assets/logo.png',
+            },
+          },
+        },
+      },
+    };
+
+    const legacy = resolvePageBlocks(fixed, protectedInput, review).dependencies;
+    const explicitUndefined = resolvePageBlocks(
+      fixed,
+      { ...protectedInput, mediaProtectionLogoSha256: undefined },
+      { ...review, mediaProtectionLogoSha256: undefined },
+    ).dependencies;
+    expect(explicitUndefined.digest).toBe(legacy.digest);
+
+    const logoV1: BlockSourceSnapshot = {
+      ...protectedInput,
+      mediaProtectionLogoSha256: '1'.repeat(64),
+    };
+    const logoV2: BlockSourceSnapshot = {
+      ...protectedInput,
+      mediaProtectionLogoSha256: '2'.repeat(64),
+    };
+    const logoMissing: BlockSourceSnapshot = {
+      ...protectedInput,
+      mediaProtectionLogoSha256: null,
+    };
+
+    const dV1 = resolvePageBlocks(fixed, logoV1, review).dependencies;
+    const dV2 = resolvePageBlocks(fixed, logoV2, review).dependencies;
+    const dMissing = resolvePageBlocks(fixed, logoMissing, review).dependencies;
+
+    expect(dV1.digest).not.toBe(legacy.digest);
+    expect(computeBlockPageFreshness(dV1, dV1)).toEqual({ state: 'fresh' });
+    expect(computeBlockPageFreshness(dV1, dV2)).toEqual({
+      state: 'stale',
+      scopes: ['project'],
+    });
+    expect(computeBlockPageFreshness(dV1, dMissing)).toEqual({
+      state: 'stale',
+      scopes: ['project'],
+    });
+    expect(blockSnapshotDigest(logoV1, hash)).not.toBe(blockSnapshotDigest(logoV2, hash));
+
+    // ResolveBlockOptions.mediaProtectionLogoSha256 overrides snapshot value when explicitly provided.
+    const dOverride = resolvePageBlocks(fixed, logoV1, {
+      ...review,
+      mediaProtectionLogoSha256: '2'.repeat(64),
+    }).dependencies;
+    expect(dOverride.digest).toBe(dV2.digest);
+  });
 });

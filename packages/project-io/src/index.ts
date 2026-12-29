@@ -92,7 +92,8 @@ export type { ScopeDigestEntry, Sha256Hex } from './scope-digest.js';
 export { pageDigest, scopeDigest } from './scope-digest.js';
 
 // —— 单文件原子写（ARCHITECTURE.md §11.4、testing.md §7.1）——
-export { renameWithRetry, writeTextAtomic } from './atomic.js';
+export type { FsRetryOptions } from './atomic.js';
+export { renameWithRetry, rmWithRetry, unlinkWithRetry, writeTextAtomic } from './atomic.js';
 export { writeAssetsIndex } from './assets-index.js';
 
 // —— 读不出来 / 形状不合法（没有对应诊断 code，走类型化异常）——
@@ -126,7 +127,7 @@ export {
 } from './project-blocks.js';
 
 // —— 项目锁（project-layout.md §7、skill-commands.md §4、ADR-0003 / D-039）——
-export type { ExclusiveLockAcquireResult } from './lock.js';
+export type { ExclusiveLockAcquireResult, SessionWriteMutexOptions } from './lock.js';
 export {
   acquireLockFileExclusive,
   releaseLockIfMatches,
@@ -136,6 +137,7 @@ export {
   readLockInfo,
   resolveWritePermission,
   withProjectLock,
+  withSessionWriteMutex,
 } from './lock.js';
 
 // —— 路径构造（project-layout.md §9：一律 path.join）——
@@ -153,6 +155,7 @@ export {
   PAGES_DIR_NAME,
   PROJECT_FILE_NAME,
   PUBLIC_DIR_NAME,
+  SESSION_WRITE_LOCK_FILE_NAME,
   TRASH_DIR_NAME,
   TXN_DIR_NAME,
   WORKS_DIR_NAME,
@@ -175,6 +178,7 @@ export {
   projectBlockDirPath,
   projectFilePath,
   publicDirPath,
+  sessionWriteMutexPath,
   trashAssetsDirPath,
   trashContentEntityPath,
   trashDirPath,
@@ -240,6 +244,8 @@ export type {
   MoveAssetToTrashOutcome,
   PurgeAssetFailureReason,
   PurgeAssetOutcome,
+  ReconcileAssetTrashFailureReason,
+  ReconcileAssetTrashOutcome,
   RestoreAssetFailureReason,
   RestoreAssetOptions,
   RestoreAssetOutcome,
@@ -250,6 +256,7 @@ export {
   listTrashedAssets,
   moveAssetToTrash,
   purgeTrashedAsset,
+  reconcileReimportedAssetTrash,
   restoreAssetFromTrash,
 } from './asset-trash.js';
 

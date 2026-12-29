@@ -3,30 +3,29 @@
  *
  * 边界与安全约束：
  * 1. **调用方必须先持有项目 `.lock`**（AGENTS.md 红线 7）——本文件不读写、不改动 `lock.ts`；
- * 2. 引用检查覆盖单图作品 `assetId`、组照 `members` / `coverAssetId`、页面 v1 `catalog.entries[].imageAssetId`、
- *    页面 v2 板块绑定（`assets` / `entity-field(asset)` / `itemOverrides` / `system.legacy-module`）
- *    以及 `project.settings.mediaProtection.watermark.logoAssetId`；
+ * 2. 引用检查覆盖单图作品 `assetId`、组照 `members` / `coverAssetId` / `sceneNotes` / `sceneNotesLocalized`、
+ *    页面 v1 `catalog.entries[].imageAssetId`、页面 v2 板块绑定（`assets` / `entity-field(asset)` /
+ *    `itemOverrides` / `system.legacy-module`）以及 `project.settings.mediaProtection.watermark.logoAssetId`；
  * 3. 原片移入 `<root>/.trash/assets/<id>/<basename>`，严格路径围栏校验（禁止 `..`、绝对路径与符号链接逃逸）；
- * 4. 彻底清理仅针对单个合法 ULID 子目录 `<root>/.trash/assets/<id>` 逐文件 `unlink` + 空目录 `rmdir`，
- *    绝不使用递归强删，也绝不触碰 `assets/originals/` 或父目录。
+ * 4. 彻底清理对单个合法 ULID 子目录 `<root>/.trash/assets/<id>` 仅逐文件 `unlinkWithRetry` + 空目录 `rmdirWithRetry`，
+ *    绝不触碰 `assets/originals/` 或父目录；仅在确认孤儿派生缓存目录 `assets/public/<64-hex-sha256>/` 严格通过
+ *    `lstat`/`realpath` 围栏且无活体/回收站引用后，以有界重试清理派生缓存。
  */
 
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import {
-  copyFile,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rmdir,
-  unlink,
-} from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, realpath } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { AssetSchema, type Asset } from '@psb/core-schema';
 
-import { errorMessage, renameWithRetry, writeTextAtomic } from './atomic.js';
+import {
+  errorMessage,
+  renameWithRetry,
+  rmWithRetry,
+  rmdirWithRetry,
+  unlinkWithRetry,
+  writeTextAtomic,
+} from './atomic.js';
 import { canonicalJson } from './canonical.js';
 import { readFrontMatter } from './frontmatter.js';
 import { normalizeOriginalRelativePath, resolveSafeOriginalPath } from './original-path.js';
@@ -56,6 +55,7 @@ export type AssetReferenceKind =
   | 'single-work'
   | 'series-member'
   | 'series-cover'
+  | 'series-scene-note'
   | 'page-catalog'
   | 'page-block-binding'
   | 'watermark-logo';
@@ -114,6 +114,20 @@ export type PurgeAssetFailureReason = 'invalid-id' | 'not-found' | 'path-escape'
 export type PurgeAssetOutcome =
   | { readonly ok: true; readonly id: string; readonly removedFile: boolean }
   | { readonly ok: false; readonly reason: PurgeAssetFailureReason; readonly detail?: string };
+
+export type ReconcileAssetTrashFailureReason = 'invalid-sha256' | 'path-escape' | 'unreadable';
+
+export type ReconcileAssetTrashOutcome =
+  | {
+      readonly ok: true;
+      readonly removedIds: readonly string[];
+      readonly removedFiles: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: ReconcileAssetTrashFailureReason;
+      readonly detail?: string;
+    };
 
 const ASSET_TRASH_COMMAND = 'content asset delete';
 
@@ -249,8 +263,9 @@ function scanCatalogEntriesForAsset(moduleValue: unknown, assetId: string): bool
 /**
  * 扫描全项目对某个原片 ID 的引用（只读；不要求原片仍存在于 `assets.json`）。
  *
- * 覆盖：单图 `assetId`、组照 `members` / `coverAssetId`、页面 v1 `catalog.entries[].imageAssetId`、
- * 页面 v2 板块 `bindings`（`assets` / `entity-field(asset)` / `itemOverrides` / `system.legacy-module`）
+ * 覆盖：单图 `assetId`、组照 `members` / `coverAssetId` / `sceneNotes` / `sceneNotesLocalized`、
+ * 页面 v1 `catalog.entries[].imageAssetId`、页面 v2 板块 `bindings`
+ * （`assets` / `entity-field(asset)` / `itemOverrides` / `system.legacy-module`）
  * 以及 `project.settings.mediaProtection.watermark.logoAssetId`。
  */
 export async function findAssetReferences(
@@ -268,7 +283,7 @@ export async function findAssetReferences(
     }
   };
 
-  // 1. 作品引用（单图 + 组照成员 + 组照封面）
+  // 1. 作品引用（单图 + 组照成员 + 组照封面 + 组照场景说明）
   const worksDir = worksDirPath(root);
   for (const file of await listMarkdownFiles(worksDir)) {
     let text: string;
@@ -290,6 +305,14 @@ export async function findAssetReferences(
       }
       if (front['coverAssetId'] === assetId) {
         addRef('series-cover', workId);
+      }
+      const citedBySceneNotes =
+        (isRecord(front['sceneNotes']) &&
+          Object.prototype.hasOwnProperty.call(front['sceneNotes'], assetId)) ||
+        (isRecord(front['sceneNotesLocalized']) &&
+          Object.prototype.hasOwnProperty.call(front['sceneNotesLocalized'], assetId));
+      if (citedBySceneNotes) {
+        addRef('series-scene-note', workId);
       }
     }
   }
@@ -476,6 +499,8 @@ export async function moveAssetToTrash(
     changedPaths.push(GITIGNORE_FILE_NAME);
   }
 
+  const sameOriginalRel = (left: string, right: string): boolean =>
+    process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
   const remaining = rawAssetsResult.items.filter((_, itemIndex) => itemIndex !== index);
   const sharedOriginal = remaining.some((item) => {
     if (!isRecord(item)) {
@@ -485,7 +510,7 @@ export async function moveAssetToTrash(
       typeof item['originalPath'] === 'string'
         ? normalizeOriginalRelativePath(item['originalPath'])
         : null;
-    return otherOriginal === normalizedOriginal;
+    return otherOriginal !== null && sameOriginalRel(otherOriginal, normalizedOriginal);
   });
 
   const trashAssetDir = join(trashAssetsDirPath(root), assetId);
@@ -497,11 +522,11 @@ export async function moveAssetToTrash(
 
   const undoTrashFile = async (): Promise<void> => {
     if (shouldCopyFile) {
-      await unlink(trashFileAbs).catch(() => undefined);
-      await rmdir(trashAssetDir).catch(() => undefined);
+      await unlinkWithRetry(trashFileAbs).catch(() => undefined);
+      await rmdirWithRetry(trashAssetDir).catch(() => undefined);
     } else if (shouldMoveFile) {
       await renameWithRetry(trashFileAbs, sourceAbs).catch(() => undefined);
-      await rmdir(trashAssetDir).catch(() => undefined);
+      await rmdirWithRetry(trashAssetDir).catch(() => undefined);
     }
   };
 
@@ -794,32 +819,58 @@ export async function restoreAssetFromTrash(
     return { ok: false, reason: 'path-escape', detail: 'destination escapes assets/originals' };
   }
 
+  let targetAlreadyMatches = false;
   try {
-    await lstat(originalAbs);
-    return { ok: false, reason: 'target-exists' };
+    const targetInfo = await lstat(originalAbs);
+    if (targetInfo.isSymbolicLink()) {
+      return { ok: false, reason: 'path-escape', detail: 'destination is a symlink' };
+    }
+    if (!targetInfo.isFile()) {
+      return { ok: false, reason: 'target-exists' };
+    }
+    const originalsReal = await realpath(originalsDirPath(root));
+    const targetReal = await realpath(originalAbs);
+    if (
+      !isStrictlyWithin(projectReal, originalsReal) ||
+      !isStrictlyWithin(originalsReal, targetReal)
+    ) {
+      return {
+        ok: false,
+        reason: 'path-escape',
+        detail: 'destination escapes assets/originals',
+      };
+    }
+    const existingSha = await sha256FileStream(targetReal);
+    if (existingSha !== asset.sha256) {
+      return { ok: false, reason: 'target-exists' };
+    }
+    // 目标路径已存在字节完全一致的原片（如孤儿原片或历史共享副本文档），直接复用并清理回收站副本（P2-03）。
+    targetAlreadyMatches = true;
   } catch (error) {
     if (!isAbsentError(error)) {
       return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
     }
   }
 
-  try {
-    await mkdir(dirname(originalAbs), { recursive: true });
-    const originalsReal = await realpath(originalsDirPath(root));
-    const targetParentReal = await realpath(dirname(originalAbs));
-    if (
-      !isStrictlyWithin(projectReal, originalsReal) ||
-      !isPathWithinRoot(originalsReal, targetParentReal)
-    ) {
-      return {
-        ok: false,
-        reason: 'path-escape',
-        detail: 'destination parent escapes originals dir',
-      };
+  if (!targetAlreadyMatches) {
+    try {
+      await mkdir(dirname(originalAbs), { recursive: true });
+      const originalsReal = await realpath(originalsDirPath(root));
+      const targetParentReal = await realpath(dirname(originalAbs));
+      if (
+        !isStrictlyWithin(projectReal, originalsReal) ||
+        !isPathWithinRoot(originalsReal, targetParentReal)
+      ) {
+        return {
+          ok: false,
+          reason: 'path-escape',
+          detail: 'destination parent escapes originals dir',
+        };
+      }
+      await renameWithRetry(trashFileAbs, originalAbs);
+    } catch (error) {
+      return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
     }
-    await renameWithRetry(trashFileAbs, originalAbs);
-  } catch (error) {
-    return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
   }
 
   const assetsRel = toPosix(relative(root, assetsIndexFilePath(root)));
@@ -829,7 +880,9 @@ export async function restoreAssetFromTrash(
       canonicalJson([...rawAssetsResult.items, asset]),
     );
   } catch (error) {
-    await renameWithRetry(originalAbs, trashFileAbs).catch(() => undefined);
+    if (!targetAlreadyMatches) {
+      await renameWithRetry(originalAbs, trashFileAbs).catch(() => undefined);
+    }
     return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
   }
 
@@ -848,11 +901,16 @@ export async function restoreAssetFromTrash(
     await writeTextAtomic(assetsIndexFilePath(root), canonicalJson(rawAssetsResult.items)).catch(
       () => undefined,
     );
-    await renameWithRetry(originalAbs, trashFileAbs).catch(() => undefined);
+    if (!targetAlreadyMatches) {
+      await renameWithRetry(originalAbs, trashFileAbs).catch(() => undefined);
+    }
     return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
   }
 
-  await rmdir(trashAssetDir).catch(() => undefined);
+  if (targetAlreadyMatches) {
+    await unlinkWithRetry(trashFileAbs).catch(() => undefined);
+  }
+  await rmdirWithRetry(trashAssetDir).catch(() => undefined);
 
   return { ok: true, asset, changedPaths: [assetsRel] };
 }
@@ -934,10 +992,10 @@ export async function purgeTrashedAsset(root: string, assetId: string): Promise<
             detail: 'unexpected nested directory inside asset trash folder',
           };
         }
-        await unlink(childPath);
+        await unlinkWithRetry(childPath);
         removedFile = true;
       }
-      await rmdir(targetReal);
+      await rmdirWithRetry(targetReal);
     } catch (error) {
       return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
     }
@@ -967,24 +1025,17 @@ export async function purgeTrashedAsset(root: string, assetId: string): Promise<
       const derivedDir = join(publicRoot, purgedSha);
       if (isStrictlyWithin(publicRoot, derivedDir)) {
         try {
-          const publicReal = await realpath(publicRoot);
-          const derivedInfo = await lstat(derivedDir);
-          if (!derivedInfo.isSymbolicLink() && derivedInfo.isDirectory()) {
-            const derivedReal = await realpath(derivedDir);
-            if (isStrictlyWithin(publicReal, derivedReal) && basename(derivedReal) === purgedSha) {
-              const files = await readdir(derivedReal);
-              let canRemoveDir = true;
-              for (const name of files) {
-                const fileAbs = join(derivedReal, name);
-                const info = await lstat(fileAbs);
-                if (info.isSymbolicLink() || info.isDirectory()) {
-                  canRemoveDir = false;
-                  continue;
-                }
-                await unlink(fileAbs);
-              }
-              if (canRemoveDir) {
-                await rmdir(derivedReal).catch(() => undefined);
+          if (await assertNoSymlinkChain(root, ['assets', 'public', purgedSha])) {
+            const publicReal = await realpath(publicRoot);
+            const derivedInfo = await lstat(derivedDir);
+            if (!derivedInfo.isSymbolicLink() && derivedInfo.isDirectory()) {
+              const derivedReal = await realpath(derivedDir);
+              if (
+                isStrictlyWithin(projectReal, publicReal) &&
+                isStrictlyWithin(publicReal, derivedReal) &&
+                basename(derivedReal) === purgedSha
+              ) {
+                await rmWithRetry(derivedReal, { recursive: true, force: true });
               }
             }
           }
@@ -996,4 +1047,149 @@ export async function purgeTrashedAsset(root: string, assetId: string): Promise<
   }
 
   return { ok: true, id: assetId, removedFile };
+}
+
+/**
+ * 重新导入同一张原片（同 `sha256`）后，清理回收区中对应的活动僵尸条目与 `.trash/assets/<id>/` 冗余副本（P2-03）。
+ *
+ * 调用方必须已持有项目 `.lock`。严禁触碰 `assets/originals/` 或 `assets/public/<sha256>/`（均为刚重新入库的活体文件）。
+ */
+export async function reconcileReimportedAssetTrash(
+  root: string,
+  sha256: string,
+): Promise<ReconcileAssetTrashOutcome> {
+  if (!/^[0-9a-f]{64}$/u.test(sha256)) {
+    return { ok: false, reason: 'invalid-sha256', detail: 'sha256 must be 64 lowercase hex chars' };
+  }
+
+  const manifest = await readTrashManifest(root);
+  if (manifest === null) {
+    return { ok: false, reason: 'unreadable', detail: 'trash manifest is corrupt' };
+  }
+
+  const matchedIndices = new Set<number>();
+  const matchedIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (let idx = 0; idx < manifest.length; idx += 1) {
+    const entry = manifest[idx];
+    if (
+      entry !== undefined &&
+      entry.kind === 'asset' &&
+      entry.restored !== true &&
+      entry.assetSnapshot?.sha256 === sha256
+    ) {
+      matchedIndices.add(idx);
+      if (!seenIds.has(entry.id)) {
+        seenIds.add(entry.id);
+        matchedIds.push(entry.id);
+      }
+    }
+  }
+
+  if (matchedIndices.size === 0) {
+    return { ok: true, removedIds: [], removedFiles: 0 };
+  }
+
+  let projectReal: string;
+  try {
+    projectReal = await realpath(root);
+  } catch (error) {
+    return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+  }
+
+  const trashRoot = trashDirPath(root);
+  const trashAssetsRoot = trashAssetsDirPath(root);
+
+  // 阶段 1：删除任何文件前先对全部命中条目完成围栏校验，避免部分清理后中断。
+  const cleanupTargets: Array<{ readonly dirReal: string; readonly files: readonly string[] }> = [];
+  for (const id of matchedIds) {
+    if (!ID_PATTERN.test(id)) {
+      return {
+        ok: false,
+        reason: 'path-escape',
+        detail: `invalid asset id in trash manifest: ${id}`,
+      };
+    }
+    if (!(await assertNoSymlinkChain(root, ['.trash', 'assets', id]))) {
+      return { ok: false, reason: 'path-escape', detail: 'symlink in trash directory chain' };
+    }
+    const targetDir = join(trashAssetsRoot, id);
+    let dirExists = false;
+    try {
+      const dirInfo = await lstat(targetDir);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+        return {
+          ok: false,
+          reason: 'path-escape',
+          detail: 'trash target is not a plain directory',
+        };
+      }
+      dirExists = true;
+    } catch (error) {
+      if (!isAbsentError(error)) {
+        return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+      }
+    }
+    if (!dirExists) {
+      continue;
+    }
+
+    try {
+      const trashRootReal = await realpath(trashRoot);
+      const trashAssetsReal = await realpath(trashAssetsRoot);
+      const targetReal = await realpath(targetDir);
+      if (
+        !isStrictlyWithin(projectReal, trashRootReal) ||
+        !isStrictlyWithin(trashRootReal, trashAssetsReal) ||
+        !isStrictlyWithin(trashAssetsReal, targetReal) ||
+        basename(targetReal) !== id
+      ) {
+        return {
+          ok: false,
+          reason: 'path-escape',
+          detail: 'reconcile target escapes .trash/assets/<id>',
+        };
+      }
+      const names = await readdir(targetReal);
+      const files: string[] = [];
+      for (const name of names) {
+        const childPath = join(targetReal, name);
+        const childInfo = await lstat(childPath);
+        if (childInfo.isSymbolicLink() || childInfo.isDirectory()) {
+          return {
+            ok: false,
+            reason: 'path-escape',
+            detail: 'unexpected nested directory or symlink inside asset trash folder',
+          };
+        }
+        files.push(childPath);
+      }
+      cleanupTargets.push({ dirReal: targetReal, files });
+    } catch (error) {
+      return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+    }
+  }
+
+  // 阶段 2：清理已校验的回收区冗余副本并原子更新 manifest。
+  let removedFiles = 0;
+  try {
+    for (const target of cleanupTargets) {
+      for (const filePath of target.files) {
+        await unlinkWithRetry(filePath);
+        removedFiles += 1;
+      }
+      await rmdirWithRetry(target.dirReal);
+    }
+  } catch (error) {
+    return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+  }
+
+  const nextManifest = manifest.filter((_, idx) => !matchedIndices.has(idx));
+  try {
+    await writeTextAtomic(trashManifestPath(root), canonicalJson(nextManifest));
+  } catch (error) {
+    return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+  }
+
+  return { ok: true, removedIds: matchedIds, removedFiles };
 }

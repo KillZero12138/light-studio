@@ -86,6 +86,8 @@ export interface BlockSourceSnapshot {
   readonly assets: readonly Asset[];
   readonly resources: readonly BlockResourceView[];
   readonly assetFiles?: Readonly<Record<string, readonly AssetArtifactFile[]>>;
+  /** 可选：水印徽标文件（`watermark.logoPath`）的当前内容 SHA-256，供新鲜度摘要识别原地替换（P2-04）。 */
+  readonly mediaProtectionLogoSha256?: string | null | undefined;
   readonly toolVersion: string;
   readonly renderContractVersion: number;
   readonly exclude?: { readonly pageIds: readonly string[]; readonly workIds: readonly string[] };
@@ -179,4 +181,6 @@ export interface ResolveBlockOptions {
   readonly currentWorkId?: string;
   readonly purpose?: 'production' | 'review';
   readonly sha256Hex: Sha256Hex;
+  /** 可选覆盖：水印徽标文件内容 SHA-256（缺省回退 `snapshot.mediaProtectionLogoSha256`，P2-04）。 */
+  readonly mediaProtectionLogoSha256?: string | null | undefined;
 }

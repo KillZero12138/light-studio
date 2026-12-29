@@ -17,21 +17,39 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   errorMessage,
   renameWithRetry,
+  rmWithRetry,
+  unlinkWithRetry,
   writeTextAtomic,
 } from '../../../packages/project-io/src/atomic.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
-// 瞬时 EPERM/EBUSY/EACCES 注入：Windows 上杀毒/索引服务的瞬时句柄会把 `rename` 挡成
-// 这三类错误码（ADR-0027 / D-137）。这里只拦 rename，其余 fs 操作委托真实实现。
+// 瞬时 EPERM/EBUSY/EACCES 注入：Windows 上杀毒/索引服务的瞬时句柄会把 rename / unlink / rm 挡成
+// 这三类错误码（ADR-0027 / D-137、P3-01）。这里只拦被测操作，其余委托真实实现。
 const faults = vi.hoisted(() => ({
   renameFaultCode: 'EPERM',
   renameEpermRemaining: 0,
   renameCalls: 0,
+  unlinkFaultCode: 'EPERM',
+  unlinkRemaining: 0,
+  unlinkCalls: 0,
+  rmFaultCode: 'EBUSY',
+  rmRemaining: 0,
+  rmCalls: 0,
+  syncCalls: 0,
 }));
 vi.mock('node:fs/promises', async (original) => {
   const actual = await original<typeof FileSystem>();
   return {
     ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      const originalSync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        faults.syncCalls += 1;
+        return originalSync();
+      };
+      return handle;
+    },
     rename: async (...args: Parameters<typeof actual.rename>) => {
       faults.renameCalls += 1;
       if (faults.renameEpermRemaining > 0) {
@@ -42,6 +60,26 @@ vi.mock('node:fs/promises', async (original) => {
       }
       return actual.rename(...args);
     },
+    unlink: async (...args: Parameters<typeof actual.unlink>) => {
+      faults.unlinkCalls += 1;
+      if (faults.unlinkRemaining > 0) {
+        faults.unlinkRemaining -= 1;
+        throw Object.assign(new Error(`injected transient ${faults.unlinkFaultCode}`), {
+          code: faults.unlinkFaultCode,
+        });
+      }
+      return actual.unlink(...args);
+    },
+    rm: async (...args: Parameters<typeof actual.rm>) => {
+      faults.rmCalls += 1;
+      if (faults.rmRemaining > 0) {
+        faults.rmRemaining -= 1;
+        throw Object.assign(new Error(`injected transient ${faults.rmFaultCode}`), {
+          code: faults.rmFaultCode,
+        });
+      }
+      return actual.rm(...args);
+    },
   };
 });
 
@@ -50,8 +88,15 @@ const created: string[] = [];
 afterEach(async () => {
   faults.renameFaultCode = 'EPERM';
   faults.renameEpermRemaining = 0;
-  faults.renameCalls = 0;
+  faults.unlinkFaultCode = 'EPERM';
+  faults.unlinkRemaining = 0;
+  faults.rmFaultCode = 'EBUSY';
+  faults.rmRemaining = 0;
   for (const dir of created.splice(0)) await removeTempDir(dir);
+  faults.renameCalls = 0;
+  faults.unlinkCalls = 0;
+  faults.rmCalls = 0;
+  faults.syncCalls = 0;
 });
 
 describe('writeTextAtomic', () => {
@@ -155,6 +200,82 @@ describe('writeTextAtomic', () => {
 
     expect(await readFile(target, 'utf8')).toBe('old\n');
     expect((await readdir(root)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('落盘前调用 handle.sync()（fsync），且 rename 失败时 .tmp 清理带瞬时 EBUSY 重试（P3-01）', async () => {
+    const root = await makeTempDir('atomic-fsync-retry', created);
+    const target = join(root, 'note.md');
+
+    await writeTextAtomic(target, 'durable\n');
+    expect(faults.syncCalls).toBe(1);
+    expect(await readFile(target, 'utf8')).toBe('durable\n');
+
+    // 触发 rename 失败，同时让前 2 次 unlink 临时文件抛 EBUSY：最终必须清理干净不留 .tmp。
+    faults.renameEpermRemaining = 99;
+    faults.unlinkFaultCode = 'EBUSY';
+    faults.unlinkRemaining = 2;
+
+    await expect(writeTextAtomic(target, 'failed\n')).rejects.toThrow(/EPERM/);
+    expect(faults.syncCalls).toBe(2);
+    expect(faults.unlinkCalls).toBe(3);
+    expect((await readdir(root)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    expect(await readFile(target, 'utf8')).toBe('durable\n');
+  });
+});
+
+describe('unlinkWithRetry 与 rmWithRetry', () => {
+  it.each(['EPERM', 'EBUSY', 'EACCES'])(
+    'unlinkWithRetry 在瞬时 %s 错误后重试成功',
+    async (code) => {
+      const root = await makeTempDir('unlink-retry', created);
+      const file = join(root, 'target.txt');
+      await writeFile(file, 'bye\n', 'utf8');
+
+      faults.unlinkFaultCode = code;
+      faults.unlinkRemaining = 2;
+
+      await unlinkWithRetry(file);
+
+      expect(faults.unlinkCalls).toBe(3);
+      expect(await readdir(root)).toEqual([]);
+    },
+  );
+
+  it('unlinkWithRetry 将 ENOENT 视作幂等成功，非瞬态错误不重试，持续瞬态错误在上限后抛出', async () => {
+    const root = await makeTempDir('unlink-edge', created);
+    const absent = join(root, 'absent.txt');
+
+    await expect(unlinkWithRetry(absent)).resolves.toBeUndefined();
+    expect(faults.unlinkCalls).toBe(1);
+
+    const file = join(root, 'sticky.txt');
+    await writeFile(file, 'stay\n', 'utf8');
+    faults.unlinkCalls = 0;
+    faults.unlinkFaultCode = 'EIO';
+    faults.unlinkRemaining = 99;
+    await expect(unlinkWithRetry(file)).rejects.toMatchObject({ code: 'EIO' });
+    expect(faults.unlinkCalls).toBe(1);
+
+    faults.unlinkCalls = 0;
+    faults.unlinkFaultCode = 'EBUSY';
+    faults.unlinkRemaining = 99;
+    await expect(unlinkWithRetry(file)).rejects.toMatchObject({ code: 'EBUSY' });
+    expect(faults.unlinkCalls).toBe(5);
+  });
+
+  it('rmWithRetry 递归删除目录树并容忍瞬时 EBUSY/EPERM', async () => {
+    const root = await makeTempDir('rm-retry', created);
+    const nested = join(root, 'dir', 'sub');
+    await mkdir(nested, { recursive: true });
+    await writeFile(join(nested, 'file.webp'), 'data', 'utf8');
+
+    faults.rmFaultCode = 'EBUSY';
+    faults.rmRemaining = 2;
+
+    await rmWithRetry(join(root, 'dir'), { recursive: true, force: true });
+
+    expect(faults.rmCalls).toBe(3);
+    expect(await readdir(root)).toEqual([]);
   });
 });
 

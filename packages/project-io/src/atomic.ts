@@ -15,7 +15,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, rename, rm, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
 /** 与目标同目录的唯一临时文件（兼容锁外并发调用，且避免跨卷退化为复制）。 */
@@ -26,31 +26,66 @@ function tempPathFor(target: string): string {
   );
 }
 
+/** Windows 瞬时句柄占用有界重试参数。 */
+export interface FsRetryOptions {
+  /** 最大尝试次数（含首次），默认 5。 */
+  readonly maxAttempts?: number | undefined;
+  /** 相邻两次尝试之间的等待毫秒数，默认 50。 */
+  readonly retryDelayMs?: number | undefined;
+}
+
 /**
- * 原子写文本：UTF-8、不加 BOM、不做换行转换。
+ * 原子写文本：UTF-8、不加 BOM、不做换行转换；写完临时文件后先 `fsync` 落盘再原子 `rename`。
  *
- * 失败时尽力删掉临时文件再抛出——「目录里留半个 `.tmp`」会让下一次启动误判为残留事务。
+ * 失败时先关闭句柄再尽力带重试删掉临时文件——「目录里留半个 `.tmp`」会让下一次启动误判为残留事务。
  */
 export async function writeTextAtomic(target: string, content: string): Promise<void> {
   const directory = dirname(target);
   const temp = tempPathFor(target);
 
   await mkdir(directory, { recursive: true });
+  let handle: FileHandle | null = null;
   try {
-    await writeFile(temp, content, { encoding: 'utf8' });
+    handle = await open(temp, 'w');
+    await handle.writeFile(content, { encoding: 'utf8' });
+    await handle.sync();
+    await handle.close();
+    handle = null;
     await renameWithRetry(temp, target);
   } catch (error) {
-    await rm(temp, { force: true }).catch(() => undefined);
+    if (handle !== null) {
+      await handle.close().catch(() => undefined);
+    }
+    await unlinkWithRetry(temp).catch(() => undefined);
     throw error;
   }
 }
 
-const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
-const RENAME_RETRY_MS = 50;
-const RENAME_RETRY_LIMIT = 5;
+const RETRYABLE_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const DEFAULT_RETRY_MS = 50;
+const DEFAULT_RETRY_LIMIT = 5;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeRetryOptions(options?: FsRetryOptions): {
+  readonly maxAttempts: number;
+  readonly retryDelayMs: number;
+} {
+  const maxAttempts =
+    options?.maxAttempts !== undefined &&
+    Number.isInteger(options.maxAttempts) &&
+    options.maxAttempts >= 1
+      ? options.maxAttempts
+      : DEFAULT_RETRY_LIMIT;
+  const retryDelayMs =
+    options?.retryDelayMs !== undefined &&
+    Number.isFinite(options.retryDelayMs) &&
+    options.retryDelayMs >= 0
+      ? options.retryDelayMs
+      : DEFAULT_RETRY_MS;
+  return { maxAttempts, retryDelayMs };
 }
 
 /**
@@ -60,17 +95,99 @@ function sleep(ms: number): Promise<void> {
  * 最多尝试 5 次，相邻两次之间固定等待 50ms（共 4 次等待，计划等待约 200ms，不含 `rename`
  * 本身耗时）。其余错误码立即原样抛出，达到重试上限后亦原样抛出，不掩盖真实的权限或路径问题。
  */
-export async function renameWithRetry(from: string, to: string): Promise<void> {
+export async function renameWithRetry(
+  from: string,
+  to: string,
+  options?: FsRetryOptions,
+): Promise<void> {
+  const { maxAttempts, retryDelayMs } = normalizeRetryOptions(options);
   for (let attempt = 1; ; attempt += 1) {
     try {
       await rename(from, to);
       return;
     } catch (error) {
       const code = errorCode(error);
-      if (code === null || !RETRYABLE_RENAME_CODES.has(code) || attempt >= RENAME_RETRY_LIMIT) {
+      if (code === null || !RETRYABLE_FS_CODES.has(code) || attempt >= maxAttempts) {
         throw error;
       }
-      await sleep(RENAME_RETRY_MS);
+      await sleep(retryDelayMs);
+    }
+  }
+}
+
+/**
+ * 全仓统一的 `unlink` 有界重试原语（镜像 `renameWithRetry`，供锁释放、临时文件清理与回收站复用）。
+ *
+ * 目标已不存在（`ENOENT`）视为幂等成功；仅对 `EPERM` / `EBUSY` / `EACCES` 做有界重试，
+ * 其余错误码或达到上限后原样抛出。绝不删除目录。
+ */
+export async function unlinkWithRetry(target: string, options?: FsRetryOptions): Promise<void> {
+  const { maxAttempts, retryDelayMs } = normalizeRetryOptions(options);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await unlink(target);
+      return;
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ENOENT') {
+        return;
+      }
+      if (code === null || !RETRYABLE_FS_CODES.has(code) || attempt >= maxAttempts) {
+        throw error;
+      }
+      await sleep(retryDelayMs);
+    }
+  }
+}
+
+/**
+ * 空目录 `rmdir` 有界重试原语（仅删除空目录，`ENOENT` 视作幂等成功）。
+ */
+export async function rmdirWithRetry(target: string, options?: FsRetryOptions): Promise<void> {
+  const { maxAttempts, retryDelayMs } = normalizeRetryOptions(options);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rmdir(target);
+      return;
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ENOENT') {
+        return;
+      }
+      if (code === null || !RETRYABLE_FS_CODES.has(code) || attempt >= maxAttempts) {
+        throw error;
+      }
+      await sleep(retryDelayMs);
+    }
+  }
+}
+
+/**
+ * 带 Windows 瞬时句柄重试的 `rm` 封装（供已通过围栏校验的派生缓存目录递归清理等场景使用）。
+ */
+export async function rmWithRetry(
+  target: string,
+  options?: FsRetryOptions & {
+    readonly recursive?: boolean | undefined;
+    readonly force?: boolean | undefined;
+  },
+): Promise<void> {
+  const { maxAttempts, retryDelayMs } = normalizeRetryOptions(options);
+  const recursive = options?.recursive ?? false;
+  const force = options?.force ?? true;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rm(target, { recursive, force });
+      return;
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === 'ENOENT' && force) {
+        return;
+      }
+      if (code === null || !RETRYABLE_FS_CODES.has(code) || attempt >= maxAttempts) {
+        throw error;
+      }
+      await sleep(retryDelayMs);
     }
   }
 }

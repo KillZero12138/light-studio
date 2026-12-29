@@ -7,7 +7,7 @@ import { zId, zLocalized, zSha256 } from './primitives.js';
 
 /** EXIF 摘要；readOk=false 时界面必须显示「未知」而不是空白（M08-R05）。 */
 export const ExifSummarySchema = z.object({
-  capturedAt: z.iso.datetime().nullable(),
+  capturedAt: z.iso.datetime({ offset: true }).nullable(),
   camera: z.string().nullable(),
   lens: z.string().nullable(),
   focalLength: z.string().nullable(),
@@ -119,6 +119,22 @@ export function isDefaultFocalPoint(
   return normalized.x === 0.5 && normalized.y === 0.5;
 }
 
+/**
+ * 校验 `Asset.originalPath` 为安全的 POSIX 相对路径（V-01 纵深防御）：
+ * 拒绝空串/纯空白、NUL 与 ASCII 控制字符、反斜杠 `\`、前导 `/`、Windows 盘符前缀、
+ * 以及空段 / `.` / `..` 路径穿越段。目录围栏与符号链接拦截另由 `@psb/project-io` 承担。
+ */
+function isSafeRelativeOriginalPath(value: string): boolean {
+  if (value.trim() === '') return false;
+  // eslint-disable-next-line no-control-regex -- 显式拦截 NUL 与 ASCII 控制字符
+  if (/[\u0000-\u001f\u007f]/u.test(value)) return false;
+  if (value.includes('\\') || value.startsWith('/') || /^[A-Za-z]:/u.test(value)) {
+    return false;
+  }
+  const segments = value.split('/');
+  return !segments.some((segment) => segment === '' || segment === '.' || segment === '..');
+}
+
 /** 照片资产；判重只认 sha256，不认文件名或导入批次（M02-R05、CHG-021）。 */
 export const AssetSchema = z.object({
   id: zId,
@@ -141,7 +157,7 @@ export const AssetSchema = z.object({
   ]),
   width: z.number().int().positive(),
   height: z.number().int().positive(),
-  originalPath: z.string(),
+  originalPath: z.string().refine(isSafeRelativeOriginalPath, 'safe-relative-path'),
   importedAt: z.iso.datetime(),
   /** 显示字符 ≤20 是校验器规则 I-03；这里只做契约字段表里的 200 字符上限。 */
   title: z.string().max(200),

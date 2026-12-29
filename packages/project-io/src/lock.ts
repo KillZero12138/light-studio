@@ -13,12 +13,14 @@
  * `--ack-i-checked`）。在这里加一个 `clearStaleLock` 就等于实现了一条红线禁止的路径。
  */
 
-import { mkdir, open, readFile, rm, type FileHandle } from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes } from 'node:crypto';
+import { mkdir, open, readFile, stat, type FileHandle } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
-import { errorMessage } from './atomic.js';
-import { lockFilePath } from './paths.js';
+import { errorMessage, unlinkWithRetry } from './atomic.js';
+import { lockFilePath, sessionWriteMutexPath } from './paths.js';
 import { SUPPORTED_SCHEMA_VERSION } from './project.js';
 import { readProjectDocument, readSchemaVersion } from './project-file.js';
 import type {
@@ -33,6 +35,34 @@ import type {
 } from './types.js';
 
 const BOM = '\uFEFF';
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+/** 读锁面对 0 字节创建窗口或 Windows AV 瞬时句柄占用时的退避序列（共 5 次尝试）。 */
+const LOCK_READ_RETRY_DELAYS_MS = [15, 25, 35, 50] as const;
+
+const DEFAULT_SESSION_MUTEX_WAIT_MS = 30_000;
+const DEFAULT_SESSION_MUTEX_POLL_MS = 25;
+const DEFAULT_SESSION_MUTEX_STALE_MS = 60_000;
+const CORRUPT_SESSION_MUTEX_GRACE_MS = 2_000;
+
+/** 同进程同异步调用链重入记录（按规范化项目根区分），避免嵌套调用自死锁。 */
+const activeSessionMutexRoots = new AsyncLocalStorage<ReadonlySet<string>>();
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+function errnoCode(error: unknown): string | null {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+  }
+  return null;
+}
+
+function normalizeRootKey(root: string): string {
+  const abs = resolve(root);
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
 
 /** 该 pid 是否存活。`EPERM` 也算存活——进程在，只是不归我们管。 */
 export function isPidAlive(pid: number): boolean {
@@ -122,32 +152,51 @@ function parseLockInfo(value: unknown): LockInfo | null {
  * 读 `.lock`。
  *
  * - 文件不存在 → `ok: true, value: null`；
- * - 存在但不可读 / 不是 JSON / 缺字段 → `ok: false`，带 `git.lock_conflict`
+ * - 遇到刚 `open('wx')` 尚未刷盘的 0 字节窗口或 Windows AV 瞬时占用（`EPERM`/`EBUSY`/`EACCES`）
+ *   时按短退避重试最多 5 次，消除假阳性 `unparsable` / `unreadable`（V-09）；
+ * - 存在但持续不可读 / 不是 JSON / 缺字段 → `ok: false`，带 `git.lock_conflict`
  *   （G2-14：锁文件损坏或不可读时按「有锁」处理，不能当成没有锁）。
  */
 export async function readLockInfo(root: string): Promise<Result<LockInfo | null>> {
   const file = lockFilePath(root);
 
-  let text: string;
-  try {
-    text = await readFile(file, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, value: null };
-    return { ok: false, diagnostics: [lockConflictDiagnostic(file, 0, 'unreadable')] };
+  for (let attempt = 0; ; attempt += 1) {
+    const delayMs = LOCK_READ_RETRY_DELAYS_MS[attempt];
+    let text: string;
+    try {
+      text = await readFile(file, 'utf8');
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === 'ENOENT') return { ok: true, value: null };
+      if (code !== null && TRANSIENT_FS_CODES.has(code) && delayMs !== undefined) {
+        await defaultSleep(delayMs);
+        continue;
+      }
+      return { ok: false, diagnostics: [lockConflictDiagnostic(file, 0, 'unreadable')] };
+    }
+
+    const stripped = text.startsWith(BOM) ? text.slice(BOM.length) : text;
+    if (stripped.trim().length === 0) {
+      if (delayMs !== undefined) {
+        await defaultSleep(delayMs);
+        continue;
+      }
+      return { ok: false, diagnostics: [lockConflictDiagnostic(file, 0, 'unparsable')] };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(stripped);
+    } catch {
+      return { ok: false, diagnostics: [lockConflictDiagnostic(file, 0, 'unparsable')] };
+    }
+
+    const info = parseLockInfo(parsed);
+    if (info === null)
+      return { ok: false, diagnostics: [lockConflictDiagnostic(file, 0, 'unparsable')] };
+
+    return { ok: true, value: info };
   }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text.startsWith(BOM) ? text.slice(BOM.length) : text);
-  } catch {
-    return { ok: false, diagnostics: [lockConflictDiagnostic(file, 0, 'unparsable')] };
-  }
-
-  const info = parseLockInfo(parsed);
-  if (info === null)
-    return { ok: false, diagnostics: [lockConflictDiagnostic(file, 0, 'unparsable')] };
-
-  return { ok: true, value: info };
 }
 
 /** 落盘格式：字段顺序照 G2-11 + D-039 写，方便人直接打开看是谁占着。 */
@@ -224,7 +273,7 @@ export async function acquireLockFileExclusive(
   } finally {
     await handle.close().catch(() => undefined);
     if (!wrote) {
-      await rm(file, { force: true }).catch(() => undefined);
+      await unlinkWithRetry(file).catch(() => undefined);
     }
   }
   return { acquired: true };
@@ -235,7 +284,7 @@ export async function acquireLockFileExclusive(
  *
  * 比对 pid + host + startedAt：三者相同才认为还是自己那条记录（startedAt 精确到毫秒，
  * 同一进程同一毫秒重入的概率可以忽略）。读不出当前锁时**不删**——宁可留一把陈旧锁
- * 让人看见，也不误删别人正在用的锁。
+ * 让人看见，也不误删别人正在用的锁。删除走 `unlinkWithRetry` 抵御 Windows AV 瞬时句柄占用。
  */
 async function releaseOwnLock(root: string, expected: LockInfo): Promise<void> {
   const current = await readLockInfo(root);
@@ -243,12 +292,12 @@ async function releaseOwnLock(root: string, expected: LockInfo): Promise<void> {
   const holder = current.value;
   if (holder.pid !== expected.pid || holder.host !== expected.host) return;
   if (holder.startedAt !== expected.startedAt) return;
-  await rm(lockFilePath(root), { force: true });
+  await unlinkWithRetry(lockFilePath(root), { maxAttempts: 8, retryDelayMs: 50 });
 }
 
 /**
  * 仅当当前 `.lock` 的 pid、host、startedAt 与 sessionId 与预期完全一致时才删除，
- * 避免解除锁检查与删除之间的并发窗口误删新持有者的锁。
+ * 避免解除锁检查与删除之间的并发窗口误删新持有者的锁；删除走 `unlinkWithRetry` 抵御 Windows 瞬时占用。
  */
 export async function releaseLockIfMatches(root: string, expected: LockInfo): Promise<boolean> {
   const current = await readLockInfo(root);
@@ -264,8 +313,259 @@ export async function releaseLockIfMatches(root: string, expected: LockInfo): Pr
   ) {
     return false;
   }
-  await rm(lockFilePath(root), { force: true });
+  await unlinkWithRetry(lockFilePath(root));
   return true;
+}
+
+interface SessionWriteMutexRecord {
+  readonly pid: number;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly token: string;
+  readonly acquiredAt: string;
+  readonly acquiredAtMs: number;
+}
+
+type SessionMutexReadState =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'transient' }
+  | { readonly kind: 'unreadable' }
+  | { readonly kind: 'empty'; readonly mtimeMs: number | null }
+  | { readonly kind: 'corrupt'; readonly mtimeMs: number | null }
+  | { readonly kind: 'valid'; readonly record: SessionWriteMutexRecord };
+
+function parseSessionMutexRecord(value: unknown): SessionWriteMutexRecord | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const pid = raw['pid'];
+  const host = raw['host'];
+  const sessionId = raw['sessionId'];
+  const token = raw['token'];
+  const acquiredAt = raw['acquiredAt'];
+  const acquiredAtMs = raw['acquiredAtMs'];
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null;
+  if (typeof host !== 'string' || host === '') return null;
+  if (typeof sessionId !== 'string') return null;
+  if (typeof token !== 'string' || token === '') return null;
+  if (typeof acquiredAt !== 'string' || Number.isNaN(Date.parse(acquiredAt))) return null;
+  if (typeof acquiredAtMs !== 'number' || !Number.isFinite(acquiredAtMs)) return null;
+  return { pid, host, sessionId, token, acquiredAt, acquiredAtMs };
+}
+
+async function readMtimeMs(file: string): Promise<number | null> {
+  try {
+    return (await stat(file)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+async function readSessionMutexFile(file: string): Promise<SessionMutexReadState> {
+  let text: string;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch (error) {
+    const code = errnoCode(error);
+    if (code === 'ENOENT') return { kind: 'absent' };
+    if (code !== null && TRANSIENT_FS_CODES.has(code)) return { kind: 'transient' };
+    return { kind: 'unreadable' };
+  }
+
+  const stripped = text.startsWith(BOM) ? text.slice(BOM.length) : text;
+  if (stripped.trim().length === 0) {
+    return { kind: 'empty', mtimeMs: await readMtimeMs(file) };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripped);
+  } catch {
+    return { kind: 'corrupt', mtimeMs: await readMtimeMs(file) };
+  }
+  const record = parseSessionMutexRecord(parsed);
+  if (record === null) {
+    return { kind: 'corrupt', mtimeMs: await readMtimeMs(file) };
+  }
+  return { kind: 'valid', record };
+}
+
+async function releaseSessionWriteMutex(file: string, expectedToken: string): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const current = await readSessionMutexFile(file);
+    if (current.kind === 'absent') return;
+    if (current.kind === 'transient') {
+      await defaultSleep(25);
+      continue;
+    }
+    if (current.kind === 'valid' && current.record.token === expectedToken) {
+      await unlinkWithRetry(file, { maxAttempts: 8, retryDelayMs: 50 });
+    }
+    return;
+  }
+}
+
+/** 同会话并发写入子锁参数（作用于 `<root>/.txn/session-write.lock`，绝不触碰项目 `.lock`）。 */
+export interface SessionWriteMutexOptions {
+  /** 当前复用的会话 ID（供子锁记录归属诊断，缺省写入 `'session'`）。 */
+  readonly sessionId?: string | undefined;
+  /** 等待获取子锁的超时毫秒数，默认 30_000ms。 */
+  readonly waitTimeoutMs?: number | undefined;
+  /** 等待轮询间隔毫秒数，默认 25ms。 */
+  readonly pollIntervalMs?: number | undefined;
+  /** 子锁陈旧阈值毫秒数（同主机已死 PID 立即视为陈旧），默认 60_000ms。 */
+  readonly staleMs?: number | undefined;
+  /** 可注入时钟与睡眠，便于单测确定性验证。 */
+  readonly now?: (() => number) | undefined;
+  readonly sleep?: ((ms: number) => Promise<void>) | undefined;
+}
+
+/**
+ * 在同一 `mode: 'session'` 会话内跨进程串行化短命写操作（V-19）。
+ *
+ * 独占创建 `<root>/.txn/session-write.lock`（OS 级 `'wx'`），防止共享 `--session` /
+ * `PSB_SESSION_ID` 的并行 CLI 进程或同进程并发任务在 `content/assets.json` 等文件上发生
+ * 读-改-写丢失更新。仅管理 `.txn/` 下的短命写互斥子锁，严格不触碰项目 `.lock`（红线 7）。
+ * 同一异步调用链内对同一项目根重入时直接放行，避免嵌套调用自死锁。
+ */
+export async function withSessionWriteMutex<T>(
+  root: string,
+  options: SessionWriteMutexOptions,
+  fn: () => Promise<T>,
+): Promise<Result<T>> {
+  const rootKey = normalizeRootKey(root);
+  const activeRoots = activeSessionMutexRoots.getStore();
+  if (activeRoots?.has(rootKey) === true) {
+    return { ok: true, value: await fn() };
+  }
+
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? defaultSleep;
+  const waitTimeoutMs =
+    options.waitTimeoutMs !== undefined &&
+    Number.isFinite(options.waitTimeoutMs) &&
+    options.waitTimeoutMs >= 0
+      ? options.waitTimeoutMs
+      : DEFAULT_SESSION_MUTEX_WAIT_MS;
+  const pollIntervalMs =
+    options.pollIntervalMs !== undefined &&
+    Number.isFinite(options.pollIntervalMs) &&
+    options.pollIntervalMs >= 1
+      ? options.pollIntervalMs
+      : DEFAULT_SESSION_MUTEX_POLL_MS;
+  const staleMs =
+    options.staleMs !== undefined && Number.isFinite(options.staleMs) && options.staleMs >= 1
+      ? options.staleMs
+      : DEFAULT_SESSION_MUTEX_STALE_MS;
+
+  const mutexFile = sessionWriteMutexPath(root);
+  const localHost = hostname();
+  const sessionId = options.sessionId ?? 'session';
+  const deadline = now() + waitTimeoutMs;
+
+  await mkdir(dirname(mutexFile), { recursive: true });
+
+  let acquiredRecord: SessionWriteMutexRecord | null = null;
+  let staleReclaims = 0;
+
+  while (acquiredRecord === null) {
+    const acquiredAtMs = now();
+    const candidate: SessionWriteMutexRecord = {
+      pid: process.pid,
+      host: localHost,
+      sessionId,
+      token: randomBytes(8).toString('hex'),
+      acquiredAt: new Date(acquiredAtMs).toISOString(),
+      acquiredAtMs,
+    };
+
+    let handle: FileHandle;
+    try {
+      handle = await open(mutexFile, 'wx');
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code !== 'EEXIST' && (code === null || !TRANSIENT_FS_CODES.has(code))) {
+        throw error;
+      }
+
+      const contender = await readSessionMutexFile(mutexFile);
+      if (contender.kind === 'absent') {
+        continue;
+      }
+
+      if (contender.kind === 'valid') {
+        const deadLocal = contender.record.host === localHost && !isPidAlive(contender.record.pid);
+        const expired = now() - contender.record.acquiredAtMs >= staleMs;
+        if ((deadLocal || expired) && staleReclaims < 5) {
+          staleReclaims += 1;
+          const recheck = await readSessionMutexFile(mutexFile);
+          if (recheck.kind === 'valid' && recheck.record.token === contender.record.token) {
+            await unlinkWithRetry(mutexFile).catch(() => undefined);
+          }
+          continue;
+        }
+        if (now() >= deadline) {
+          return {
+            ok: false,
+            diagnostics: [
+              lockConflictDiagnostic(mutexFile, contender.record.pid, contender.record.host),
+            ],
+          };
+        }
+      } else if (contender.kind === 'empty' || contender.kind === 'corrupt') {
+        const corruptGraceMs = Math.min(staleMs, CORRUPT_SESSION_MUTEX_GRACE_MS);
+        const ageMs =
+          contender.mtimeMs === null ? 0 : Math.max(Date.now(), now()) - contender.mtimeMs;
+        if (ageMs >= corruptGraceMs && staleReclaims < 5) {
+          staleReclaims += 1;
+          const recheck = await readSessionMutexFile(mutexFile);
+          if (recheck.kind === 'empty' || recheck.kind === 'corrupt') {
+            await unlinkWithRetry(mutexFile).catch(() => undefined);
+          }
+          continue;
+        }
+        if (now() >= deadline) {
+          return {
+            ok: false,
+            diagnostics: [lockConflictDiagnostic(mutexFile, 0, 'contended')],
+          };
+        }
+      } else if (now() >= deadline) {
+        return {
+          ok: false,
+          diagnostics: [lockConflictDiagnostic(mutexFile, 0, 'contended')],
+        };
+      }
+
+      const remaining = deadline - now();
+      await sleep(Math.min(pollIntervalMs, Math.max(1, remaining)));
+      continue;
+    }
+
+    let wrote = false;
+    try {
+      await handle.writeFile(`${JSON.stringify(candidate, null, 2)}\n`, { encoding: 'utf8' });
+      wrote = true;
+    } finally {
+      await handle.close().catch(() => undefined);
+      if (!wrote) {
+        await unlinkWithRetry(mutexFile).catch(() => undefined);
+      }
+    }
+    acquiredRecord = candidate;
+  }
+
+  const nextRoots = new Set(activeRoots ?? []);
+  nextRoots.add(rootKey);
+  try {
+    const value = await activeSessionMutexRoots.run(nextRoots, fn);
+    return { ok: true, value };
+  } finally {
+    try {
+      await releaseSessionWriteMutex(mutexFile, acquiredRecord.token);
+    } catch {
+      // 释放子锁时绝不从 finally 抛错掩盖 fn() 的返回值或原始异常。
+    }
+  }
 }
 
 /**
@@ -279,7 +579,8 @@ export async function releaseLockIfMatches(root: string, expected: LockInfo): Pr
  * - `mode: 'process'`（默认）：`fn` 返回或抛错后释放。进程被中断（Ctrl-C / 强杀 / 断电）
  *   时这个 `finally` 根本不会执行，锁留在磁盘上——这正是 M09-R03 要求的行为；
  * - `mode: 'session'`：**永不**在 `fn` 结束后释放。只有 `session end` 或人工 force-unlock
- *   才放人（§4.2 第 3 步：同 sessionId 重入时直接复用，不取也不释放）。
+ *   才放人（§4.2 第 3 步：同 sessionId 重入时复用项目 `.lock`，并经 `.txn/session-write.lock`
+ *   短命互斥子锁串行化并行写操作，避免丢失更新）。
  */
 export async function withProjectLock<T>(
   root: string,
@@ -297,7 +598,9 @@ export async function withProjectLock<T>(
       context.sessionId !== undefined &&
       holder.mode === 'session' &&
       holder.sessionId === context.sessionId;
-    if (reuseOwnSession) return { ok: true, value: await fn() };
+    if (reuseOwnSession && context.sessionId !== undefined) {
+      return withSessionWriteMutex(root, { sessionId: context.sessionId }, fn);
+    }
 
     return {
       ok: false,
@@ -318,6 +621,14 @@ export async function withProjectLock<T>(
     }
     const winner = acquireResult.existing.value;
     if (winner !== null) {
+      const reuseWinnerSession =
+        mode === 'session' &&
+        context.sessionId !== undefined &&
+        winner.mode === 'session' &&
+        winner.sessionId === context.sessionId;
+      if (reuseWinnerSession && context.sessionId !== undefined) {
+        return withSessionWriteMutex(root, { sessionId: context.sessionId }, fn);
+      }
       return {
         ok: false,
         diagnostics: [lockConflictDiagnostic(lockFilePath(root), winner.pid, winner.host)],
@@ -329,6 +640,10 @@ export async function withProjectLock<T>(
     };
   }
 
+  if (mode === 'session' && context.sessionId !== undefined) {
+    return withSessionWriteMutex(root, { sessionId: context.sessionId }, fn);
+  }
+
   let keepLock = false;
   try {
     return { ok: true, value: await fn() };
@@ -338,7 +653,13 @@ export async function withProjectLock<T>(
     keepLock = (error as { keepLock?: unknown } | null)?.keepLock === true;
     throw error;
   } finally {
-    if (mode === 'process' && !keepLock) await releaseOwnLock(root, record);
+    if (mode === 'process' && !keepLock) {
+      try {
+        await releaseOwnLock(root, record);
+      } catch {
+        // Windows AV/watcher 持续占用时绝不从 finally 抛错掩盖 fn() 的返回值或原始异常（V-09）。
+      }
+    }
   }
 }
 
@@ -423,6 +744,9 @@ export async function describeLockState(
  * 只管判定，不做任何写动作。`schemaVersion` 过高 → `blockedBy: 'version'`；
  * 有锁且不是自己的 session → `blockedBy: 'lock'`。**第 5、6 步都不看 pid 是否存活**：
  * 存活与否只影响「能不能人工解除」，不影响「能不能写」。
+ *
+ * 注意（P3-01）：`purpose` 缺省 `'project'` 仅放行 v1 站点（`SUPPORTED_SCHEMA_VERSION = 1`），
+ * 既有 v1 边界门禁与测试依赖此默认行为；v2 站点调用方必须显式传入 `'block-project'` 或 `'block-artifacts'`。
  */
 export async function resolveWritePermission(
   root: string,

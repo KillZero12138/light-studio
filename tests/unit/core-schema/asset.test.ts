@@ -75,4 +75,78 @@ describe('AssetSchema', () => {
       AssetSchema.safeParse({ ...assetFixture, importedAt: '2026-10-18 10:00:00' }).success,
     ).toBe(false);
   });
+
+  it('exif.capturedAt 同时接受 UTC Z 与 RFC 3339 时区偏移（P2-19）', () => {
+    const baseExif = assetFixture.exif;
+    if (baseExif === null) throw new Error('fixture shape changed');
+
+    for (const capturedAt of [
+      null,
+      '2026-10-18T09:00:00Z',
+      '2026-10-18T09:00:00.250Z',
+      '2026-10-18T17:00:00+08:00',
+      '2026-10-18T05:00:00-04:00',
+      '2026-10-18T17:00:00.500+08:00',
+      '2026-10-18T14:30:00+05:30',
+    ]) {
+      expect(
+        AssetSchema.safeParse({ ...assetFixture, exif: { ...baseExif, capturedAt } }).success,
+      ).toBe(true);
+    }
+
+    for (const invalidCapturedAt of [
+      '2026-10-18T09:00:00',
+      '2026-10-18 09:00:00+08:00',
+      '2026/10/18 09:00:00',
+      'not-a-timestamp',
+    ]) {
+      expect(
+        AssetSchema.safeParse({
+          ...assetFixture,
+          exif: { ...baseExif, capturedAt: invalidCapturedAt },
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it('originalPath 仅接受安全 POSIX 相对路径并拒绝越界、盘符、反斜杠与控制字符（V-01）', () => {
+    for (const validPath of [
+      'assets/originals/01ARZ3NDEKTSV4RRFFQ69G5FAV.jpg',
+      'assets/originals/2026/01/海边 (1).heic',
+      'assets/originals/foo..bar.cr3',
+      'assets/originals/..hidden.jpg',
+      'photos/2026/shot.png',
+    ]) {
+      expect(AssetSchema.safeParse({ ...assetFixture, originalPath: validPath }).success).toBe(
+        true,
+      );
+    }
+
+    for (const unsafePath of [
+      '',
+      '   ',
+      'assets/originals/a\0b.jpg',
+      'assets/originals/a\nb.jpg',
+      'assets/originals/a\rb.jpg',
+      'assets/originals/a\tb.jpg',
+      'assets/originals/a\x7fb.jpg',
+      'assets\\originals\\a.jpg',
+      '/etc/passwd',
+      '/assets/originals/a.jpg',
+      'assets/originals/',
+      'assets//originals/a.jpg',
+      'C:/windows/system32/cmd.exe',
+      'D:photo.jpg',
+      'c:/a.jpg',
+      '../secrets.txt',
+      'assets/originals/../../secrets.txt',
+      'assets/originals/..',
+      './assets/originals/a.jpg',
+      'assets/./a.jpg',
+    ]) {
+      expect(AssetSchema.safeParse({ ...assetFixture, originalPath: unsafePath }).success).toBe(
+        false,
+      );
+    }
+  });
 });

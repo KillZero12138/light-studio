@@ -8,7 +8,10 @@
  * - **`mode: 'session'` 结束后不释放**：只有 `session end` / 人工 force-unlock 才放人。
  */
 
-import { readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { hostname } from 'node:os';
+import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -20,7 +23,9 @@ import {
   projectFilePath,
   readLockInfo,
   resolveWritePermission,
+  sessionWriteMutexPath,
   withProjectLock,
+  withSessionWriteMutex,
   type LockInfo,
 } from '../../../packages/project-io/src/index.js';
 import { makeTempDir, removeTempDir, writeSampleProject } from './helpers.js';
@@ -474,5 +479,151 @@ describe('releaseLockIfMatches', () => {
       ok: true,
       value: { writable: false, blockedBy: 'version', lock: null },
     });
+  });
+});
+
+describe('withSessionWriteMutex 与同会话并发写串行化（V-19）', () => {
+  it('同 sessionId 并行 withProjectLock 通过 .txn/session-write.lock 严格串行，不丢 read-modify-write 更新', async () => {
+    const root = await makeTempDir('lock-session-serial', created);
+    const context = { appVersion: '0.1.0', mode: 'session' as const, sessionId: 'S-SERIAL' };
+    const counterFile = join(root, 'counter.json');
+    await writeFile(counterFile, JSON.stringify({ count: 0 }), 'utf8');
+
+    // 先建立活跃 session 锁，再并发发起 8 次同会话读写。
+    expect((await withProjectLock(root, context, () => resolves('init'))).ok).toBe(true);
+    let activeInside = 0;
+    let maxOverlap = 0;
+
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        withProjectLock(root, context, async () => {
+          activeInside += 1;
+          maxOverlap = Math.max(maxOverlap, activeInside);
+          expect(existsSync(sessionWriteMutexPath(root))).toBe(true);
+          const current = JSON.parse(await readFile(counterFile, 'utf8')) as { count: number };
+          await new Promise((resolvePromise) => setTimeout(resolvePromise, 15));
+          await writeFile(counterFile, JSON.stringify({ count: current.count + 1 }), 'utf8');
+          activeInside -= 1;
+          return index;
+        }),
+      ),
+    );
+
+    expect(results.every((entry) => entry.ok)).toBe(true);
+    expect(maxOverlap).toBe(1);
+    const finalCounter = JSON.parse(await readFile(counterFile, 'utf8')) as { count: number };
+    expect(finalCounter.count).toBe(8);
+    // 短命子锁已清理，项目 .lock 仍保留在 session 模式。
+    expect(existsSync(sessionWriteMutexPath(root))).toBe(false);
+    const afterLock = await readLockInfo(root);
+    expect(afterLock.ok).toBe(true);
+    if (afterLock.ok) {
+      expect(afterLock.value?.mode).toBe('session');
+      expect(afterLock.value?.sessionId).toBe('S-SERIAL');
+    }
+  });
+
+  it('同异步调用链嵌套重入 withSessionWriteMutex / withProjectLock 不自死锁，且 fn 抛错仍释放子锁', async () => {
+    const root = await makeTempDir('lock-session-reentrant', created);
+    const context = { appVersion: '0.1.0', mode: 'session' as const, sessionId: 'S-NEST' };
+    await withProjectLock(root, context, () => resolves('init'));
+
+    const nested = await withSessionWriteMutex(root, { sessionId: 'S-NEST' }, async () => {
+      const inner = await withProjectLock(root, context, () => resolves('inner-ok'));
+      expect(inner).toEqual({ ok: true, value: 'inner-ok' });
+      return 'outer-ok';
+    });
+    expect(nested).toEqual({ ok: true, value: 'outer-ok' });
+    expect(existsSync(sessionWriteMutexPath(root))).toBe(false);
+
+    await expect(
+      withSessionWriteMutex(root, { sessionId: 'S-NEST' }, () => Promise.reject(new Error('fail'))),
+    ).rejects.toThrow('fail');
+    expect(existsSync(sessionWriteMutexPath(root))).toBe(false);
+  });
+
+  it('已死 PID 与超过 staleMs 的陈旧子锁可安全接管，存活子锁等待超时返回 git.lock_conflict 且绝不触碰 .lock', async () => {
+    const root = await makeTempDir('lock-session-stale', created);
+    const sessionLock = lockRecord({ mode: 'session', sessionId: 'S-KEEP', pid: process.pid });
+    await writeLock(root, sessionLock);
+    const rawProjectLock = await readFile(lockFilePath(root), 'utf8');
+
+    const mutexFile = sessionWriteMutexPath(root);
+    await mkdir(dirname(mutexFile), { recursive: true });
+
+    // 1. 同主机已死 PID 的陈旧子锁 -> 立即安全接管
+    await writeFile(
+      mutexFile,
+      JSON.stringify({
+        pid: 2_147_483_647,
+        host: hostname(),
+        sessionId: 'S-KEEP',
+        token: 'dead-token',
+        acquiredAt: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      }),
+      'utf8',
+    );
+    const reclaimedDead = await withSessionWriteMutex(
+      root,
+      { sessionId: 'S-KEEP', waitTimeoutMs: 0 },
+      () => resolves('reclaimed-dead'),
+    );
+    expect(reclaimedDead).toEqual({ ok: true, value: 'reclaimed-dead' });
+    expect(existsSync(mutexFile)).toBe(false);
+
+    // 2. 存活 PID 但超过 staleMs 的遗留子锁 -> 安全接管
+    const baseMs = 1_700_000_000_000;
+    await writeFile(
+      mutexFile,
+      JSON.stringify({
+        pid: process.pid,
+        host: hostname(),
+        sessionId: 'S-KEEP',
+        token: 'old-token',
+        acquiredAt: new Date(baseMs).toISOString(),
+        acquiredAtMs: baseMs,
+      }),
+      'utf8',
+    );
+    const reclaimedOld = await withSessionWriteMutex(
+      root,
+      {
+        sessionId: 'S-KEEP',
+        waitTimeoutMs: 0,
+        staleMs: 5_000,
+        now: () => baseMs + 6_000,
+      },
+      () => resolves('reclaimed-old'),
+    );
+    expect(reclaimedOld).toEqual({ ok: true, value: 'reclaimed-old' });
+
+    // 3. 存活且新鲜的子锁 -> 等待超时返回 git.lock_conflict
+    const freshNow = Date.now();
+    await writeFile(
+      mutexFile,
+      JSON.stringify({
+        pid: process.pid,
+        host: hostname(),
+        sessionId: 'S-KEEP',
+        token: 'live-token',
+        acquiredAt: new Date(freshNow).toISOString(),
+        acquiredAtMs: freshNow,
+      }),
+      'utf8',
+    );
+    const timedOut = await withSessionWriteMutex(
+      root,
+      { sessionId: 'S-KEEP', waitTimeoutMs: 40, pollIntervalMs: 10, staleMs: 60_000 },
+      () => resolves('should-not-run'),
+    );
+    expect(timedOut.ok).toBe(false);
+    if (!timedOut.ok) {
+      expect(timedOut.diagnostics[0]?.code).toBe('git.lock_conflict');
+      expect(timedOut.diagnostics[0]?.params['lockPath']).toBe(mutexFile);
+    }
+
+    // 整个过程中项目 .lock 逐字节保持原样（红线 7）。
+    expect(await readFile(lockFilePath(root), 'utf8')).toBe(rawProjectLock);
   });
 });

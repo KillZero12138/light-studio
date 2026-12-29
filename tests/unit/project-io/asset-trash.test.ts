@@ -14,6 +14,7 @@ import {
   originalsDirPath,
   purgeTrashedAsset,
   readTrashManifest,
+  reconcileReimportedAssetTrash,
   restoreAssetFromTrash,
   trashAssetsDirPath,
   trashManifestPath,
@@ -405,4 +406,142 @@ describe('asset trash double-insurance primitives (ADR-0118)', () => {
     const restoredLegacy = await restoreAssetFromTrash(root, ASSET_ID_1);
     expect(restoredLegacy.ok).toBe(true);
   });
+
+  it('blocks trashing an asset referenced only in series sceneNotes or sceneNotesLocalized (V-20)', async () => {
+    const root = await makeTempDir('asset-trash-scene-notes', dirs);
+    const asset1 = sampleAsset(ASSET_ID_1, 'assets/originals/note-only.jpg');
+    const asset2 = sampleAsset(ASSET_ID_2, 'assets/originals/loc-note-only.jpg');
+    const memberAssetId = '01J9Z6Q8V3XK2M4N5P7R9T1W6C';
+    const memberAsset = sampleAsset(memberAssetId, 'assets/originals/member.jpg');
+    await seedProjectWithAssets(root, [asset1, asset2, memberAsset]);
+
+    await mkdir(join(root, 'content', 'works'), { recursive: true });
+    await writeFile(
+      join(root, 'content', 'works', `${WORK_SERIES_ID}.md`),
+      writeFrontMatter(
+        {
+          id: WORK_SERIES_ID,
+          kind: 'series',
+          title: '残留图注组照',
+          text: {},
+          customFields: [],
+          createdAt: '2026-12-01T00:00:00.000Z',
+          members: [memberAssetId],
+          coverAssetId: null,
+          sceneNotes: { [ASSET_ID_1]: '遗留主语场景说明' },
+          sceneNotesLocalized: { [ASSET_ID_2]: { en: 'Lingering localized caption' } },
+        },
+        '',
+      ),
+      'utf8',
+    );
+
+    const refs1 = await findAssetReferences(root, ASSET_ID_1);
+    expect(refs1).toEqual([{ kind: 'series-scene-note', id: WORK_SERIES_ID }]);
+    const blocked1 = await moveAssetToTrash(root, ASSET_ID_1, { deletedAt: DELETED_AT });
+    expect(blocked1).toEqual({ ok: false, reason: 'referenced', references: refs1 });
+    expect(existsSync(join(root, 'assets', 'originals', 'note-only.jpg'))).toBe(true);
+
+    const refs2 = await findAssetReferences(root, ASSET_ID_2);
+    expect(refs2).toEqual([{ kind: 'series-scene-note', id: WORK_SERIES_ID }]);
+    const blocked2 = await moveAssetToTrash(root, ASSET_ID_2, { deletedAt: DELETED_AT });
+    expect(blocked2).toEqual({ ok: false, reason: 'referenced', references: refs2 });
+    expect(existsSync(join(root, 'assets', 'originals', 'loc-note-only.jpg'))).toBe(true);
+  });
+
+  it('reconciles zombie trash entries on re-import, handles identical vs conflicting restore targets, and recursively purges nested derived dirs (P2-03)', async () => {
+    const { createHash } = await import('node:crypto');
+    const root = await makeTempDir('asset-trash-p2-03', dirs);
+    const bytesA = Buffer.from('photo-A-exact-bytes', 'utf8');
+    const shaA = createHash('sha256').update(bytesA).digest('hex');
+    const bytesB = Buffer.from('photo-B-different-bytes', 'utf8');
+    const shaB = createHash('sha256').update(bytesB).digest('hex');
+
+    const assetA: Asset = {
+      ...sampleAsset(ASSET_ID_1, 'assets/originals/photo-a.jpg', '海雾 A'),
+      sha256: shaA,
+      bytes: bytesA.byteLength,
+    };
+    const assetB: Asset = {
+      ...sampleAsset(ASSET_ID_2, 'assets/originals/photo-b.jpg', '海雾 B'),
+      sha256: shaB,
+      bytes: bytesB.byteLength,
+    };
+    await seedProjectWithAssets(root, [assetA, assetB]);
+    await writeFile(join(root, 'assets', 'originals', 'photo-a.jpg'), bytesA);
+    await writeFile(join(root, 'assets', 'originals', 'photo-b.jpg'), bytesB);
+
+    // 1. 移入回收站后，若原路径上出现字节完全一致的文件，恢复应直接成功并清理回收站冗余副本。
+    expect((await moveAssetToTrash(root, ASSET_ID_1, { deletedAt: DELETED_AT })).ok).toBe(true);
+    await writeFile(join(root, 'assets', 'originals', 'photo-a.jpg'), bytesA);
+    const restoredSame = await restoreAssetFromTrash(root, ASSET_ID_1, {
+      restoredAt: '2026-12-20T00:00:00.000Z',
+    });
+    expect(restoredSame.ok).toBe(true);
+    expect(existsSync(join(trashAssetsDirPath(root), ASSET_ID_1))).toBe(false);
+    expect(await readFile(join(root, 'assets', 'originals', 'photo-a.jpg'))).toEqual(bytesA);
+
+    // 2. 若原路径上出现不同内容文件，恢复必须返回 target-exists 并保留双方文件。
+    expect((await moveAssetToTrash(root, ASSET_ID_1, { deletedAt: DELETED_AT })).ok).toBe(true);
+    await writeFile(join(root, 'assets', 'originals', 'photo-a.jpg'), Buffer.from('other-content'));
+    const blockedConflict = await restoreAssetFromTrash(root, ASSET_ID_1);
+    expect(blockedConflict).toEqual({ ok: false, reason: 'target-exists' });
+    expect(existsSync(join(trashAssetsDirPath(root), ASSET_ID_1, 'photo-a.jpg'))).toBe(true);
+
+    // 3. 模拟重导同 sha256 照片：reconcileReimportedAssetTrash 清理僵尸回收站条目但不触碰活体原图与派生图。
+    await writeFile(join(root, 'assets', 'originals', 'photo-a.jpg'), bytesA);
+    const derivedA = join(root, 'assets', 'public', shaA);
+    await mkdir(derivedA, { recursive: true });
+    await writeFile(join(derivedA, '960.webp'), 'live-derived', 'utf8');
+
+    expect((await moveAssetToTrash(root, ASSET_ID_2, { deletedAt: DELETED_AT })).ok).toBe(true);
+    const reconciled = await reconcileReimportedAssetTrash(root, shaA);
+    expect(reconciled).toEqual({ ok: true, removedIds: [ASSET_ID_1], removedFiles: 1 });
+    expect(existsSync(join(trashAssetsDirPath(root), ASSET_ID_1))).toBe(false);
+    expect(existsSync(join(root, 'assets', 'originals', 'photo-a.jpg'))).toBe(true);
+    expect(existsSync(join(derivedA, '960.webp'))).toBe(true);
+    // 幂等二次调用为安全 no-op；不相关的回收站条目 ASSET_ID_2 保持原样。
+    expect(await reconcileReimportedAssetTrash(root, shaA)).toEqual({
+      ok: true,
+      removedIds: [],
+      removedFiles: 0,
+    });
+    expect((await listTrashedAssets(root)).map((item) => item.id)).toEqual([ASSET_ID_2]);
+    expect(await reconcileReimportedAssetTrash(root, 'not-a-sha')).toMatchObject({
+      ok: false,
+      reason: 'invalid-sha256',
+    });
+
+    // 4. purgeTrashedAsset 递归清理包含嵌套子目录的孤儿 assets/public/<sha256>/ 目录。
+    const derivedB = join(root, 'assets', 'public', shaB);
+    await mkdir(join(derivedB, 'nested'), { recursive: true });
+    await writeFile(join(derivedB, '.psb-digest'), 'digest', 'utf8');
+    await writeFile(join(derivedB, 'nested', 'stale.webp'), 'nested-data', 'utf8');
+    const purgedB = await purgeTrashedAsset(root, ASSET_ID_2);
+    expect(purgedB).toEqual({ ok: true, id: ASSET_ID_2, removedFile: true });
+    expect(existsSync(derivedB)).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'treats sharedOriginal paths case-insensitively on Windows NTFS (P2-03)',
+    async () => {
+      const root = await makeTempDir('asset-trash-win-case', dirs);
+      const sharedSha = 'd'.repeat(64);
+      const assetUpper: Asset = {
+        ...sampleAsset(ASSET_ID_1, 'assets/originals/Shared.JPG'),
+        sha256: sharedSha,
+      };
+      const assetLower: Asset = {
+        ...sampleAsset(ASSET_ID_2, 'assets/originals/shared.jpg'),
+        sha256: sharedSha,
+      };
+      await seedProjectWithAssets(root, [assetUpper, assetLower]);
+
+      const moved = await moveAssetToTrash(root, ASSET_ID_1, { deletedAt: DELETED_AT });
+      expect(moved.ok).toBe(true);
+      // 因为大小写不敏感命中共享原片，原位置文件必须保留给 sibling，同时回收站保留副本。
+      expect(existsSync(join(root, 'assets', 'originals', 'shared.jpg'))).toBe(true);
+      expect(existsSync(join(trashAssetsDirPath(root), ASSET_ID_1, 'Shared.JPG'))).toBe(true);
+    },
+  );
 });
