@@ -41,7 +41,12 @@ import type { GlobalArgs, LinkSetArgs } from '../args.js';
 import { preconditionError, usageError, versionError, type CliFailure } from '../errors.js';
 import { withWriteLock } from '../lock.js';
 import { loadBlockContent, loadLayers, readBlockProject, versionGate } from '../project.js';
-import { cliSourceWriteGate, commitChanges } from './content-shared.js';
+import {
+  cliSourceWriteGate,
+  commitChanges,
+  createDiskRollbackTracker,
+  pendingHistoryGate,
+} from './content-shared.js';
 import { failed, succeeded, type CommandContext, type CommandOutcome } from '../types.js';
 
 export async function runLinkSet(
@@ -97,6 +102,10 @@ export async function runLinkSet(
       if (sourceGate !== null) {
         return { failure: sourceGate };
       }
+      const pendingGate = await pendingHistoryGate(root);
+      if (pendingGate !== null) {
+        return { failure: pendingGate };
+      }
       const loaded = isV2 ? await loadBlockContent(root) : await loadLayers(root);
       if (!loaded.ok) {
         return { failure: loaded.failure };
@@ -142,9 +151,11 @@ async function linkWork(
     .filter((entry) => entry.workIds.includes(workId))
     .map((entry) => entry.id);
 
+  const tracker = createDiskRollbackTracker();
   if (before.length !== 1 || before[0] !== targetId) {
     try {
       const file = collectionsFilePath(root);
+      await tracker.captureFile(file);
       const raw = await readRawCollectionsOrThrow(file);
       const next = raw.map((entry) => {
         if (typeof entry['id'] !== 'string') {
@@ -174,6 +185,7 @@ async function linkWork(
     noCommit: input.global.noCommit,
   });
   if (!committed.ok) {
+    await tracker.rollback();
     return { failure: committed.failure };
   }
   return {
@@ -207,23 +219,27 @@ async function linkCollection(
     if (!collections.some((entry) => entry.id === parentArg)) {
       return { failure: preconditionError('invalid-parent', 'content/collections.json') };
     }
-    // 父不能是自己的后代：沿新父向上走，撞见自己即成环。
+    // 父不能是自己的后代，且遇到既有合集环时必须安全终止并拒绝（W-29）。
     let cursor: string | null = parentArg;
+    const visited = new Set<string>();
     while (cursor !== null) {
+      if (cursor === collectionId || visited.has(cursor)) {
+        return { failure: preconditionError('parent-cycle', 'content/collections.json') };
+      }
+      visited.add(cursor);
       const entry = collections.find((item) => item.id === cursor);
       if (entry === undefined) {
         break;
-      }
-      if (entry.id === collectionId) {
-        return { failure: preconditionError('parent-cycle', 'content/collections.json') };
       }
       cursor = entry.parentId;
     }
   }
 
+  const tracker = createDiskRollbackTracker();
   if (target.parentId !== parentId) {
     try {
       const file = collectionsFilePath(root);
+      await tracker.captureFile(file);
       const raw = await readRawCollectionsOrThrow(file);
       const next = raw.map((entry) =>
         entry['id'] === collectionId ? { ...entry, parentId } : entry,
@@ -247,6 +263,7 @@ async function linkCollection(
     noCommit: input.global.noCommit,
   });
   if (!committed.ok) {
+    await tracker.rollback();
     return { failure: committed.failure };
   }
   return {
@@ -327,7 +344,9 @@ async function linkNav(
   const before = navigation.map((item) => item.pageId);
   const updated = [...navigation];
   updated.splice(slot - 1, 0, { pageId, label: {}, order: slot - 1 });
+  const tracker = createDiskRollbackTracker();
   try {
+    await tracker.captureFile(join(root, 'project.json'));
     await writeUpdatedNav(updated);
   } catch (error) {
     return { failure: ioFailure(error) };
@@ -342,6 +361,7 @@ async function linkNav(
     noCommit: input.global.noCommit,
   });
   if (!committed.ok) {
+    await tracker.rollback();
     return { failure: committed.failure };
   }
   return {
@@ -467,7 +487,9 @@ async function linkPage(
     }
   });
 
+  const tracker = createDiskRollbackTracker();
   try {
+    await tracker.captureFile(pagePath);
     await writeTextAtomic(
       pagePath,
       writeFrontMatter({ ...frontMap, modules: nextModules }, readFrontMatterBody(text)),
@@ -485,6 +507,7 @@ async function linkPage(
     noCommit: input.global.noCommit,
   });
   if (!committed.ok) {
+    await tracker.rollback();
     return { failure: committed.failure };
   }
   return {

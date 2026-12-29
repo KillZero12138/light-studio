@@ -419,7 +419,7 @@ describe('受控 v2 夹具 · ③ content work create（原业务断言逐条保
         '--collection',
         collectionId,
         '--assets',
-        `${ASSET_ID},${ASSET_ID}`,
+        `${ASSET_ID},${SPARE_ASSET_ID}`,
       ],
       dir,
     );
@@ -429,7 +429,7 @@ describe('受控 v2 夹具 · ③ content work create（原业务断言逐条保
       readFileSync(join(dir, 'content', 'works', `${id}.md`), 'utf8'),
     ) as Record<string, unknown>;
     expect(front['kind']).toBe('series');
-    expect(front['members']).toEqual([ASSET_ID, ASSET_ID]);
+    expect(front['members']).toEqual([ASSET_ID, SPARE_ASSET_ID]);
   });
 
   it('参数错：缺 --assets → usage；素材不存在 → precondition not-found', async () => {

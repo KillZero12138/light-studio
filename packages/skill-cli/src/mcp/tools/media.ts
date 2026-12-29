@@ -78,6 +78,7 @@ import {
   isRecord,
   isServerMode,
   okResult,
+  pageAddressesOf,
   readSiteSnapshot,
   redactHostPath,
   richOkResult,
@@ -179,8 +180,13 @@ function buildUsageMap(
   works: readonly {
     readonly id: string;
     readonly kind: string;
-    readonly assetId?: string;
-    readonly members?: readonly string[];
+    readonly assetId?: string | undefined;
+    readonly members?: readonly string[] | undefined;
+    readonly coverAssetId?: string | null | undefined;
+    readonly sceneNotes?: Readonly<Record<string, string>> | undefined;
+    readonly sceneNotesLocalized?:
+      | Readonly<Record<string, Readonly<Record<string, string | undefined>> | undefined>>
+      | undefined;
   }[],
 ): Map<string, { singleWorkId: string | null; seriesWorkIds: string[] }> {
   const usageMap = new Map<string, { singleWorkId: string | null; seriesWorkIds: string[] }>();
@@ -191,11 +197,27 @@ function buildUsageMap(
         current.singleWorkId = work.id;
       }
       usageMap.set(work.assetId, current);
-    } else if (work.members !== undefined) {
-      for (const memberId of work.members) {
-        const current = usageMap.get(memberId) ?? { singleWorkId: null, seriesWorkIds: [] };
-        current.seriesWorkIds.push(work.id);
-        usageMap.set(memberId, current);
+    } else if (work.kind === 'series' || work.members !== undefined) {
+      const referencedAssetIds = new Set<string>(work.members ?? []);
+      if (typeof work.coverAssetId === 'string') {
+        referencedAssetIds.add(work.coverAssetId);
+      }
+      if (work.sceneNotes !== undefined) {
+        for (const assetId of Object.keys(work.sceneNotes)) {
+          referencedAssetIds.add(assetId);
+        }
+      }
+      if (work.sceneNotesLocalized !== undefined) {
+        for (const assetId of Object.keys(work.sceneNotesLocalized)) {
+          referencedAssetIds.add(assetId);
+        }
+      }
+      for (const assetId of referencedAssetIds) {
+        const current = usageMap.get(assetId) ?? { singleWorkId: null, seriesWorkIds: [] };
+        if (!current.seriesWorkIds.includes(work.id)) {
+          current.seriesWorkIds.push(work.id);
+        }
+        usageMap.set(assetId, current);
       }
     }
   }
@@ -222,10 +244,14 @@ async function handleListAssetsAndWorks(
     typeof args['limit'] === 'number' && Number.isInteger(args['limit'])
       ? Math.min(Math.max(1, args['limit']), 500)
       : 200;
+  const offset =
+    typeof args['offset'] === 'number' && Number.isInteger(args['offset']) && args['offset'] >= 0
+      ? args['offset']
+      : 0;
 
   const usageMap = buildUsageMap(snap.works);
 
-  const assetItems = snap.assets
+  const filteredAssets = snap.assets
     .map((asset) => {
       const clean = stripAssetGps(asset);
       const usage = usageMap.get(asset.id) ?? { singleWorkId: null, seriesWorkIds: [] };
@@ -243,8 +269,8 @@ async function handleListAssetsAndWorks(
         return u.singleWorkId === null && u.seriesWorkIds.length === 0;
       }
       return true;
-    })
-    .slice(0, limit);
+    });
+  const assetItems = filteredAssets.slice(offset, offset + limit);
 
   const workCollections = new Map<string, string[]>();
   for (const col of snap.collections) {
@@ -255,35 +281,50 @@ async function handleListAssetsAndWorks(
     }
   }
 
-  const workItems = snap.works
-    .filter((work) => {
-      if (kindFilter === 'single' || kindFilter === 'series') {
-        return work.kind === kindFilter;
-      }
-      return kindFilter !== 'unassigned';
-    })
-    .map((work) => ({
-      id: work.id,
-      kind: work.kind,
-      title: work.title,
-      text: work.text,
-      withdrawn: work.withdrawn,
-      createdAt: work.createdAt,
-      collectionIds: workCollections.get(work.id) ?? [],
-      ...(work.kind === 'single'
-        ? { assetId: work.assetId }
-        : {
-            members: work.members,
-            memberCount: work.members.length,
-            coverAssetId: work.coverAssetId,
-          }),
-    }))
-    .slice(0, limit);
+  const filteredWorks = snap.works.filter((work) => {
+    if (kindFilter === 'single' || kindFilter === 'series') {
+      return work.kind === kindFilter;
+    }
+    return kindFilter !== 'unassigned';
+  });
+  const workItems = filteredWorks.slice(offset, offset + limit).map((work) => ({
+    id: work.id,
+    kind: work.kind,
+    title: work.title,
+    ...(work.titleLocalized === undefined ? {} : { titleLocalized: work.titleLocalized }),
+    text: work.text,
+    customFields: work.customFields,
+    addresses: pageAddressesOf(snap.project.addresses, work.id),
+    withdrawn: work.withdrawn,
+    createdAt: work.createdAt,
+    collectionIds: workCollections.get(work.id) ?? [],
+    ...(work.kind === 'single'
+      ? { assetId: work.assetId }
+      : {
+          members: work.members,
+          memberCount: work.members.length,
+          coverAssetId: work.coverAssetId,
+          sceneNotes: work.sceneNotes,
+          ...(work.sceneNotesLocalized === undefined
+            ? {}
+            : { sceneNotesLocalized: work.sceneNotesLocalized }),
+        }),
+  }));
+
+  const assetsTruncated = offset + assetItems.length < filteredAssets.length;
+  const worksTruncated = offset + workItems.length < filteredWorks.length;
 
   return okResult({
     root: isServerMode(ctx) ? '.' : root,
     totalAssets: snap.assets.length,
     totalWorks: snap.works.length,
+    filteredAssets: filteredAssets.length,
+    filteredWorks: filteredWorks.length,
+    offset,
+    limit,
+    truncated: assetsTruncated || worksTruncated,
+    assetsTruncated,
+    worksTruncated,
     assets: assetItems,
     works: workItems,
   });
@@ -1806,6 +1847,7 @@ export const MEDIA_TOOL_ENTRIES: readonly McpToolEntry[] = [
             enum: ['all', 'landscape', 'portrait', 'square'],
             description: '按照片画幅方向过滤。',
           },
+          offset: { type: 'integer', minimum: 0, description: '分页起始偏移（0 起）。' },
           limit: { type: 'integer', minimum: 1, maximum: 500 },
         },
         additionalProperties: false,

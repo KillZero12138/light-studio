@@ -10,7 +10,12 @@
  * 2. 只 stage 本次改动点名的路径（`paths`），不碰工作区里别人的未提交改动。
  */
 
-import type { Diagnostic } from '@psb/core-schema';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+
+import { LIMITS, graphemeCount } from '@psb/checks';
+import { RESERVED_ADDRESSES, type Diagnostic, type ProjectV2 } from '@psb/core-schema';
 import {
   GitServiceError,
   createGitService,
@@ -19,7 +24,13 @@ import {
 } from '@psb/git-service';
 import { createDiagnostic } from '@psb/validation';
 
-import { PROJECT_FILE_NAME, readProjectDocument } from '@psb/project-io';
+import {
+  PROJECT_FILE_NAME,
+  readProjectDocument,
+  renameWithRetry,
+  unlinkWithRetry,
+  writeTextAtomic,
+} from '@psb/project-io';
 
 import { envError, internalError, preconditionError, type CliFailure } from '../errors.js';
 import { reconcilePendingHistory } from '../import-pending.js';
@@ -205,4 +216,535 @@ export function collectionHasChildrenDiagnostic(
     params: { collectionId, count: childIds.length, ids: childIds.join(',') },
     target: { kind: 'collection', id: collectionId },
   });
+}
+
+// ===== 作品地址分配、地址/标题校验、多语言同步与原子磁盘回滚辅助（Wave 2） =====
+
+const RESERVED_ADDRESS_SET = new Set(RESERVED_ADDRESSES.map((word) => word.toLowerCase()));
+const SLUG_SEGMENT_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+
+/** 返回首个未被占用的地址：优先基地址 `base`，冲突时依次尝试 `${base}-2`、`${base}-3`... */
+export function nextFreeAddress(base: string, taken: ReadonlySet<string>): string {
+  if (!taken.has(base)) {
+    return base;
+  }
+  for (let suffix = 2; ; suffix += 1) {
+    const candidate = `${base}-${String(suffix)}`;
+    if (!taken.has(candidate)) {
+      return candidate;
+    }
+  }
+}
+
+/**
+ * 为作品在所有声明语言下分配确定性且无冲突的 `project.addresses[locale][workId]`
+ * （`work-${workId.toLowerCase()}`，冲突时递增 `-2`、`-3`）。已有地址保持不变。
+ */
+export function allocateWorkAddresses(
+  project: ProjectV2,
+  workId: string,
+): { readonly project: ProjectV2; readonly changed: boolean } {
+  const base = `work-${workId.toLowerCase()}`;
+  const locales =
+    project.site.locales.length > 0 ? project.site.locales : [project.site.sourceLocale];
+  let changed = false;
+  const nextAddresses: Record<string, Record<string, string>> = { ...project.addresses };
+  for (const locale of locales) {
+    const existingTable = nextAddresses[locale];
+    if (existingTable?.[workId] !== undefined) {
+      continue;
+    }
+    const table: Record<string, string> = { ...(existingTable ?? {}) };
+    const taken = new Set(Object.values(table));
+    table[workId] = nextFreeAddress(base, taken);
+    nextAddresses[locale] = table;
+    changed = true;
+  }
+  if (!changed) {
+    return { project, changed: false };
+  }
+  return {
+    project: {
+      ...project,
+      addresses: nextAddresses,
+    },
+    changed: true,
+  };
+}
+
+export interface AddressValidationTarget {
+  readonly entityId: string;
+  readonly kind: 'work' | 'page';
+  readonly pageKind?: 'home' | 'about' | 'gallery' | 'custom' | 'detail-preset';
+  readonly parentId?: string | null;
+}
+
+/**
+ * 校验单条多语地址映射是否满足 I-01/I-02/I-07、保留字首段检查、声明语言检查与首页 index 保护。
+ * 通过返回 `null`，失败返回可读错误说明与结构化 reason。
+ */
+export function validateAddressEntry(options: {
+  readonly project: ProjectV2;
+  readonly target: AddressValidationTarget;
+  readonly locale: string;
+  readonly slug: string;
+}): { readonly message: string; readonly details: Readonly<Record<string, unknown>> } | null {
+  const { project, target, locale, slug } = options;
+  if (!project.site.locales.includes(locale)) {
+    return {
+      message: `地址语言 ${locale} 未在 project.site.locales 中声明`,
+      details: { reason: 'undeclared-locale', locale, declared: project.site.locales },
+    };
+  }
+  if (target.kind === 'page' && target.pageKind === 'home') {
+    if (slug !== 'index') {
+      return {
+        message: '首页地址受保护，必须保持为 index',
+        details: { reason: 'home-address-protected', locale, slug },
+      };
+    }
+    return null;
+  }
+  const allowSlash = target.kind === 'page' && (target.parentId ?? null) !== null;
+  if (!allowSlash && slug.includes('/')) {
+    return {
+      message:
+        target.kind === 'work'
+          ? `作品地址不允许包含斜杠 /：${slug}`
+          : `根页面地址不允许包含斜杠 /：${slug}`,
+      details: { reason: 'address-invalid-chars', locale, slug },
+    };
+  }
+  const segments = allowSlash ? slug.split('/') : [slug];
+  if (segments.some((seg) => !SLUG_SEGMENT_PATTERN.test(seg))) {
+    return {
+      message: `地址格式不合法（仅允许小写字母、数字与单连字符分段）：${slug}`,
+      details: { reason: 'address-invalid-chars', locale, slug },
+    };
+  }
+  if (graphemeCount(slug) > LIMITS.slugMaxGraphemes) {
+    return {
+      message: `地址长度超过上限（${String(LIMITS.slugMaxGraphemes)} 字素）：${slug}`,
+      details: {
+        reason: 'address-too-long',
+        locale,
+        slug,
+        length: graphemeCount(slug),
+        max: LIMITS.slugMaxGraphemes,
+      },
+    };
+  }
+  const firstSegment = (segments[0] ?? '').toLowerCase();
+  if (RESERVED_ADDRESS_SET.has(firstSegment)) {
+    return {
+      message: `地址首段命中保留词「${firstSegment}」：${slug}`,
+      details: { reason: 'address-reserved-word', locale, slug, reserved: firstSegment },
+    };
+  }
+  if (target.kind === 'page' && target.parentId !== undefined && target.parentId !== null) {
+    const parentSlug = project.addresses[locale]?.[target.parentId];
+    if (parentSlug !== undefined && !slug.startsWith(`${parentSlug}/`)) {
+      return {
+        message: `子页面地址必须以父页面地址「${parentSlug}/」开头：${slug}`,
+        details: {
+          reason: 'address-parent-prefix-mismatch',
+          locale,
+          pageId: target.entityId,
+          slug,
+          parentSlug,
+        },
+      };
+    }
+  }
+  const table = project.addresses[locale];
+  if (table !== undefined) {
+    for (const [ownerId, existingSlug] of Object.entries(table)) {
+      if (ownerId !== target.entityId && existingSlug === slug) {
+        return {
+          message: `语言 ${locale} 下地址「${slug}」已被其他实体（${ownerId}）占用`,
+          details: { reason: 'address-duplicate', locale, slug, conflictingEntityId: ownerId },
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/** 校验主标题/名称（非空且 ≤ 20 字素）。 */
+export function validatePrimaryTitle(
+  label: string,
+  value: string,
+): { readonly message: string; readonly details: Readonly<Record<string, unknown>> } | null {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return {
+      message: `${label}不能为空`,
+      details: { reason: 'empty-title', label },
+    };
+  }
+  const length = graphemeCount(trimmed);
+  if (length > LIMITS.titleMaxGraphemes) {
+    return {
+      message: `${label}超过长度上限（最多 ${String(LIMITS.titleMaxGraphemes)} 字，当前 ${String(length)} 字）`,
+      details: { reason: 'title-too-long', label, length, max: LIMITS.titleMaxGraphemes },
+    };
+  }
+  return null;
+}
+
+/** 校验多语言标题/名称映射中每一项（允许空串表示清除；非空项 ≤ 20 字素）。 */
+export function validateLocalizedTitleEntries(
+  label: string,
+  map: Readonly<Record<string, string>>,
+): { readonly message: string; readonly details: Readonly<Record<string, unknown>> } | null {
+  for (const [locale, value] of Object.entries(map)) {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const length = graphemeCount(trimmed);
+    if (length > LIMITS.titleMaxGraphemes) {
+      return {
+        message: `${label}.${locale} 超过长度上限（最多 ${String(LIMITS.titleMaxGraphemes)} 字，当前 ${String(length)} 字）`,
+        details: {
+          reason: 'title-too-long',
+          label: `${label}.${locale}`,
+          locale,
+          length,
+          max: LIMITS.titleMaxGraphemes,
+        },
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * 同步主标题/名称与多语言映射（ADR-0117 / W-26）：
+ * - 仅改主标题且已有 localized 映射时，同步更新 `localized[sourceLocale]`，防止旧译名遮蔽主标题；
+ * - 仅改 localized 且含 `sourceLocale` 非空值时，同步更新主标题；
+ * - 两者同时提供时保留合并语义，且仅当 `sourceLocale` 原已存在于 localized 中时才将其与主标题对齐，
+ *   避免在未指定源语言译名的新建场景中强行多写一个键。
+ */
+export function syncPrimaryAndLocalized(options: {
+  readonly sourceLocale: string;
+  readonly existingPrimary: string;
+  readonly existingLocalized: Readonly<Record<string, string | undefined>> | undefined;
+  readonly incomingPrimary?: string;
+  readonly incomingLocalized?: Readonly<Record<string, string>>;
+}): {
+  readonly primary: string;
+  readonly localized: Record<string, string> | undefined;
+} {
+  const { sourceLocale, existingPrimary, existingLocalized, incomingPrimary, incomingLocalized } =
+    options;
+  const baseLocalized: Record<string, string> = {};
+  if (existingLocalized !== undefined) {
+    for (const [loc, val] of Object.entries(existingLocalized)) {
+      if (typeof val === 'string' && val.trim() !== '') {
+        baseLocalized[loc] = val.trim();
+      }
+    }
+  }
+  const hadSourceLocale = Object.hasOwn(baseLocalized, sourceLocale);
+  const hadAnyLocalized = Object.keys(baseLocalized).length > 0;
+
+  let nextPrimary = incomingPrimary !== undefined ? incomingPrimary.trim() : existingPrimary;
+  const nextLocalized: Record<string, string> = { ...baseLocalized };
+
+  if (incomingLocalized !== undefined) {
+    for (const [loc, val] of Object.entries(incomingLocalized)) {
+      const trimmed = val.trim();
+      if (trimmed === '') {
+        delete nextLocalized[loc];
+      } else {
+        nextLocalized[loc] = trimmed;
+      }
+    }
+    if (incomingPrimary === undefined) {
+      if (Object.hasOwn(incomingLocalized, sourceLocale)) {
+        const synced = nextLocalized[sourceLocale];
+        if (synced !== undefined && synced !== '') {
+          nextPrimary = synced;
+        }
+      }
+    } else if (hadSourceLocale || Object.hasOwn(incomingLocalized, sourceLocale)) {
+      if (nextPrimary !== '') {
+        nextLocalized[sourceLocale] = nextPrimary;
+      }
+    }
+  } else if (incomingPrimary !== undefined && hadAnyLocalized) {
+    if (nextPrimary === '') {
+      delete nextLocalized[sourceLocale];
+    } else {
+      nextLocalized[sourceLocale] = nextPrimary;
+    }
+  }
+
+  return {
+    primary: nextPrimary,
+    localized: Object.keys(nextLocalized).length > 0 ? nextLocalized : undefined,
+  };
+}
+
+/**
+ * 同步组照 `sceneNotes` 与 `sceneNotesLocalized`，并按有效 `memberIds` 剪除孤立键（W-25 / W-26）。
+ */
+export function syncSceneNotesAndLocalized(options: {
+  readonly sourceLocale: string;
+  readonly memberIds: readonly string[];
+  readonly existingNotes: Readonly<Record<string, string>> | undefined;
+  readonly existingLocalized:
+    Readonly<Record<string, Readonly<Record<string, string | undefined>> | undefined>> | undefined;
+  readonly incomingNotes?: Readonly<Record<string, string>>;
+  readonly incomingLocalized?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}): {
+  readonly sceneNotes: Record<string, string>;
+  readonly sceneNotesLocalized: Record<string, Record<string, string>> | undefined;
+} {
+  const {
+    sourceLocale,
+    memberIds,
+    existingNotes,
+    existingLocalized,
+    incomingNotes,
+    incomingLocalized,
+  } = options;
+  const memberSet = new Set(memberIds);
+
+  const notes: Record<string, string> = {};
+  if (existingNotes !== undefined) {
+    for (const [aid, val] of Object.entries(existingNotes)) {
+      if (memberSet.has(aid) && typeof val === 'string') {
+        notes[aid] = val;
+      }
+    }
+  }
+
+  const localized: Record<string, Record<string, string>> = {};
+  if (existingLocalized !== undefined) {
+    for (const [aid, locMap] of Object.entries(existingLocalized)) {
+      if (!memberSet.has(aid) || locMap === undefined) {
+        continue;
+      }
+      const cleaned: Record<string, string> = {};
+      for (const [loc, val] of Object.entries(locMap)) {
+        if (typeof val === 'string' && val.trim() !== '') {
+          cleaned[loc] = val.trim();
+        }
+      }
+      if (Object.keys(cleaned).length > 0) {
+        localized[aid] = cleaned;
+      }
+    }
+  }
+  const hadAnyLocalized = Object.keys(localized).length > 0;
+
+  if (incomingNotes !== undefined) {
+    for (const [aid, val] of Object.entries(incomingNotes)) {
+      if (!memberSet.has(aid)) {
+        continue;
+      }
+      const trimmed = val.trim();
+      if (trimmed === '') {
+        delete notes[aid];
+        const entry = localized[aid];
+        if (entry !== undefined) {
+          delete entry[sourceLocale];
+          if (Object.keys(entry).length === 0) {
+            delete localized[aid];
+          }
+        }
+      } else {
+        notes[aid] = trimmed;
+        if (hadAnyLocalized || localized[aid] !== undefined) {
+          localized[aid] = { ...(localized[aid] ?? {}), [sourceLocale]: trimmed };
+        }
+      }
+    }
+  }
+
+  if (incomingLocalized !== undefined) {
+    for (const [aid, locMap] of Object.entries(incomingLocalized)) {
+      if (!memberSet.has(aid)) {
+        continue;
+      }
+      const hadSourceForAsset = localized[aid]?.[sourceLocale] !== undefined;
+      const merged: Record<string, string> = { ...(localized[aid] ?? {}) };
+      for (const [loc, val] of Object.entries(locMap)) {
+        const trimmed = val.trim();
+        if (trimmed === '') {
+          delete merged[loc];
+        } else {
+          merged[loc] = trimmed;
+        }
+      }
+      if (incomingNotes === undefined || !Object.hasOwn(incomingNotes, aid)) {
+        if (Object.hasOwn(locMap, sourceLocale)) {
+          const sourceVal = merged[sourceLocale];
+          if (sourceVal !== undefined && sourceVal !== '') {
+            notes[aid] = sourceVal;
+          } else {
+            delete notes[aid];
+          }
+        }
+      } else {
+        const primaryNote = notes[aid];
+        if (primaryNote !== undefined && primaryNote !== '') {
+          merged[sourceLocale] = primaryNote;
+        } else if (hadSourceForAsset || Object.hasOwn(locMap, sourceLocale)) {
+          delete merged[sourceLocale];
+        }
+      }
+      if (Object.keys(merged).length > 0) {
+        localized[aid] = merged;
+      } else {
+        delete localized[aid];
+      }
+    }
+  }
+
+  return {
+    sceneNotes: notes,
+    sceneNotesLocalized: Object.keys(localized).length > 0 ? localized : undefined,
+  };
+}
+
+/** 二进制文件原子落盘（临时文件 + `renameWithRetry`）。 */
+export async function writeBytesAtomic(absPath: string, bytes: Uint8Array): Promise<void> {
+  const dir = dirname(absPath);
+  await mkdir(dir, { recursive: true });
+  const tmp = join(dir, `.rollback.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    await writeFile(tmp, bytes);
+    await renameWithRetry(tmp, absPath);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+function isUtf8TextPath(absPath: string): boolean {
+  const lower = absPath.toLowerCase();
+  return (
+    lower.endsWith('.md') ||
+    lower.endsWith('.json') ||
+    lower.endsWith('.html') ||
+    lower.endsWith('.css') ||
+    lower.endsWith('.mjs') ||
+    lower.endsWith('.js') ||
+    lower.endsWith('.txt') ||
+    lower.endsWith('.gitignore')
+  );
+}
+
+async function restoreFileBytesAtomic(absPath: string, previous: Buffer | null): Promise<void> {
+  if (previous === null) {
+    await unlinkWithRetry(absPath);
+    return;
+  }
+  await mkdir(dirname(absPath), { recursive: true });
+  if (isUtf8TextPath(absPath)) {
+    await writeTextAtomic(absPath, previous.toString('utf8'));
+  } else {
+    await writeBytesAtomic(absPath, previous);
+  }
+}
+
+export interface DiskRollbackTracker {
+  /** 捕获文件改写前的快照（同一绝对路径仅记录第一次，避免多次改写覆盖原始快照）。 */
+  captureFile(absPath: string): Promise<void>;
+  /** 捕获即将执行 `.trash/` 移动的源文件与回收站目标文件快照，回滚时优先原子迁回。 */
+  captureTrashMove(sourcePath: string, trashPath: string): Promise<void>;
+  /** 注册自定义回滚步骤。 */
+  addUndo(fn: () => Promise<void>): void;
+  /** 按后进先出顺序执行全部回滚，返回失败详情数组（空数组表示完全恢复）。 */
+  rollback(): Promise<readonly string[]>;
+}
+
+/** 构造原子磁盘回滚追踪器：使用 `writeTextAtomic` / `renameWithRetry` / `unlinkWithRetry` 恢复。 */
+export function createDiskRollbackTracker(): DiskRollbackTracker {
+  const captured = new Set<string>();
+  const undoActions: Array<() => Promise<void>> = [];
+
+  const keyOf = (absPath: string): string => {
+    const resolved = resolve(absPath);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+
+  const readOptional = async (absPath: string): Promise<Buffer | null> => {
+    try {
+      return await readFile(absPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    }
+  };
+
+  return {
+    async captureFile(absPath: string): Promise<void> {
+      const key = keyOf(absPath);
+      if (captured.has(key)) {
+        return;
+      }
+      const previous = await readOptional(absPath);
+      captured.add(key);
+      undoActions.push(async () => {
+        await restoreFileBytesAtomic(absPath, previous);
+      });
+    },
+
+    async captureTrashMove(sourcePath: string, trashPath: string): Promise<void> {
+      const srcKey = keyOf(sourcePath);
+      const dstKey = keyOf(trashPath);
+      const prevSource = captured.has(srcKey) ? undefined : await readOptional(sourcePath);
+      const prevTrash = captured.has(dstKey) ? undefined : await readOptional(trashPath);
+      if (prevSource !== undefined) captured.add(srcKey);
+      if (prevTrash !== undefined) captured.add(dstKey);
+
+      undoActions.push(async () => {
+        if (prevSource !== undefined && prevTrash === null) {
+          // 回收站目标原本不存在：优先直接 renameWithRetry 迁回原位，失败再回退原子写 + unlink。
+          try {
+            await mkdir(dirname(sourcePath), { recursive: true });
+            await renameWithRetry(trashPath, sourcePath);
+            if (prevSource !== null) {
+              // 保证内容与快照逐字节一致（若源文件在迁出前本已存在）。
+              const restored = await readOptional(sourcePath);
+              if (restored === null || !restored.equals(prevSource)) {
+                await restoreFileBytesAtomic(sourcePath, prevSource);
+              }
+            }
+            return;
+          } catch {
+            // Fall through to atomic restore + unlink.
+          }
+        }
+        if (prevSource !== undefined) {
+          await restoreFileBytesAtomic(sourcePath, prevSource);
+        }
+        if (prevTrash !== undefined) {
+          await restoreFileBytesAtomic(trashPath, prevTrash);
+        }
+      });
+    },
+
+    addUndo(fn: () => Promise<void>): void {
+      undoActions.push(fn);
+    },
+
+    async rollback(): Promise<readonly string[]> {
+      const errors: string[] = [];
+      for (let i = undoActions.length - 1; i >= 0; i -= 1) {
+        try {
+          await undoActions[i]!();
+        } catch (undoErr) {
+          errors.push(undoErr instanceof Error ? undoErr.message : String(undoErr));
+        }
+      }
+      return errors;
+    },
+  };
 }

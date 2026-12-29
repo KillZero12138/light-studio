@@ -107,11 +107,6 @@ async function listMarkdown(dir: string): Promise<string[]> {
   return entries.filter((name) => extname(name) === '.md').sort();
 }
 
-async function readJsonFile(file: string): Promise<unknown> {
-  const text = await readFile(file, 'utf8');
-  return JSON.parse(text.replace(/^\uFEFF/u, '')) as unknown;
-}
-
 export interface ContentLayers {
   readonly works: readonly Work[];
   readonly pages: readonly Page[];
@@ -143,7 +138,11 @@ export async function loadContent(root: string): Promise<LoadResult<ContentLayer
  */
 export async function loadContentTolerant(
   root: string,
-  options: { readonly skipPages?: boolean; readonly includeAssetBytes?: boolean } = {},
+  options: {
+    readonly skipPages?: boolean;
+    readonly includeAssetBytes?: boolean;
+    readonly tolerantJson?: boolean;
+  } = {},
 ): Promise<{ value: ContentLayers; issues: readonly SchemaIssue[] }> {
   const sourceFiles: ScopedSourceFile[] = [];
   const issues: SchemaIssue[] = [];
@@ -162,7 +161,7 @@ export async function loadContentTolerant(
     scope: 'project',
   });
 
-  const readEntities = async <T>(
+  const readEntities = async <T extends { readonly id: string }>(
     dir: string,
     files: readonly string[],
     parse: (
@@ -171,30 +170,42 @@ export async function loadContentTolerant(
     kindLabel: string,
   ): Promise<T[]> => {
     const out: T[] = [];
+    const seenIds = new Set<string>();
     for (const file of files) {
       const absolute = join(dir, file);
+      const sourceFile = relativePosix(root, absolute);
       const text = await readFile(absolute, 'utf8');
       const normalized = text.replace(/\r\n?/gu, '\n');
       sourceFiles.push({
-        path: relativePosix(root, absolute),
+        path: sourceFile,
         sha256: digestText(encoder.encode(normalized)),
         scope: 'content',
       });
       const front = readFrontMatter(normalized);
       if (front === null) {
-        issues.push(
-          issueOf(
-            relativePosix(root, absolute),
-            `${kindLabel} 的 frontmatter 不是可解析的 YAML 映射`,
-          ),
-        );
+        issues.push(issueOf(sourceFile, `${kindLabel} 的 frontmatter 不是可解析的 YAML 映射`));
         continue;
       }
       const parsed = parse(front);
       if (!parsed.ok) {
-        issues.push(issueOf(relativePosix(root, absolute), parsed.path));
+        issues.push(issueOf(sourceFile, parsed.path));
         continue;
       }
+      const expectedId = basename(file, '.md');
+      if (parsed.value.id !== expectedId) {
+        issues.push(
+          issueOf(
+            sourceFile,
+            `${kindLabel} 的 frontmatter id（${parsed.value.id}）与文件名（${expectedId}）不一致`,
+          ),
+        );
+        continue;
+      }
+      if (seenIds.has(parsed.value.id)) {
+        issues.push(issueOf(sourceFile, `${kindLabel} 的 id（${parsed.value.id}）重复`));
+        continue;
+      }
+      seenIds.add(parsed.value.id);
       out.push(parsed.value);
     }
     return out;
@@ -233,9 +244,9 @@ export async function loadContentTolerant(
     parse: (value: unknown) => { readonly ok: true; readonly value: T[] } | { readonly ok: false },
     label: string,
   ): Promise<T[]> => {
-    let raw: unknown;
+    let text: string;
     try {
-      raw = await readJsonFile(file);
+      text = await readFile(file, 'utf8');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {
@@ -243,15 +254,25 @@ export async function loadContentTolerant(
       }
       throw error;
     }
-    const text = await readFile(file, 'utf8');
+    const sourceFile = relativePosix(root, file);
     sourceFiles.push({
-      path: relativePosix(root, file),
+      path: sourceFile,
       sha256: digestText(encoder.encode(text.replace(/^\uFEFF/u, '').replace(/\r\n?/gu, '\n'))),
       scope: 'content',
     });
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text.replace(/^\uFEFF/u, '')) as unknown;
+    } catch (error) {
+      if (options.tolerantJson !== false && error instanceof SyntaxError) {
+        issues.push(issueOf(sourceFile, `${label} 不是合法 JSON`));
+        return [];
+      }
+      throw error;
+    }
     const parsed = parse(raw);
     if (!parsed.ok) {
-      issues.push(issueOf(relativePosix(root, file), label));
+      issues.push(issueOf(sourceFile, label));
       return [];
     }
     return parsed.value;
@@ -350,14 +371,30 @@ async function readBlockPagesTolerant(
   const dir = pagesDirPath(root);
   const pages: PageV2[] = [];
   const issues: SchemaIssue[] = [];
+  const seenIds = new Set<string>();
   for (const name of await listMarkdown(dir)) {
+    const expectedId = name.slice(0, -3);
     const sourceFile = `content/pages/${name}`;
     try {
-      const document = await readPageDocument(root, name.slice(0, -3));
+      const document = await readPageDocument(root, expectedId);
       if (document.kind === 'v1') {
         issues.push(issueOf(sourceFile, '不是 v2 页面（缺 layout）'));
         continue;
       }
+      if (document.value.id !== expectedId) {
+        issues.push(
+          issueOf(
+            sourceFile,
+            `page 的 frontmatter id（${document.value.id}）与文件名（${expectedId}）不一致`,
+          ),
+        );
+        continue;
+      }
+      if (seenIds.has(document.value.id)) {
+        issues.push(issueOf(sourceFile, `page 的 id（${document.value.id}）重复`));
+        continue;
+      }
+      seenIds.add(document.value.id);
       pages.push(document.value);
     } catch {
       issues.push(issueOf(sourceFile, '无法解析为 v2 页面'));
@@ -366,7 +403,10 @@ async function readBlockPagesTolerant(
   return { pages, issues };
 }
 
-async function loadBlockContentInternal(root: string): Promise<
+async function loadBlockContentInternal(
+  root: string,
+  options: { readonly tolerantJson?: boolean } = {},
+): Promise<
   | {
       readonly ok: true;
       readonly value: BlockContentLayers;
@@ -382,7 +422,11 @@ async function loadBlockContentInternal(root: string): Promise<
   let content;
   try {
     // `loadBlockContent` / `loadBlockContentTolerant` 丢弃 `sourceFiles`，跳过资产扫描（V-16）。
-    content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
+    content = await loadContentTolerant(root, {
+      skipPages: true,
+      includeAssetBytes: false,
+      ...(options.tolerantJson === undefined ? {} : { tolerantJson: options.tolerantJson }),
+    });
   } catch (error) {
     return {
       ok: false,
@@ -413,7 +457,7 @@ export async function loadBlockContentTolerant(root: string): Promise<
     }
   | { readonly ok: false; readonly failure: CliFailure }
 > {
-  const loaded = await loadBlockContentInternal(root);
+  const loaded = await loadBlockContentInternal(root, { tolerantJson: true });
   if (!loaded.ok) {
     return loaded;
   }
@@ -434,7 +478,7 @@ export async function loadBlockContent(
   root: string,
   options: { readonly includePages?: boolean } = {},
 ): Promise<LoadResult<BlockContentLayers>> {
-  const loaded = await loadBlockContentInternal(root);
+  const loaded = await loadBlockContentInternal(root, { tolerantJson: false });
   if (!loaded.ok) {
     return loaded;
   }
@@ -691,7 +735,10 @@ export async function loadLayers(root: string): Promise<LoadResult<ProjectLayers
 
   let content: ContentLayers;
   try {
-    const loaded = await loadContentTolerant(root, { includeAssetBytes: false });
+    const loaded = await loadContentTolerant(root, {
+      includeAssetBytes: false,
+      tolerantJson: false,
+    });
     if (loaded.issues.length > 0) {
       return { ok: false, failure: schemaError(loaded.issues) };
     }

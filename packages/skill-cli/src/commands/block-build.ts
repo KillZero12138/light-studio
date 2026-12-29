@@ -28,11 +28,12 @@ import {
   type BlockRenderBundle,
   type RuntimeVendorMap,
 } from '@psb/site-runtime';
+import { assembleReport } from '@psb/validation';
 import type { BuildArgs, GlobalArgs } from '../args.js';
 import { loadBlockSource } from '../block-source.js';
-import { buildBlockCheckInput } from '../check-input.js';
+import { buildBlockCheckInput, readPrevPublishedWorkIds } from '../check-input.js';
 import { blockingDiagnostics, runChecks } from '../check-run.js';
-import { diagnosticsError, envError, schemaError, versionError } from '../errors.js';
+import { diagnosticsError, envError, schemaError, usageError, versionError } from '../errors.js';
 import { withWriteLock } from '../lock.js';
 import { failed, succeeded, type CommandContext, type CommandOutcome } from '../types.js';
 import { ensureProjectProtectedVariants } from './media-protection.js';
@@ -309,6 +310,21 @@ async function previousManifest(directory: string): Promise<SiteManifestV2 | und
   }
 }
 
+export interface BlockPublishArchive {
+  readonly blocking: readonly {
+    readonly code: string;
+    readonly pageId: string;
+    readonly target: 'page' | 'work';
+    readonly decision: 'exclude';
+    readonly origin: 'user' | 'rule';
+  }[];
+  readonly excluded: readonly {
+    readonly kind: 'page' | 'work';
+    readonly id: string;
+    readonly code: string;
+  }[];
+}
+
 export async function runBlockBuild(
   ctx: CommandContext,
   input: {
@@ -316,9 +332,11 @@ export async function runBlockBuild(
     readonly build: BuildArgs;
     readonly publish?: {
       readonly id: string;
+      readonly excludes?: readonly { readonly kind: 'page' | 'work'; readonly id: string }[];
       readonly record: (
         plan: BlockLocalePlan,
         directory: string,
+        archive: BlockPublishArchive,
       ) => Promise<{ readonly previousPublishId: string | null; readonly content: string }>;
     };
   },
@@ -426,6 +444,103 @@ export async function runBlockBuild(
       const blocking = blockingDiagnostics(run);
       if (blocking.length > 0) return { ok: false as const, failure: diagnosticsError(blocking) };
 
+      let archive: BlockPublishArchive = { blocking: [], excluded: [] };
+      let snapshotForPlan = loaded.snapshot;
+      if (publish !== undefined) {
+        const rawExcludes = publish.excludes ?? [];
+        const seenExcludeKeys = new Set<string>();
+        const userExcludes = rawExcludes.filter((item) => {
+          const key = `${item.kind}:${item.id}`;
+          if (seenExcludeKeys.has(key)) return false;
+          seenExcludeKeys.add(key);
+          return true;
+        });
+        const pageIds = new Set(loaded.snapshot.pages.map((page) => page.id));
+        const workIds = new Set(loaded.snapshot.works.map((work) => work.id));
+        for (const item of userExcludes) {
+          const known = item.kind === 'page' ? pageIds.has(item.id) : workIds.has(item.id);
+          if (!known) {
+            return {
+              ok: false as const,
+              failure: usageError({
+                arg: '--exclude',
+                expected: '项目里存在的 page / work 实体（26 位大写 ULID）',
+                received: `${item.kind}:${item.id}`,
+              }),
+            };
+          }
+        }
+        const home = loaded.snapshot.pages.find((page) => page.kind === 'home');
+        if (
+          home !== undefined &&
+          userExcludes.some((item) => item.kind === 'page' && item.id === home.id)
+        ) {
+          return {
+            ok: false as const,
+            failure: usageError({
+              arg: '--exclude',
+              expected: '非首页实体（首页不可排除）',
+              received: `page:${home.id}`,
+            }),
+          };
+        }
+
+        const prevPublishedWorkIds = await readPrevPublishedWorkIds(
+          global.root,
+          loaded.snapshot.project.site.locales,
+          loaded.snapshot.works,
+        );
+        const report = assembleReport({
+          level: 'publish',
+          diagnostics: run.diagnostics,
+          previouslyPublishedWorkIds: [...prevPublishedWorkIds],
+        });
+        const upgradedWorkIds = report.blocking.flatMap((item) =>
+          item.reason === 'previously-published' ? [item.target.id] : [],
+        );
+        const userExcludedWorkIds = userExcludes
+          .filter((item) => item.kind === 'work')
+          .map((item) => item.id);
+        const upgradedOnly = upgradedWorkIds.filter((id) => !userExcludedWorkIds.includes(id));
+        const exclude = {
+          pageIds: userExcludes.filter((item) => item.kind === 'page').map((item) => item.id),
+          workIds: [...userExcludedWorkIds, ...upgradedOnly],
+        };
+        archive = {
+          blocking: [
+            ...userExcludes.map((item) => ({
+              code: '',
+              pageId: item.id,
+              target: item.kind,
+              decision: 'exclude' as const,
+              origin: 'user' as const,
+            })),
+            ...upgradedOnly.map((id) => ({
+              code: 'work.series_single_member',
+              pageId: id,
+              target: 'work' as const,
+              decision: 'exclude' as const,
+              origin: 'rule' as const,
+            })),
+          ],
+          excluded: [
+            ...userExcludes.map((item) => ({
+              kind: item.kind,
+              id: item.id,
+              code: '',
+            })),
+            ...upgradedOnly.map((id) => ({
+              kind: 'work' as const,
+              id,
+              code: 'work.series_single_member',
+            })),
+          ],
+        };
+        if (exclude.pageIds.length > 0 || exclude.workIds.length > 0) {
+          snapshotForPlan = { ...loaded.snapshot, exclude };
+        }
+      }
+
       const history = await loadBlockHistory(global.root);
       const expected = canonicalJson({
         history,
@@ -445,7 +560,7 @@ export async function runBlockBuild(
         const previous = await previousManifest(directory);
         const previousDigest = canonicalJson(previous ?? null);
         const planned = planBlockLocale(ctx, {
-          snapshot: loaded.snapshot,
+          snapshot: snapshotForPlan,
           bundles: loaded.bundles,
           runtimeVendors: loaded.runtimeVendors,
           locale,
@@ -480,7 +595,7 @@ export async function runBlockBuild(
       const artifacts: (ArtifactRecord & { readonly previousPublishId?: string | null })[] = [];
       for (const plan of plans) {
         const distRoot = join(global.root, DIST_DIR);
-        const record = await publish?.record(plan, join(distRoot, plan.locale));
+        const record = await publish?.record(plan, join(distRoot, plan.locale), archive);
         const written = await writeLocale(ctx, {
           root: global.root,
           distRoot,
@@ -501,12 +616,12 @@ export async function runBlockBuild(
         );
       }
       const indexed = await writeIndex(ctx, join(global.root, DIST_DIR), buildId, artifacts);
-      return indexed.ok ? { ok: true as const, value: { buildId, artifacts } } : indexed;
+      return indexed.ok ? { ok: true as const, value: { buildId, artifacts, archive } } : indexed;
     },
   );
   if (!locked.ok) return failed(locked.failure);
   if (!locked.value.ok) return failed(locked.value.failure);
-  const { buildId, artifacts } = locked.value.value;
+  const { buildId, artifacts, archive } = locked.value.value;
   const recorded = await recordInputs(ctx, {
     command: publish === undefined ? 'build' : 'publish',
     global,
@@ -524,8 +639,8 @@ export async function runBlockBuild(
       ? {}
       : {
           publishId: publish.id,
-          blocking: [],
-          excluded: [],
+          blocking: archive.blocking,
+          excluded: archive.excluded,
           ...(recorded.value === null ? {} : { commit: recorded.value }),
         }),
   });

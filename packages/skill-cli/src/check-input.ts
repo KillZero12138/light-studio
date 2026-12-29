@@ -386,7 +386,10 @@ async function readManifestWorkIds(
         continue;
       }
       const page = entry as Record<string, unknown>;
-      if (page['kind'] === 'work' && typeof page['id'] === 'string') {
+      if (
+        (page['kind'] === 'work' || page['kind'] === 'detail') &&
+        typeof page['id'] === 'string'
+      ) {
         workIds.add(page['id']);
       }
       const inputs = page['inputs'];
@@ -399,7 +402,9 @@ async function readManifestWorkIds(
           if (typeof path !== 'string') {
             continue;
           }
-          const match = /^content\/works\/([^/]+)\.md$/u.exec(path);
+          const match = /^content\/works\/([^/]+)(?:\.md|\/(?:cover|members|detail-fields))$/u.exec(
+            path,
+          );
           if (match?.[1] !== undefined) {
             workIds.add(match[1]);
           }

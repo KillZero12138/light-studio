@@ -1098,11 +1098,20 @@ function parseWorkCreate(tokens: RawTokens): WorkCreateArgs | CliFailure {
     return usageError({ arg: '--assets', expected: '至少一个素材 id（逗号分隔）', received: '' });
   }
   const assets: string[] = [];
+  const seenAssets = new Set<string>();
   for (const part of assetsRaw.split(',')) {
     const id = parseContentId('--assets', part.trim());
     if (isFailure(id)) {
       return id;
     }
+    if (seenAssets.has(id)) {
+      return usageError({
+        arg: '--assets',
+        expected: '不重复的素材 id 列表（逗号分隔）',
+        received: assetsRaw,
+      });
+    }
+    seenAssets.add(id);
     assets.push(id);
   }
   return { collection, assets };

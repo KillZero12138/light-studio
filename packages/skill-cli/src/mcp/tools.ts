@@ -95,6 +95,40 @@ const SERVER_MODE_HIDDEN_TOOLS: ReadonlySet<string> = new Set([
   'psb_switch_site',
 ]);
 
+/** 只读令牌允许调用的工具白名单（默认拒绝，与 Studio HTTP 中间件保持同源纵深防御，W-36）。 */
+const READ_ONLY_SCOPE_TOOLS: ReadonlySet<string> = new Set([
+  'psb_site_overview',
+  'psb_run_check',
+  'psb_list_sites',
+  'psb_list_assets_and_works',
+  'psb_query_library',
+  'psb_list_pages_and_collections',
+  'psb_search_blocks_catalog',
+  'psb_discover_blocks',
+  'psb_inspect_block',
+  'psb_custom_block_studio',
+  'psb_preview_and_audit',
+  'psb_deploy_check',
+  'psb_get_deployments',
+]);
+
+const READ_ONLY_PROPOSAL_ACTIONS: ReadonlySet<string> = new Set(['list', 'inspect', 'get_policy']);
+const READ_ONLY_SESSION_ACTIONS: ReadonlySet<string> = new Set(['status', 'get_focus']);
+
+function isToolCallAllowedForReadOnlyScope(name: string, args: Record<string, unknown>): boolean {
+  if (READ_ONLY_SCOPE_TOOLS.has(name)) {
+    return true;
+  }
+  const action = typeof args['action'] === 'string' ? args['action'] : '';
+  if (name === 'psb_manage_proposals') {
+    return READ_ONLY_PROPOSAL_ACTIONS.has(action);
+  }
+  if (name === 'psb_session_control') {
+    return READ_ONLY_SESSION_ACTIONS.has(action);
+  }
+  return false;
+}
+
 function cloneSchemaWithoutKeys(
   schema: McpToolDefinition['inputSchema'],
   removedKeys: ReadonlySet<string>,
@@ -287,6 +321,14 @@ export async function callMcpTool(
   const handler = HANDLER_BY_NAME.get(name);
   if (handler === undefined) {
     return errorResult(`未知工具：${name}`);
+  }
+  if (ctx.tokenScope === 'read-only' && !isToolCallAllowedForReadOnlyScope(name, args)) {
+    const denied = errorResult('只读令牌禁止调用写入型 MCP 工具或写入子操作', {
+      errorKind: 'precondition',
+      precondition: { reason: 'read-only-scope' },
+      tool: name,
+    });
+    return isServerMode(ctx) ? redactServerToolResult(denied, ctx) : denied;
   }
   if (isServerMode(ctx)) {
     const rootGuard = assertNoServerRootOverride(ctx, args);

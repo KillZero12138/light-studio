@@ -418,13 +418,23 @@ describe('合法 v2：合集 → 单图 → 组照 → list/show 读回', () => 
       { pageId: PAGE_REF, moduleIndex: 0 },
     ]);
 
-    // 写命令只动作品文件与 collections.json：既有作品与 project.json 原字节不变。
+    // 既有作品原字节不变；project.json 已为新建作品分配默认详情地址（W-06）且保留既有地址。
     expect(
       (await readFile(join(root, 'content', 'works', `${WORK_EXISTING}.md`))).equals(
         existingWorkBytes,
       ),
     ).toBe(true);
-    expect((await readFile(join(root, 'project.json'))).equals(projectBytes)).toBe(true);
+    const projectAfter = JSON.parse(await readFile(join(root, 'project.json'), 'utf8')) as {
+      addresses: Record<string, Record<string, string>>;
+    };
+    const projectBefore = JSON.parse(projectBytes.toString('utf8')) as {
+      addresses: Record<string, Record<string, string>>;
+    };
+    expect(projectAfter.addresses['zh-CN']).toEqual({
+      ...projectBefore.addresses['zh-CN'],
+      [singleId]: `work-${singleId.toLowerCase()}`,
+      [seriesId]: `work-${seriesId.toLowerCase()}`,
+    });
   }, 60_000);
 
   it('只读命令零写入：list/show 前后全树文件字节与提交数不变', async () => {

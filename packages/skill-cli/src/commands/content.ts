@@ -14,7 +14,7 @@
  * 4. **写入动作取 `.lock`**（§4.2 顺序：版本门 → 项目根 → 锁），读命令一个字节都不写。
  */
 
-import { readFile, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import {
@@ -24,24 +24,31 @@ import {
   type Collection,
   type Page,
   type PageV2,
+  type ProjectV2,
   type Work,
 } from '@psb/core-schema';
 import {
+  GITIGNORE_FILE_NAME,
+  PROJECT_FILE_NAME,
   canonicalJson,
   collectionsFilePath,
   isProjectRoot,
   moveCollectionToTrash,
   moveWorkToTrash,
   pagesDirPath,
+  projectFilePath,
   readFrontMatter,
-  readPageDocuments,
   readSchemaVersion,
   readTrashManifest,
   setPageWithdrawn,
   setCollectionWithdrawn,
   setWorkWithdrawn,
+  trashContentEntityPath,
   trashManifestPath,
+  unlinkWithRetry,
+  worksDirPath,
   writeFrontMatter,
+  writeProjectV2,
   writeTextAtomic,
   type TrashRecord,
 } from '@psb/project-io';
@@ -65,17 +72,18 @@ import { checkBlockDeletion } from '@psb/checks';
 import {
   loadBlockContent,
   loadBlockContentTolerant,
-  loadContentTolerant,
   loadLayers,
   loadLayersTolerant,
   readBlockProject,
   versionGate,
 } from '../project.js';
 import {
+  allocateWorkAddresses,
   cliSourceWriteGate,
   collectionBlockedByPageDiagnostic,
   collectionHasChildrenDiagnostic,
   commitChanges,
+  createDiskRollbackTracker,
   ioFailureOf,
   pendingHistoryGate,
   workMissingDiagnostics,
@@ -480,12 +488,14 @@ async function runWorkCreate(
       let collections: readonly Collection[];
       let assetRecords: readonly Asset[];
       let existingWorks: readonly Work[];
+      let blockProject: ProjectV2 | null = null;
       if (gate.block) {
         // 作品骨架与页面无关：v2 只严格校验 project / works / collections / assets。
         const loaded = await loadBlockContent(root, { includePages: false });
         if (!loaded.ok) {
           return { failure: loaded.failure };
         }
+        blockProject = loaded.value.project;
         collections = loaded.value.collections;
         assetRecords = loaded.value.assets;
         existingWorks = loaded.value.works;
@@ -506,6 +516,15 @@ async function runWorkCreate(
       }
       const knownAssets = new Set(assetRecords.map((asset) => asset.id));
       const assets = params.assets ?? [];
+      if (new Set(assets).size !== assets.length) {
+        return {
+          failure: usageError({
+            arg: '--assets',
+            expected: '不重复的素材 id 列表（逗号分隔）',
+            received: assets.join(','),
+          }),
+        };
+      }
       const missing = assets.filter((assetId) => !knownAssets.has(assetId));
       if (missing.length > 0) {
         return { failure: preconditionError('not-found', 'content/assets.json') };
@@ -566,11 +585,32 @@ async function runWorkCreate(
       }
 
       const workRelative = `content/works/${id}.md`;
+      const workAbs = join(root, ...workRelative.split('/'));
+      const colAbs = collectionsFilePath(root);
+      const projAbs = projectFilePath(root);
+      const prevCollectionsText = await readFile(colAbs, 'utf8').catch(() => null);
+      const prevProjectText =
+        blockProject !== null ? await readFile(projAbs, 'utf8').catch(() => null) : null;
+
+      let workWritten = false;
+      let collectionsWritten = false;
+      let projectWritten = false;
+
+      const rollbackWorkCreate = async (): Promise<void> => {
+        if (projectWritten && prevProjectText !== null) {
+          await writeTextAtomic(projAbs, prevProjectText).catch(() => undefined);
+        }
+        if (collectionsWritten && prevCollectionsText !== null) {
+          await writeTextAtomic(colAbs, prevCollectionsText).catch(() => undefined);
+        }
+        if (workWritten) {
+          await unlinkWithRetry(workAbs).catch(() => undefined);
+        }
+      };
+
       try {
-        await writeTextAtomic(
-          join(root, ...workRelative.split('/')),
-          writeFrontMatter(parsed.data, ''),
-        );
+        await writeTextAtomic(workAbs, writeFrontMatter(parsed.data, ''));
+        workWritten = true;
       } catch (error) {
         return { failure: ioFailureOf(error) };
       }
@@ -578,13 +618,28 @@ async function runWorkCreate(
       try {
         const updated = await appendWorkToCollection(root, params.collection, id);
         if (!updated.ok) {
-          // 第二步失败：删掉刚写的作品文件，避免留下“孤儿作品 / 半条关系”。
-          await rm(join(root, ...workRelative.split('/')), { force: true }).catch(() => undefined);
+          await rollbackWorkCreate();
           return { failure: updated.failure };
         }
+        collectionsWritten = true;
       } catch (error) {
-        await rm(join(root, ...workRelative.split('/')), { force: true }).catch(() => undefined);
+        await rollbackWorkCreate();
         return { failure: ioFailureOf(error) };
+      }
+
+      const commitPaths = [workRelative, 'content/collections.json'];
+      if (blockProject !== null) {
+        const allocated = allocateWorkAddresses(blockProject, id);
+        if (allocated.changed) {
+          try {
+            await writeProjectV2(root, allocated.project);
+            projectWritten = true;
+            commitPaths.push(PROJECT_FILE_NAME);
+          } catch (error) {
+            await rollbackWorkCreate();
+            return { failure: ioFailureOf(error) };
+          }
+        }
       }
 
       const committed = await commitChanges({
@@ -596,10 +651,11 @@ async function runWorkCreate(
           kind: work.kind,
           assets: assets.join(','),
         },
-        paths: [workRelative, 'content/collections.json'],
+        paths: commitPaths,
         noCommit: global.noCommit,
       });
       if (!committed.ok) {
+        await rollbackWorkCreate();
         return { failure: committed.failure };
       }
       note(ctx, global, `content work create：${workRelative}（${work.kind}）`);
@@ -701,7 +757,7 @@ async function runCollectionDelete(
   return runTrashCommand(ctx, global, args.id, 'collection');
 }
 
-/** ④⑥ 共用的「取锁 → project-io 回收区写路径 → 一次提交 → 回填 manifest 的 commit」。 */
+/** ④⑥ 共用的「取锁 → v2 锁内引用检查 → project-io 回收区写路径 → 一次提交（失败回滚） → 回填 manifest 的 commit」。 */
 async function runTrashCommand(
   ctx: CommandContext,
   global: GlobalArgs,
@@ -712,19 +768,6 @@ async function runTrashCommand(
   const gate = await writeGate(root);
   if (!gate.ok) {
     return failed(gate.failure);
-  }
-  if (gate.block) {
-    const pages = (await readPageDocuments(root)).flatMap((page) =>
-      page.kind === 'v2' ? [page.value] : [],
-    );
-    const content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
-    if (content.issues.length > 0) return failed(schemaError(content.issues));
-    const diagnostics = checkBlockDeletion(
-      { pages, works: content.value.works, collections: content.value.collections },
-      collectBlockReferences(pages),
-      { kind, id },
-    );
-    if (diagnostics.length > 0) return failed({ errorKind: 'diagnostics', diagnostics });
   }
 
   const locked = await withWriteLock(
@@ -747,6 +790,60 @@ async function runTrashCommand(
       if (pendingGate !== null) {
         return { failure: pendingGate };
       }
+      // v2 引用检查在写锁内以容错模式执行：不因无关坏页崩退 5，也不因无关坏作品阻断删除坏文件（W-28）。
+      if (gate.block) {
+        const loaded = await loadBlockContentTolerant(root);
+        if (!loaded.ok) {
+          return { failure: loaded.failure };
+        }
+        const rawDiagnostics = checkBlockDeletion(
+          {
+            pages: loaded.value.pages,
+            works: loaded.value.works,
+            collections: loaded.value.collections,
+          },
+          collectBlockReferences(loaded.value.pages),
+          { kind, id },
+        );
+        if (rawDiagnostics.length > 0) {
+          const diagnostics =
+            kind === 'work'
+              ? rawDiagnostics.map((diag) =>
+                  diag.code === 'block.binding_missing'
+                    ? createDiagnostic({
+                        code: 'work.missing',
+                        params: {
+                          workId: id,
+                          field: `content/pages/${diag.target.id}.md#block.${String(diag.params['blockId'] ?? '')}.${String(diag.params['inputName'] ?? '')}`,
+                        },
+                        target: { kind: 'work', id },
+                      })
+                    : diag,
+                )
+              : rawDiagnostics;
+          return { failure: diagnosticsError(diagnostics) };
+        }
+      }
+
+      const tracker = createDiskRollbackTracker();
+      try {
+        await tracker.captureFile(join(root, GITIGNORE_FILE_NAME));
+        await tracker.captureFile(trashManifestPath(root));
+        await tracker.captureFile(collectionsFilePath(root));
+        if (kind === 'work') {
+          await tracker.captureTrashMove(
+            join(worksDirPath(root), `${id}.md`),
+            join(trashContentEntityPath(root, 'works'), `${id}.md`),
+          );
+        } else {
+          await tracker.captureFile(
+            join(trashContentEntityPath(root, 'collections'), `${id}.json`),
+          );
+        }
+      } catch (error) {
+        return { failure: ioFailureOf(error) };
+      }
+
       const input = { id, deletedAt: ctx.deps.now().toISOString() };
       const outcome =
         kind === 'work'
@@ -765,6 +862,7 @@ async function runTrashCommand(
         noCommit: global.noCommit,
       });
       if (!committed.ok) {
+        await tracker.rollback();
         return { failure: committed.failure };
       }
       // `manifest.json` 的 `commit` 字段由命令层提交后回填（trash.ts 留空串的原因）；
@@ -927,11 +1025,17 @@ async function runCollectionCreate(
       }
 
       const id = ctx.deps.newId();
+      const parentId = args.parent ?? null;
+      const siblingOrders = entries
+        .filter((item) => (item['parentId'] ?? null) === parentId)
+        .map((item) =>
+          typeof item['order'] === 'number' && Number.isFinite(item['order']) ? item['order'] : -1,
+        );
       const entry = {
         id,
-        parentId: args.parent ?? null,
+        parentId,
         name: '未命名合集',
-        order: entries.filter((item) => item['parentId'] === (args.parent ?? null)).length,
+        order: Math.max(-1, ...siblingOrders) + 1,
         workIds: [],
       };
       const parsed = CollectionSchema.safeParse(entry);
@@ -939,8 +1043,10 @@ async function runCollectionCreate(
         return { failure: internalError('content.collectionCreate.entry') };
       }
 
+      const tracker = createDiskRollbackTracker();
       try {
-        await writeTextAtomic(file, canonicalJson([...entries, entry]));
+        await tracker.captureFile(file);
+        await writeTextAtomic(file, canonicalJson([...entries, parsed.data]));
       } catch (error) {
         return { failure: ioFailureOf(error) };
       }
@@ -954,6 +1060,7 @@ async function runCollectionCreate(
         noCommit: global.noCommit,
       });
       if (!committed.ok) {
+        await tracker.rollback();
         return { failure: committed.failure };
       }
       note(ctx, global, `content collection create：${id}（content/collections.json）`);
@@ -999,35 +1106,6 @@ async function runHideOrRestore(
     return failed(gate.failure);
   }
 
-  if (args.type === 'page') {
-    // 首页不可撤下（usage、退出码 2）：要在取锁前读文件才知道 kind——只读，不构成写前置。
-    const pageFile = join(pagesDirPath(root), `${args.id}.md`);
-    let front: unknown;
-    try {
-      const text = await readFile(pageFile, 'utf8');
-      front = readFrontMatter(text);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return failed(preconditionError('not-found', `content/pages/${args.id}.md`));
-      }
-      return failed(
-        envError({
-          reason: 'io-error',
-          stderrTail: error instanceof Error ? error.message : String(error),
-        }),
-      );
-    }
-    const kind =
-      typeof front === 'object' && front !== null && !Array.isArray(front)
-        ? (front as Record<string, unknown>)['kind']
-        : undefined;
-    if (kind === 'home') {
-      return failed(
-        usageError({ arg: '--id', expected: '非首页（kind: home 不可撤下）', received: args.id }),
-      );
-    }
-  }
-
   const locked = await withWriteLock(
     root,
     {
@@ -1039,6 +1117,38 @@ async function runHideOrRestore(
       ...(gate.block ? { purpose: 'block-project' as const } : {}),
     },
     async () => {
+      if (args.type === 'page') {
+        // 首页不可撤下（usage、退出码 2）：在写锁内核验 `kind`，消除与 Studio `set-home` 的 TOCTOU 竞态（W-38）。
+        const pageFile = join(pagesDirPath(root), `${args.id}.md`);
+        let front: unknown;
+        try {
+          const text = await readFile(pageFile, 'utf8');
+          front = readFrontMatter(text);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            return { failure: preconditionError('not-found', `content/pages/${args.id}.md`) };
+          }
+          return {
+            failure: envError({
+              reason: 'io-error',
+              stderrTail: error instanceof Error ? error.message : String(error),
+            }),
+          };
+        }
+        const kind =
+          typeof front === 'object' && front !== null && !Array.isArray(front)
+            ? (front as Record<string, unknown>)['kind']
+            : undefined;
+        if (kind === 'home') {
+          return {
+            failure: usageError({
+              arg: '--id',
+              expected: '非首页（kind: home 不可撤下）',
+              received: args.id,
+            }),
+          };
+        }
+      }
       const sourceGate = await cliSourceWriteGate(root);
       if (sourceGate !== null) {
         return { failure: sourceGate };
@@ -1047,6 +1157,16 @@ async function runHideOrRestore(
       const pendingGate = await pendingHistoryGate(root);
       if (pendingGate !== null) {
         return { failure: pendingGate };
+      }
+      const changedPath =
+        args.type === 'collection'
+          ? 'content/collections.json'
+          : `content/${args.type === 'work' ? 'works' : 'pages'}/${args.id}.md`;
+      const tracker = createDiskRollbackTracker();
+      try {
+        await tracker.captureFile(join(root, ...changedPath.split('/')));
+      } catch (error) {
+        return { failure: ioFailureOf(error) };
       }
       const outcome =
         args.type === 'work'
@@ -1057,10 +1177,6 @@ async function runHideOrRestore(
       if (!outcome.ok) {
         return { failure: withdrawnFailure(outcome) };
       }
-      const changedPath =
-        args.type === 'collection'
-          ? 'content/collections.json'
-          : `content/${args.type === 'work' ? 'works' : 'pages'}/${args.id}.md`;
       const committed = await commitChanges({
         root,
         command: hide ? 'content hide' : 'content restore',
@@ -1070,6 +1186,7 @@ async function runHideOrRestore(
         noCommit: global.noCommit,
       });
       if (!committed.ok) {
+        await tracker.rollback();
         return { failure: committed.failure };
       }
       note(ctx, global, `content ${hide ? 'hide' : 'restore'}：${changedPath}`);

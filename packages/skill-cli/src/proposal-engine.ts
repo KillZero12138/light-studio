@@ -8,9 +8,10 @@
  * - `discardProposal(...)`：仅标记提案为 `'discarded'`，零修改正式项目文件。
  */
 
-import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { findRule, runRule, type CheckInput, type RuleId } from '@psb/checks';
 import {
   AssetSchema,
   CollectionSchema,
@@ -27,9 +28,10 @@ import {
   type ProjectV2,
   type Work,
 } from '@psb/core-schema';
-import { createBlockSourceSnapshot, resolvePageBlocks } from '@psb/compose';
+import { collectBlockReferences, createBlockSourceSnapshot, resolvePageBlocks } from '@psb/compose';
 import { extractAmbientColors, sha256Hex } from '@psb/media';
 import {
+  GITIGNORE_FILE_NAME,
   ID_PATTERN,
   PROJECT_FILE_NAME,
   blocksDirPath,
@@ -43,6 +45,8 @@ import {
   moveWorkToTrash,
   pagesDirPath,
   projectBlockDirPath,
+  projectFilePath,
+  publicDirPath,
   readAiPolicy,
   readFrontMatterBody,
   readPageDocuments,
@@ -51,6 +55,8 @@ import {
   readPrototype,
   renameWithRetry,
   resolveSafeOriginalPath,
+  trashContentEntityPath,
+  trashManifestPath,
   worksDirPath,
   writeAssetsIndex,
   writeFrontMatter,
@@ -73,6 +79,7 @@ import {
   validateRelativePath,
   type ResourceSource,
 } from '@psb/templates';
+import { TOKEN_NAMES } from '@psb/ui-tokens';
 import { aggregateDiagnostics, countDiagnostics, createDiagnostic } from '@psb/validation';
 
 import {
@@ -83,10 +90,14 @@ import {
 import { runBuild } from './commands/build.js';
 import { runCheck } from './commands/check.js';
 import {
+  allocateWorkAddresses,
   cliSourceWriteGate,
   commitChanges,
+  createDiskRollbackTracker,
   ioFailureOf,
   pendingHistoryGate,
+  syncPrimaryAndLocalized,
+  syncSceneNotesAndLocalized,
 } from './commands/content-shared.js';
 import { renderSingleAssetPublicVariants } from './commands/media-protection.js';
 import { runPublish } from './commands/publish.js';
@@ -95,7 +106,7 @@ import {
   validateDeployLedgerEntryInput,
   type RecordDeployEntryInput,
 } from './deploy-ledger.js';
-import { preconditionError, schemaError, usageError, type CliFailure } from './errors.js';
+import { envError, preconditionError, schemaError, usageError, type CliFailure } from './errors.js';
 import { withWriteLock } from './lock.js';
 import { loadBlockContent } from './project.js';
 import type { StagedBlockFilesPayload } from './prototype/types.js';
@@ -406,16 +417,62 @@ export class ProposalTargetNotFoundError extends Error {
   }
 }
 
+function assertValidEntityTargetId(targetId: string, label: string): void {
+  if (!ID_PATTERN.test(targetId)) {
+    throw new ProposalInvalidPatchError(label, '26-char ULID', targetId);
+  }
+}
+
+function parseLocalizedStringPatch(raw: unknown, argName: string): Record<string, string> {
+  if (!isRecord(raw)) {
+    throw new ProposalInvalidPatchError(argName, 'object of locale -> string', typeof raw);
+  }
+  const out: Record<string, string> = {};
+  for (const [loc, val] of Object.entries(raw)) {
+    if (typeof val !== 'string') {
+      throw new ProposalInvalidPatchError(`${argName}.${loc}`, 'string', typeof val);
+    }
+    out[loc] = val;
+  }
+  return out;
+}
+
+function parseSceneNotesLocalizedPatch(
+  raw: unknown,
+  argName: string,
+): Record<string, Record<string, string>> {
+  if (!isRecord(raw)) {
+    throw new ProposalInvalidPatchError(argName, 'object of assetId -> localized map', typeof raw);
+  }
+  const out: Record<string, Record<string, string>> = {};
+  for (const [aid, locMap] of Object.entries(raw)) {
+    out[aid] = parseLocalizedStringPatch(locMap, `${argName}.${aid}`);
+  }
+  return out;
+}
+
 function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): void {
   const patch = item.patch;
+  if (
+    item.targetKind === 'work' ||
+    item.targetKind === 'page' ||
+    item.targetKind === 'collection' ||
+    item.targetKind === 'asset'
+  ) {
+    assertValidEntityTargetId(item.targetId, `${item.targetKind}.targetId`);
+  }
 
   switch (item.operation) {
     case 'update-page-blocks': {
+      assertValidEntityTargetId(item.targetId, 'page.targetId');
       const entry = state.pages.get(item.targetId);
       if (entry === undefined) {
         if (isRecord(item.after)) {
           const parsed = PageV2Schema.safeParse(item.after);
           if (parsed.success) {
+            if (parsed.data.id !== item.targetId) {
+              throw new ProposalInvalidPatchError('page.id', item.targetId, parsed.data.id);
+            }
             state.pages.set(item.targetId, {
               page: structuredClone(parsed.data),
               body: typeof patch?.['body'] === 'string' ? patch['body'] : '',
@@ -431,7 +488,11 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
         );
       }
       if (isRecord(item.after) && 'layout' in item.after && 'kind' in item.after) {
-        entry.page = structuredClone(item.after) as unknown as PageV2;
+        const afterPage = structuredClone(item.after) as unknown as PageV2;
+        if (typeof afterPage.id === 'string' && afterPage.id !== item.targetId) {
+          throw new ProposalInvalidPatchError('page.id', item.targetId, afterPage.id);
+        }
+        entry.page = afterPage;
       } else if (isRecord(item.after) && Array.isArray(item.after['blocks'])) {
         entry.page = {
           ...entry.page,
@@ -506,6 +567,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
     }
 
     case 'upsert-page': {
+      assertValidEntityTargetId(item.targetId, 'page.targetId');
       const existing = state.pages.get(item.targetId);
       const sourcePage = isRecord(item.after)
         ? (item.after as unknown as PageV2)
@@ -513,6 +575,12 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
           ? (patch['page'] as unknown as PageV2)
           : existing?.page;
       if (sourcePage !== undefined) {
+        if (typeof sourcePage.id === 'string' && sourcePage.id !== item.targetId) {
+          throw new ProposalInvalidPatchError('page.id', item.targetId, sourcePage.id);
+        }
+        if (typeof sourcePage.title === 'string' && sourcePage.title.trim().length === 0) {
+          throw new ProposalInvalidPatchError('page.title', 'non-empty string', sourcePage.title);
+        }
         const nextBody =
           typeof patch?.['body'] === 'string' ? patch['body'] : (existing?.body ?? '');
         state.pages.set(item.targetId, { page: structuredClone(sourcePage), body: nextBody });
@@ -524,9 +592,17 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
           ...state.project.addresses,
         };
         for (const [locale, slug] of Object.entries(patch['addresses'])) {
-          if (typeof slug === 'string') {
-            nextAddresses[locale] = { ...(nextAddresses[locale] ?? {}), [item.targetId]: slug };
+          if (!state.project.site.locales.includes(locale)) {
+            throw new ProposalInvalidPatchError(
+              `addresses.${locale}`,
+              `declared locale (${state.project.site.locales.join(', ')})`,
+              locale,
+            );
           }
+          if (typeof slug !== 'string') {
+            throw new ProposalInvalidPatchError(`addresses.${locale}`, 'string', typeof slug);
+          }
+          nextAddresses[locale] = { ...(nextAddresses[locale] ?? {}), [item.targetId]: slug };
         }
         state.project = { ...state.project, addresses: nextAddresses };
         state.touchedProject = true;
@@ -542,6 +618,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
     }
 
     case 'delete-page': {
+      assertValidEntityTargetId(item.targetId, 'page.targetId');
       if (!state.pages.has(item.targetId)) {
         throw new ProposalTargetNotFoundError(
           'page',
@@ -561,6 +638,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
     }
 
     case 'upsert-work': {
+      assertValidEntityTargetId(item.targetId, 'work.targetId');
       const existing = state.works.get(item.targetId);
       const sourceWork = isRecord(item.after)
         ? (item.after as unknown as Work)
@@ -568,14 +646,60 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
           ? (patch['work'] as unknown as Work)
           : existing?.work;
       if (sourceWork !== undefined) {
+        if (typeof sourceWork.id === 'string' && sourceWork.id !== item.targetId) {
+          throw new ProposalInvalidPatchError('work.id', item.targetId, sourceWork.id);
+        }
+        if (typeof sourceWork.title === 'string' && sourceWork.title.trim().length === 0) {
+          throw new ProposalInvalidPatchError('work.title', 'non-empty string', sourceWork.title);
+        }
+        if (
+          sourceWork.kind === 'series' &&
+          Array.isArray(sourceWork.members) &&
+          new Set(sourceWork.members).size !== sourceWork.members.length
+        ) {
+          throw new ProposalInvalidPatchError(
+            'work.members',
+            'unique asset ids',
+            sourceWork.members.join(','),
+          );
+        }
         const nextBody =
           typeof patch?.['body'] === 'string' ? patch['body'] : (existing?.body ?? '');
         state.works.set(item.targetId, { work: structuredClone(sourceWork), body: nextBody });
         state.deletedWorkIds.delete(item.targetId);
         state.touchedWorkIds.add(item.targetId);
       }
+      if (isRecord(patch?.['addresses'])) {
+        const nextAddresses: Record<string, Record<string, string>> = {
+          ...state.project.addresses,
+        };
+        for (const [locale, slug] of Object.entries(patch['addresses'])) {
+          if (!state.project.site.locales.includes(locale)) {
+            throw new ProposalInvalidPatchError(
+              `addresses.${locale}`,
+              `declared locale (${state.project.site.locales.join(', ')})`,
+              locale,
+            );
+          }
+          if (typeof slug !== 'string') {
+            throw new ProposalInvalidPatchError(`addresses.${locale}`, 'string', typeof slug);
+          }
+          nextAddresses[locale] = { ...(nextAddresses[locale] ?? {}), [item.targetId]: slug };
+        }
+        state.project = { ...state.project, addresses: nextAddresses };
+        state.touchedProject = true;
+      } else if (existing === undefined && sourceWork !== undefined) {
+        const allocated = allocateWorkAddresses(state.project, item.targetId);
+        if (allocated.changed) {
+          state.project = allocated.project;
+          state.touchedProject = true;
+        }
+      }
       if (typeof patch?.['collectionId'] === 'string') {
         const colId = patch['collectionId'];
+        if (!state.collections.some((col) => col.id === colId)) {
+          throw new ProposalTargetNotFoundError('collection', colId, 'content/collections.json');
+        }
         state.collections = state.collections.map((col) =>
           col.id === colId && !col.workIds.includes(item.targetId)
             ? { ...col, workIds: [...col.workIds, item.targetId] }
@@ -587,6 +711,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
     }
 
     case 'delete-work': {
+      assertValidEntityTargetId(item.targetId, 'work.targetId');
       if (!state.works.has(item.targetId)) {
         throw new ProposalTargetNotFoundError(
           'work',
@@ -628,6 +753,13 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
           ? (patch['collection'] as unknown as Collection)
           : undefined;
       if (nextCol !== undefined) {
+        assertValidEntityTargetId(item.targetId, 'collection.targetId');
+        if (typeof nextCol.id === 'string' && nextCol.id !== item.targetId) {
+          throw new ProposalInvalidPatchError('collection.id', item.targetId, nextCol.id);
+        }
+        if (typeof nextCol.name === 'string' && nextCol.name.trim().length === 0) {
+          throw new ProposalInvalidPatchError('collection.name', 'non-empty string', nextCol.name);
+        }
         const idx = state.collections.findIndex((c) => c.id === nextCol.id);
         if (idx >= 0) {
           state.collections = state.collections.map((c, i) =>
@@ -643,6 +775,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
     }
 
     case 'delete-collection': {
+      assertValidEntityTargetId(item.targetId, 'collection.targetId');
       if (!state.collections.some((c) => c.id === item.targetId)) {
         throw new ProposalTargetNotFoundError(
           'collection',
@@ -710,6 +843,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
           for (const rawPage of patch['pages']) {
             if (isRecord(rawPage) && typeof rawPage['id'] === 'string') {
               const pageId = rawPage['id'];
+              assertValidEntityTargetId(pageId, 'style-swap.page.id');
               const existing = state.pages.get(pageId);
               state.pages.set(pageId, {
                 page: structuredClone(rawPage) as unknown as PageV2,
@@ -796,6 +930,8 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
         return;
       }
 
+      const sourceLocale = state.project.site.sourceLocale;
+
       if (item.targetKind === 'page') {
         const entry = state.pages.get(item.targetId);
         if (entry === undefined) {
@@ -805,9 +941,45 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
             `content/pages/${item.targetId}.md`,
           );
         }
-        let nextPage = { ...entry.page };
-        if (typeof patch?.['title'] === 'string') {
-          nextPage = { ...nextPage, title: patch['title'] };
+        let nextPage: PageV2 = { ...entry.page };
+        const incomingTitle =
+          patch?.['title'] !== undefined
+            ? typeof patch['title'] === 'string'
+              ? patch['title']
+              : (() => {
+                  throw new ProposalInvalidPatchError(
+                    'page.title',
+                    'string',
+                    typeof patch['title'],
+                  );
+                })()
+            : undefined;
+        if (incomingTitle !== undefined && incomingTitle.trim().length === 0) {
+          throw new ProposalInvalidPatchError('page.title', 'non-empty string', incomingTitle);
+        }
+        const incomingTitleLocalized =
+          patch?.['titleLocalized'] !== undefined
+            ? parseLocalizedStringPatch(patch['titleLocalized'], 'page.titleLocalized')
+            : undefined;
+        if (incomingTitle !== undefined || incomingTitleLocalized !== undefined) {
+          const synced = syncPrimaryAndLocalized({
+            sourceLocale,
+            existingPrimary: nextPage.title,
+            existingLocalized: nextPage.titleLocalized,
+            ...(incomingTitle === undefined ? {} : { incomingPrimary: incomingTitle }),
+            ...(incomingTitleLocalized === undefined
+              ? {}
+              : { incomingLocalized: incomingTitleLocalized }),
+          });
+          if (synced.primary.trim().length === 0) {
+            throw new ProposalInvalidPatchError('page.title', 'non-empty string', synced.primary);
+          }
+          nextPage = { ...nextPage, title: synced.primary };
+          if (synced.localized === undefined) {
+            delete nextPage.titleLocalized;
+          } else {
+            nextPage.titleLocalized = synced.localized;
+          }
         }
         if (isRecord(patch?.['intro'])) {
           nextPage = { ...nextPage, intro: applyLocalizedPatch(nextPage.intro, patch['intro']) };
@@ -867,12 +1039,92 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
             `content/works/${item.targetId}.md`,
           );
         }
-        let nextWork = { ...entry.work };
-        if (typeof patch?.['title'] === 'string') {
-          nextWork = { ...nextWork, title: patch['title'] };
+        let nextWork: Work = { ...entry.work };
+        const incomingTitle =
+          patch?.['title'] !== undefined
+            ? typeof patch['title'] === 'string'
+              ? patch['title']
+              : (() => {
+                  throw new ProposalInvalidPatchError(
+                    'work.title',
+                    'string',
+                    typeof patch['title'],
+                  );
+                })()
+            : undefined;
+        if (incomingTitle !== undefined && incomingTitle.trim().length === 0) {
+          throw new ProposalInvalidPatchError('work.title', 'non-empty string', incomingTitle);
+        }
+        const incomingTitleLocalized =
+          patch?.['titleLocalized'] !== undefined
+            ? parseLocalizedStringPatch(patch['titleLocalized'], 'work.titleLocalized')
+            : undefined;
+        if (incomingTitle !== undefined || incomingTitleLocalized !== undefined) {
+          const synced = syncPrimaryAndLocalized({
+            sourceLocale,
+            existingPrimary: nextWork.title,
+            existingLocalized: nextWork.titleLocalized,
+            ...(incomingTitle === undefined ? {} : { incomingPrimary: incomingTitle }),
+            ...(incomingTitleLocalized === undefined
+              ? {}
+              : { incomingLocalized: incomingTitleLocalized }),
+          });
+          if (synced.primary.trim().length === 0) {
+            throw new ProposalInvalidPatchError('work.title', 'non-empty string', synced.primary);
+          }
+          nextWork = { ...nextWork, title: synced.primary };
+          if (synced.localized === undefined) {
+            delete nextWork.titleLocalized;
+          } else {
+            nextWork.titleLocalized = synced.localized;
+          }
         }
         if (isRecord(patch?.['text'])) {
           nextWork = { ...nextWork, text: applyLocalizedPatch(nextWork.text, patch['text']) };
+        }
+        const hasSceneNotes = patch?.['sceneNotes'] !== undefined;
+        const hasSceneNotesLocalized = patch?.['sceneNotesLocalized'] !== undefined;
+        if (hasSceneNotes || hasSceneNotesLocalized) {
+          if (nextWork.kind !== 'series') {
+            throw new ProposalInvalidPatchError('work.sceneNotes', 'series work', nextWork.kind);
+          }
+          const incomingNotes = hasSceneNotes
+            ? parseLocalizedStringPatch(patch?.['sceneNotes'], 'work.sceneNotes')
+            : undefined;
+          const incomingNotesLocalized = hasSceneNotesLocalized
+            ? parseSceneNotesLocalizedPatch(
+                patch?.['sceneNotesLocalized'],
+                'work.sceneNotesLocalized',
+              )
+            : undefined;
+          const memberSet = new Set(nextWork.members);
+          for (const aid of [
+            ...Object.keys(incomingNotes ?? {}),
+            ...Object.keys(incomingNotesLocalized ?? {}),
+          ]) {
+            if (!memberSet.has(aid)) {
+              throw new ProposalInvalidPatchError(`work.sceneNotes.${aid}`, 'member asset id', aid);
+            }
+          }
+          const syncedNotes = syncSceneNotesAndLocalized({
+            sourceLocale,
+            memberIds: nextWork.members,
+            existingNotes: nextWork.sceneNotes,
+            existingLocalized: nextWork.sceneNotesLocalized,
+            ...(incomingNotes === undefined ? {} : { incomingNotes }),
+            ...(incomingNotesLocalized === undefined
+              ? {}
+              : { incomingLocalized: incomingNotesLocalized }),
+          });
+          nextWork = {
+            ...nextWork,
+            sceneNotes: syncedNotes.sceneNotes,
+          };
+          if (syncedNotes.sceneNotesLocalized === undefined) {
+            delete nextWork.sceneNotesLocalized;
+          } else {
+            nextWork.sceneNotesLocalized = syncedNotes.sceneNotesLocalized;
+          }
         }
         if (typeof patch?.['body'] === 'string') {
           entry.body = patch['body'];
@@ -883,17 +1135,62 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
       }
 
       if (item.targetKind === 'collection') {
-        if (!state.collections.some((col) => col.id === item.targetId)) {
+        const existingCol = state.collections.find((col) => col.id === item.targetId);
+        if (existingCol === undefined) {
           throw new ProposalTargetNotFoundError(
             'collection',
             item.targetId,
             'content/collections.json',
           );
         }
-        if (typeof patch?.['name'] === 'string') {
-          state.collections = state.collections.map((col) =>
-            col.id === item.targetId ? { ...col, name: patch['name'] as string } : col,
-          );
+        const incomingName =
+          patch?.['name'] !== undefined
+            ? typeof patch['name'] === 'string'
+              ? patch['name']
+              : (() => {
+                  throw new ProposalInvalidPatchError(
+                    'collection.name',
+                    'string',
+                    typeof patch['name'],
+                  );
+                })()
+            : undefined;
+        if (incomingName !== undefined && incomingName.trim().length === 0) {
+          throw new ProposalInvalidPatchError('collection.name', 'non-empty string', incomingName);
+        }
+        const incomingNameLocalized =
+          patch?.['nameLocalized'] !== undefined
+            ? parseLocalizedStringPatch(patch['nameLocalized'], 'collection.nameLocalized')
+            : undefined;
+        if (incomingName !== undefined || incomingNameLocalized !== undefined) {
+          const synced = syncPrimaryAndLocalized({
+            sourceLocale,
+            existingPrimary: existingCol.name,
+            existingLocalized: existingCol.nameLocalized,
+            ...(incomingName === undefined ? {} : { incomingPrimary: incomingName }),
+            ...(incomingNameLocalized === undefined
+              ? {}
+              : { incomingLocalized: incomingNameLocalized }),
+          });
+          if (synced.primary.trim().length === 0) {
+            throw new ProposalInvalidPatchError(
+              'collection.name',
+              'non-empty string',
+              synced.primary,
+            );
+          }
+          state.collections = state.collections.map((col) => {
+            if (col.id !== item.targetId) {
+              return col;
+            }
+            const nextCol: Collection = { ...col, name: synced.primary };
+            if (synced.localized === undefined) {
+              delete nextCol.nameLocalized;
+            } else {
+              nextCol.nameLocalized = synced.localized;
+            }
+            return nextCol;
+          });
           state.touchedCollections = true;
         }
       }
@@ -971,6 +1268,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
         }
         if (isRecord(patch['page']) && typeof patch['page']['id'] === 'string') {
           const pageId = patch['page']['id'];
+          assertValidEntityTargetId(pageId, 'page.id');
           const existing = state.pages.get(pageId);
           state.pages.set(pageId, {
             page: structuredClone(patch['page']) as unknown as PageV2,
@@ -1091,6 +1389,7 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
         }
         if (isRecord(patch['page']) && typeof patch['page']['id'] === 'string') {
           const pageId = patch['page']['id'];
+          assertValidEntityTargetId(pageId, 'page.id');
           const existing = state.pages.get(pageId);
           state.pages.set(pageId, {
             page: structuredClone(patch['page']) as unknown as PageV2,
@@ -1481,6 +1780,15 @@ export async function validateProposalOverlay(
   }
 
   for (const [workId, entry] of state.works) {
+    if (!ID_PATTERN.test(workId) || entry.work.id !== workId) {
+      schemaIssues.push({
+        path: 'id',
+        expected: `valid ULID matching targetId (${workId})`,
+        received: String(entry.work.id),
+        sourceFile: `content/works/${workId}.md`,
+      });
+      continue;
+    }
     const workCheck = WorkSchema.safeParse(entry.work);
     if (!workCheck.success) {
       for (const issue of workCheck.error.issues) {
@@ -1497,6 +1805,15 @@ export async function validateProposalOverlay(
   }
 
   for (const [pageId, entry] of state.pages) {
+    if (!ID_PATTERN.test(pageId) || entry.page.id !== pageId) {
+      schemaIssues.push({
+        path: 'id',
+        expected: `valid ULID matching targetId (${pageId})`,
+        received: String(entry.page.id),
+        sourceFile: `content/pages/${pageId}.md`,
+      });
+      continue;
+    }
     const pageCheck = PageV2Schema.safeParse(entry.page);
     if (!pageCheck.success) {
       for (const issue of pageCheck.error.issues) {
@@ -1639,74 +1956,188 @@ export async function validateProposalOverlay(
     }
   }
 
-  // 关系级完整性校核（覆盖跨页引用删除与合集父子悬空）
+  // 站点全量不变量校核：运行 @psb/checks（CHK-01..CHK-05, CHK-08, CHK-09）覆盖内存态（W-02）
+  const toCleanLocalized = (
+    raw: Readonly<Record<string, string | undefined>> | undefined,
+  ): Readonly<Record<string, string>> | undefined => {
+    if (raw === undefined) {
+      return undefined;
+    }
+    const out: Record<string, string> = {};
+    for (const [loc, val] of Object.entries(raw)) {
+      if (typeof val === 'string') {
+        out[loc] = val;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+  const overlayCheckInput: CheckInput = {
+    project: {
+      schemaVersion: 2,
+      supportedSchemaVersion: 2,
+      site: { ...state.project.site, preset: '' },
+      addresses: state.project.addresses,
+      navigation: state.project.navigation.map((item) => ({
+        pageId: item.pageId,
+        order: item.order,
+        label: toCleanLocalized(item.label) ?? {},
+      })),
+    },
+    pages: overlayPages.map((page) => {
+      const titleLocalized = toCleanLocalized(page.titleLocalized);
+      return {
+        id: page.id,
+        kind: page.kind,
+        parentId: page.parentId,
+        title: page.title,
+        ...(titleLocalized === undefined ? {} : { titleLocalized }),
+        modules: [],
+        inNavigation: page.inNavigation,
+        order: page.order,
+      };
+    }),
+    works: overlayWorks.map((work) => {
+      const titleLocalized = toCleanLocalized(work.titleLocalized);
+      if (work.kind === 'single') {
+        return {
+          kind: 'single' as const,
+          id: work.id,
+          title: work.title,
+          ...(titleLocalized === undefined ? {} : { titleLocalized }),
+          createdAt: work.createdAt,
+          assetId: work.assetId,
+        };
+      }
+      const sceneNotesLocalized =
+        work.sceneNotesLocalized === undefined
+          ? undefined
+          : Object.fromEntries(
+              Object.entries(work.sceneNotesLocalized).flatMap(([aid, locMap]) => {
+                const cleaned = toCleanLocalized(locMap);
+                return cleaned === undefined ? [] : ([[aid, cleaned]] as const);
+              }),
+            );
+      return {
+        kind: 'series' as const,
+        id: work.id,
+        title: work.title,
+        ...(titleLocalized === undefined ? {} : { titleLocalized }),
+        createdAt: work.createdAt,
+        members: work.members,
+        coverAssetId: work.coverAssetId,
+        sceneNotes: work.sceneNotes,
+        ...(sceneNotesLocalized === undefined || Object.keys(sceneNotesLocalized).length === 0
+          ? {}
+          : { sceneNotesLocalized }),
+      };
+    }),
+    assets: state.assets.map((asset) => {
+      const titleLocalized = toCleanLocalized(asset.titleLocalized);
+      return {
+        id: asset.id,
+        sha256: asset.sha256,
+        width: asset.width,
+        height: asset.height,
+        title: asset.title,
+        ...(titleLocalized === undefined ? {} : { titleLocalized }),
+        originalPath: asset.originalPath,
+      };
+    }),
+    collections: state.collections.map((col) => {
+      const nameLocalized = toCleanLocalized(col.nameLocalized);
+      return {
+        id: col.id,
+        parentId: col.parentId,
+        name: col.name,
+        ...(nameLocalized === undefined ? {} : { nameLocalized }),
+        order: col.order,
+        workIds: col.workIds,
+      };
+    }),
+    templates: { missing: [] },
+    tokenNames: TOKEN_NAMES,
+    external: {},
+    renderContractVersion: baseSource.snapshot.renderContractVersion,
+  };
+
+  const overlayRuleIds: readonly RuleId[] = [
+    'CHK-01',
+    'CHK-02',
+    'CHK-03',
+    'CHK-04',
+    'CHK-05',
+    'CHK-08',
+    'CHK-09',
+  ];
+  for (const ruleId of overlayRuleIds) {
+    const rule = findRule(ruleId);
+    if (rule !== undefined) {
+      const execution = runRule(rule, overlayCheckInput, { stage: rule.level });
+      rawDiagnostics.push(...execution.diagnostics);
+    }
+  }
+
+  // 首页 index 保护（I-02 / W-02）：首页地址如已存在则必须恒为 index
+  for (const page of overlayPages) {
+    if (page.kind !== 'home') {
+      continue;
+    }
+    for (const [locale, table] of Object.entries(state.project.addresses)) {
+      const slug = table?.[page.id];
+      if (slug !== undefined && slug !== 'index') {
+        rawDiagnostics.push(
+          createDiagnostic({
+            code: 'address.invalid_chars',
+            params: { locale, entityId: page.id, slug, char: slug },
+            target: { kind: 'address', id: `${locale}:${slug}` },
+          }),
+        );
+      }
+    }
+  }
+
+  // 关系级完整性校核（复用 collectBlockReferences 同步覆盖 bindings、blockLink 与 system.legacy-module，W-08）
   const remainingWorkIds = new Set(overlayWorks.map((w) => w.id));
   const remainingCollectionIds = new Set(state.collections.map((c) => c.id));
   const remainingPageIds = new Set(overlayPages.map((p) => p.id));
 
-  for (const page of overlayPages) {
-    for (const block of page.layout.blocks) {
-      if (block.source === 'system') continue;
-      for (const [inputName, binding] of Object.entries(block.bindings)) {
-        if (binding.type === 'works') {
-          for (const wId of binding.workIds) {
-            if (!remainingWorkIds.has(wId)) {
-              rawDiagnostics.push(
-                createDiagnostic({
-                  code: 'work.missing',
-                  params: {
-                    workId: wId,
-                    field: `content/pages/${page.id}.md#block.${block.instanceId}.${inputName}`,
-                  },
-                  target: { kind: 'work', id: wId },
-                }),
-              );
-            }
-          }
-        } else if (binding.type === 'collection') {
-          if (!remainingCollectionIds.has(binding.collectionId)) {
-            rawDiagnostics.push(
-              createDiagnostic({
-                code: 'collection.delete_blocked_by_page',
-                params: {
-                  collectionId: binding.collectionId,
-                  count: 1,
-                  ids: page.id,
-                },
-                target: { kind: 'collection', id: binding.collectionId },
-              }),
-            );
-          }
-        } else if (binding.type === 'entity-field' && binding.id !== undefined) {
-          if (binding.entity === 'work' && !remainingWorkIds.has(binding.id)) {
-            rawDiagnostics.push(
-              createDiagnostic({
-                code: 'work.missing',
-                params: {
-                  workId: binding.id,
-                  field: `content/pages/${page.id}.md#block.${block.instanceId}.${inputName}`,
-                },
-                target: { kind: 'work', id: binding.id },
-              }),
-            );
-          }
-        } else if (binding.type === 'links') {
-          for (const entry of binding.entries) {
-            if (entry.target.type === 'work' && !remainingWorkIds.has(entry.target.workId)) {
-              rawDiagnostics.push(
-                createDiagnostic({
-                  code: 'work.missing',
-                  params: {
-                    workId: entry.target.workId,
-                    field: `content/pages/${page.id}.md#block.${block.instanceId}.${inputName}`,
-                  },
-                  target: { kind: 'work', id: entry.target.workId },
-                }),
-              );
-            }
-          }
-        }
-      }
+  for (const ref of collectBlockReferences(overlayPages)) {
+    if (ref.kind === 'work' && !remainingWorkIds.has(ref.entityId)) {
+      rawDiagnostics.push(
+        createDiagnostic({
+          code: 'work.missing',
+          params: {
+            workId: ref.entityId,
+            field: `content/pages/${ref.pageId}.md#block.${ref.instanceId}.${ref.inputName}`,
+          },
+          target: { kind: 'work', id: ref.entityId },
+        }),
+      );
+    } else if (ref.kind === 'collection' && !remainingCollectionIds.has(ref.entityId)) {
+      rawDiagnostics.push(
+        createDiagnostic({
+          code: 'collection.delete_blocked_by_page',
+          params: {
+            collectionId: ref.entityId,
+            count: 1,
+            ids: ref.pageId,
+          },
+          target: { kind: 'collection', id: ref.entityId },
+        }),
+      );
+    } else if (ref.kind === 'page' && !remainingPageIds.has(ref.entityId)) {
+      rawDiagnostics.push(
+        createDiagnostic({
+          code: 'block.binding_missing',
+          params: {
+            blockId: ref.blockId,
+            inputName: ref.inputName,
+            entityId: ref.entityId,
+            kind: 'page',
+          },
+          target: { kind: 'page', id: ref.pageId },
+        }),
+      );
     }
   }
 
@@ -1885,64 +2316,81 @@ export async function stageProposal(
   };
 }
 
-/** 把已通过校验的 `MemorySiteState` 原子写入磁盘，并返回受影响的 POSIX 相对路径列表。 */
+/** 把已通过校验的 `MemorySiteState` 原子写入磁盘，并返回受影响路径与完整磁盘回滚函数。 */
 export async function commitMemorySiteStateToDisk(
   root: string,
   state: MemorySiteState,
   deps: KernelDeps,
 ): Promise<
-  | { readonly ok: true; readonly touchedPaths: readonly string[] }
+  | {
+      readonly ok: true;
+      readonly touchedPaths: readonly string[];
+      readonly rollback: () => Promise<readonly string[]>;
+    }
   | { readonly ok: false; readonly failure: CliFailure }
 > {
   const touched = new Set<string>();
   const nowIso = deps.now().toISOString();
-  const undoActions: Array<() => Promise<void>> = [];
+  const tracker = createDiskRollbackTracker();
+  const worksRoot = worksDirPath(root);
+  const pagesRoot = pagesDirPath(root);
 
-  const captureFileUndo = async (absPath: string): Promise<void> => {
-    let previous: Buffer | null = null;
-    try {
-      previous = await readFile(absPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
-        throw error;
-      }
+  const failWithTrashOutcome = async (
+    outcome: Exclude<Awaited<ReturnType<typeof moveWorkToTrash>>, { ok: true }>,
+    fallbackPath: string,
+    movedTrashIds: readonly string[],
+  ): Promise<{ readonly ok: false; readonly failure: CliFailure }> => {
+    const rollbackErrors = await tracker.rollback();
+    const suffix =
+      movedTrashIds.length > 0 || rollbackErrors.length > 0
+        ? ` (movedTrash=${movedTrashIds.join(',')}; rollbackErrors=${rollbackErrors.join('; ')})`
+        : '';
+    if (outcome.reason === 'unreadable') {
+      const detail =
+        outcome.detail === undefined ? outcome.path : `${outcome.path}: ${outcome.detail}`;
+      return {
+        ok: false,
+        failure: envError({ reason: 'io-error', stderrTail: `${detail}${suffix}` }),
+      };
     }
-    undoActions.push(async () => {
-      if (previous === null) {
-        await rm(absPath, { force: true });
-      } else {
-        await writeFile(absPath, previous);
-      }
-    });
+    return {
+      ok: false,
+      failure: preconditionError('invalid-state', `${fallbackPath}${suffix}`),
+    };
   };
 
-  const runUndo = async (): Promise<readonly string[]> => {
-    const errors: string[] = [];
-    for (let i = undoActions.length - 1; i >= 0; i -= 1) {
-      try {
-        await undoActions[i]!();
-      } catch (undoErr) {
-        errors.push(undoErr instanceof Error ? undoErr.message : String(undoErr));
-      }
-    }
-    return errors;
-  };
+  // Phase 1：先写入非破坏性更新（作品 / 素材 / 页面 / 板块 / 原型），解除旧引用；
+  // 若本批含合集或作品删除，延迟写 `collections.json` 至 Phase 2 `move*ToTrash` 之后，
+  // 含页面删除则延迟写 `project.json`，确保回收区保留完整 provenance（W-01）。
+  const deferCollectionsWrite =
+    state.deletedWorkIds.size > 0 || state.deletedCollectionIds.size > 0;
+  const deferProjectWrite = state.deletedPageIds.size > 0;
 
-  // 1. 先写入更新文件（作品 / 合集 / 页面 / project.json），解除旧引用后再执行删除进回收区
   try {
     for (const workId of state.touchedWorkIds) {
       const entry = state.works.get(workId);
       if (entry === undefined) continue;
+      const abs = join(worksRoot, `${workId}.md`);
+      if (
+        !ID_PATTERN.test(workId) ||
+        entry.work.id !== workId ||
+        !isPathWithinRoot(worksRoot, abs)
+      ) {
+        await tracker.rollback();
+        return {
+          ok: false,
+          failure: preconditionError('invalid-state', `content/works/${workId}.md`),
+        };
+      }
       const rel = `content/works/${workId}.md`;
-      const abs = join(worksDirPath(root), `${workId}.md`);
-      await captureFileUndo(abs);
+      await tracker.captureFile(abs);
       await writeTextAtomic(abs, writeFrontMatter(entry.work, entry.body));
       touched.add(rel);
     }
 
-    if (state.touchedCollections) {
+    if (state.touchedCollections && !deferCollectionsWrite) {
       const abs = collectionsFilePath(root);
-      await captureFileUndo(abs);
+      await tracker.captureFile(abs);
       await writeTextAtomic(abs, canonicalJson(state.collections));
       touched.add('content/collections.json');
     }
@@ -1967,13 +2415,18 @@ export async function commitMemorySiteStateToDisk(
           }
         }
       }
-      await captureFileUndo(join(root, 'content', 'assets.json'));
+      await tracker.captureFile(join(root, 'content', 'assets.json'));
       await writeAssetsIndex(root, state.assets);
       touched.add('content/assets.json');
       const allWorks = [...state.works.values()].map((entry) => entry.work);
       for (const assetId of state.rotatedAssetIds) {
         const asset = state.assets.find((item) => item.id === assetId);
         if (asset !== undefined) {
+          const variantDir = join(publicDirPath(root), asset.sha256);
+          const existingNames = await readdir(variantDir).catch(() => [] as string[]);
+          for (const name of existingNames) {
+            await tracker.captureFile(join(variantDir, name));
+          }
           await renderSingleAssetPublicVariants(
             root,
             state.project,
@@ -1981,6 +2434,15 @@ export async function commitMemorySiteStateToDisk(
             state.assets,
             allWorks,
           ).catch(() => undefined);
+          const afterNames = await readdir(variantDir).catch(() => [] as string[]);
+          const beforeSet = new Set(existingNames);
+          for (const name of afterNames) {
+            if (!beforeSet.has(name)) {
+              tracker.addUndo(async () => {
+                await rm(join(variantDir, name), { force: true });
+              });
+            }
+          }
         }
       }
     }
@@ -1988,15 +2450,26 @@ export async function commitMemorySiteStateToDisk(
     for (const pageId of state.touchedPageIds) {
       const entry = state.pages.get(pageId);
       if (entry === undefined) continue;
+      const abs = join(pagesRoot, `${pageId}.md`);
+      if (
+        !ID_PATTERN.test(pageId) ||
+        entry.page.id !== pageId ||
+        !isPathWithinRoot(pagesRoot, abs)
+      ) {
+        await tracker.rollback();
+        return {
+          ok: false,
+          failure: preconditionError('invalid-state', `content/pages/${pageId}.md`),
+        };
+      }
       const rel = `content/pages/${pageId}.md`;
-      const abs = join(pagesDirPath(root), `${pageId}.md`);
-      await captureFileUndo(abs);
+      await tracker.captureFile(abs);
       await writeTextAtomic(abs, writeFrontMatter(entry.page, entry.body));
       touched.add(rel);
     }
 
-    if (state.touchedProject) {
-      await captureFileUndo(join(root, PROJECT_FILE_NAME));
+    if (state.touchedProject && !deferProjectWrite) {
+      await tracker.captureFile(projectFilePath(root));
       await writeProjectV2(root, state.project);
       touched.add(PROJECT_FILE_NAME);
     }
@@ -2005,7 +2478,7 @@ export async function commitMemorySiteStateToDisk(
       const targetDir = projectBlockDirPath(root, stagedEntry.blockId, stagedEntry.version);
       for (const [name, content] of Object.entries(stagedEntry.files)) {
         if (content !== undefined) {
-          await captureFileUndo(join(targetDir, name));
+          await tracker.captureFile(join(targetDir, name));
         }
       }
       const writtenBlockPaths = await writeStagedBlockFilesToDisk(
@@ -2023,7 +2496,7 @@ export async function commitMemorySiteStateToDisk(
       const existingProto = await readPrototype(root, protoUpdate.protoId).catch(() => null);
       if (existingProto !== null) {
         const prevManifest = existingProto.manifest;
-        undoActions.push(async () => {
+        tracker.addUndo(async () => {
           await writePrototypeFiles(root, protoUpdate.protoId, { manifest: prevManifest });
         });
         await writePrototypeFiles(root, protoUpdate.protoId, {
@@ -2038,7 +2511,7 @@ export async function commitMemorySiteStateToDisk(
       }
     }
   } catch (error) {
-    const rollbackErrors = await runUndo();
+    const rollbackErrors = await tracker.rollback();
     if (rollbackErrors.length > 0) {
       const baseMsg = error instanceof Error ? error.message : String(error);
       return {
@@ -2051,66 +2524,188 @@ export async function commitMemorySiteStateToDisk(
     return { ok: false, failure: ioFailureOf(error) };
   }
 
-  // 2. 再执行删除（经 project-io `.trash/` 写路径保证牵连与 .gitignore 正确）
+  // Phase 2：先执行删除进回收区（页 → 作品 → 自底向上合集），确保磁盘上保留完整的
+  // `collections.json` 与 `project.navigation` 供 `move*ToTrash` 准确记录 provenance（W-01）
+  const hasAnyDeletes =
+    state.deletedPageIds.size > 0 ||
+    state.deletedWorkIds.size > 0 ||
+    state.deletedCollectionIds.size > 0;
+  if (hasAnyDeletes) {
+    try {
+      await tracker.captureFile(join(root, GITIGNORE_FILE_NAME));
+      await tracker.captureFile(trashManifestPath(root));
+      await tracker.captureFile(collectionsFilePath(root));
+      await tracker.captureFile(projectFilePath(root));
+    } catch (error) {
+      await tracker.rollback();
+      return { ok: false, failure: ioFailureOf(error) };
+    }
+  }
+
   const movedTrashIds: string[] = [];
-  for (const workId of state.deletedWorkIds) {
-    const res = await moveWorkToTrash(root, { id: workId, deletedAt: nowIso });
-    if (!res.ok) {
-      const rollbackErrors = await runUndo();
-      const suffix =
-        movedTrashIds.length > 0 || rollbackErrors.length > 0
-          ? ` (movedTrash=${movedTrashIds.join(',')}; rollbackErrors=${rollbackErrors.join('; ')})`
-          : '';
-      return {
-        ok: false,
-        failure: preconditionError('invalid-state', `content/works/${workId}.md${suffix}`),
-      };
-    }
-    movedTrashIds.push(workId);
-    for (const p of res.record.changedPaths) touched.add(p);
-    touched.add(res.record.originalPath);
-  }
-  for (const colId of state.deletedCollectionIds) {
-    const res = await moveCollectionToTrash(root, { id: colId, deletedAt: nowIso });
-    if (!res.ok) {
-      const rollbackErrors = await runUndo();
-      const suffix =
-        movedTrashIds.length > 0 || rollbackErrors.length > 0
-          ? ` (movedTrash=${movedTrashIds.join(',')}; rollbackErrors=${rollbackErrors.join('; ')})`
-          : '';
-      return {
-        ok: false,
-        failure: preconditionError('invalid-state', `content/collections.json${suffix}`),
-      };
-    }
-    movedTrashIds.push(colId);
-    for (const p of res.record.changedPaths) touched.add(p);
-  }
   for (const pageId of state.deletedPageIds) {
+    const sourceFile = join(pagesRoot, `${pageId}.md`);
+    const trashFile = join(trashContentEntityPath(root, 'pages'), `${pageId}.md`);
+    try {
+      await tracker.captureTrashMove(sourceFile, trashFile);
+    } catch (error) {
+      await tracker.rollback();
+      return { ok: false, failure: ioFailureOf(error) };
+    }
     const res = await movePageToTrash(root, { id: pageId, deletedAt: nowIso });
     if (!res.ok) {
-      const rollbackErrors = await runUndo();
-      const suffix =
-        movedTrashIds.length > 0 || rollbackErrors.length > 0
-          ? ` (movedTrash=${movedTrashIds.join(',')}; rollbackErrors=${rollbackErrors.join('; ')})`
-          : '';
-      return {
-        ok: false,
-        failure: preconditionError('invalid-state', `content/pages/${pageId}.md${suffix}`),
-      };
+      return failWithTrashOutcome(res, `content/pages/${pageId}.md`, movedTrashIds);
     }
     movedTrashIds.push(pageId);
     for (const p of res.record.changedPaths) touched.add(p);
     touched.add(res.record.originalPath);
   }
 
+  for (const workId of state.deletedWorkIds) {
+    const sourceFile = join(worksRoot, `${workId}.md`);
+    const trashFile = join(trashContentEntityPath(root, 'works'), `${workId}.md`);
+    try {
+      await tracker.captureTrashMove(sourceFile, trashFile);
+    } catch (error) {
+      await tracker.rollback();
+      return { ok: false, failure: ioFailureOf(error) };
+    }
+    const res = await moveWorkToTrash(root, { id: workId, deletedAt: nowIso });
+    if (!res.ok) {
+      return failWithTrashOutcome(res, `content/works/${workId}.md`, movedTrashIds);
+    }
+    movedTrashIds.push(workId);
+    for (const p of res.record.changedPaths) touched.add(p);
+    touched.add(res.record.originalPath);
+  }
+
+  if (state.deletedCollectionIds.size > 0) {
+    // 若同一提案既把非删除子合集改了父级、又删除原父合集，需先在盘面仅更新非删除合集的
+    // `parentId`（保留待删合集原样），再按自底向上顺序逐一调用 `moveCollectionToTrash`。
+    const orderedCollectionDeletes: string[] = [...state.deletedCollectionIds];
+    try {
+      const colFile = collectionsFilePath(root);
+      const rawDisk = JSON.parse(
+        (await readFile(colFile, 'utf8')).replace(/^\uFEFF/u, ''),
+      ) as unknown;
+      if (Array.isArray(rawDisk)) {
+        const diskEntries = rawDisk.filter(isRecord);
+        const stateParentById = new Map(state.collections.map((c) => [c.id, c.parentId]));
+        let patchedReparent = false;
+        const patchedDisk = diskEntries.map((entry) => {
+          const id = typeof entry['id'] === 'string' ? entry['id'] : '';
+          if (state.deletedCollectionIds.has(id) || !stateParentById.has(id)) {
+            return entry;
+          }
+          const nextParent = stateParentById.get(id) ?? null;
+          if (
+            typeof entry['parentId'] === 'string' &&
+            state.deletedCollectionIds.has(entry['parentId']) &&
+            nextParent !== entry['parentId']
+          ) {
+            patchedReparent = true;
+            return { ...entry, parentId: nextParent };
+          }
+          return entry;
+        });
+        if (patchedReparent) {
+          await writeTextAtomic(colFile, canonicalJson(patchedDisk));
+          touched.add('content/collections.json');
+        }
+
+        // 计算深度以便子合集先于父合集进回收区
+        const diskParent = new Map<string, string | null>();
+        for (const entry of patchedDisk) {
+          if (typeof entry['id'] === 'string') {
+            diskParent.set(
+              entry['id'],
+              typeof entry['parentId'] === 'string' ? entry['parentId'] : null,
+            );
+          }
+        }
+        const depthOf = (id: string): number => {
+          let depth = 0;
+          const seen = new Set<string>([id]);
+          let cursor = diskParent.get(id) ?? null;
+          while (cursor !== null && !seen.has(cursor)) {
+            seen.add(cursor);
+            depth += 1;
+            cursor = diskParent.get(cursor) ?? null;
+          }
+          return depth;
+        };
+        orderedCollectionDeletes.sort((a, b) => depthOf(b) - depthOf(a));
+      }
+    } catch {
+      // Fall back to default iteration order if collections.json cannot be pre-sorted.
+    }
+
+    for (const colId of orderedCollectionDeletes) {
+      const trashSnapshot = join(trashContentEntityPath(root, 'collections'), `${colId}.json`);
+      try {
+        await tracker.captureFile(trashSnapshot);
+      } catch (error) {
+        await tracker.rollback();
+        return { ok: false, failure: ioFailureOf(error) };
+      }
+      const res = await moveCollectionToTrash(root, { id: colId, deletedAt: nowIso });
+      if (!res.ok) {
+        return failWithTrashOutcome(res, 'content/collections.json', movedTrashIds);
+      }
+      movedTrashIds.push(colId);
+      for (const p of res.record.changedPaths) touched.add(p);
+    }
+  }
+
+  // Phase 3：收尾对齐非删除类改动（`collections.json` / `project.json`）并写入部署台账
+  try {
+    if (state.touchedCollections && deferCollectionsWrite) {
+      const colFile = collectionsFilePath(root);
+      const targetText = canonicalJson(state.collections);
+      const currentText = await readFile(colFile, 'utf8').catch(() => null);
+      if (currentText !== targetText) {
+        await tracker.captureFile(colFile);
+        await writeTextAtomic(colFile, targetText);
+        touched.add('content/collections.json');
+      }
+    }
+    if (state.touchedProject && deferProjectWrite) {
+      const projFile = projectFilePath(root);
+      const targetText = canonicalJson(state.project);
+      const currentText = await readFile(projFile, 'utf8').catch(() => null);
+      if (currentText !== targetText) {
+        await tracker.captureFile(projFile);
+        await writeProjectV2(root, state.project);
+        touched.add(PROJECT_FILE_NAME);
+      }
+    }
+  } catch (error) {
+    const rollbackErrors = await tracker.rollback();
+    if (rollbackErrors.length > 0) {
+      const baseMsg = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        failure: ioFailureOf(
+          new Error(`${baseMsg}; rollback failed: ${rollbackErrors.join('; ')}`),
+        ),
+      };
+    }
+    return { ok: false, failure: ioFailureOf(error) };
+  }
+
   for (const entry of state.pendingDeployRecords) {
+    try {
+      await tracker.captureFile(join(root, '.studio', 'deployments.json'));
+    } catch (error) {
+      await tracker.rollback();
+      return { ok: false, failure: ioFailureOf(error) };
+    }
     const recorded = await recordDeployLedgerEntry(root, entry, {
       now: deps.now,
       newId: deps.newId,
     });
     if (!recorded.ok) {
-      const rollbackErrors = await runUndo();
+      const rollbackErrors = await tracker.rollback();
       const suffix =
         movedTrashIds.length > 0 || rollbackErrors.length > 0
           ? ` (movedTrash=${movedTrashIds.join(',')}; rollbackErrors=${rollbackErrors.join('; ')})`
@@ -2122,7 +2717,11 @@ export async function commitMemorySiteStateToDisk(
     }
   }
 
-  return { ok: true, touchedPaths: [...touched].sort() };
+  return {
+    ok: true,
+    touchedPaths: [...touched].sort(),
+    rollback: () => tracker.rollback(),
+  };
 }
 
 function deterministicCommitSummary(proposalId: string, itemCount: number): string {
@@ -2279,15 +2878,26 @@ export async function applyProposal(
       const isNonSourceOnly =
         selectedItems.length > 0 &&
         selectedItems.every((item) => NON_SOURCE_MUTATING_OPERATIONS.has(item.operation));
-      const expected = options.expectedRevision ?? proposal.baseRevision;
       const allowRebasedNonSource =
         isNonSourceOnly &&
         (options.expectedRevision === undefined ||
-          options.expectedRevision === proposal.baseRevision);
-      if (expected !== currentRevision && !allowRebasedNonSource) {
+          options.expectedRevision === proposal.baseRevision ||
+          options.expectedRevision === currentRevision);
+      // 同时校核调用方 If-Match 与提案自身 baseRevision，禁止传入最新 expectedRevision 绕过陈旧提案检查（W-24）
+      if (
+        options.expectedRevision !== undefined &&
+        options.expectedRevision !== currentRevision &&
+        !allowRebasedNonSource
+      ) {
         return {
           ok: false,
-          failure: revisionConflictFailure(expected, currentRevision),
+          failure: revisionConflictFailure(options.expectedRevision, currentRevision),
+        };
+      }
+      if (proposal.baseRevision !== currentRevision && !allowRebasedNonSource) {
+        return {
+          ok: false,
+          failure: revisionConflictFailure(proposal.baseRevision, currentRevision),
         };
       }
       const rebasedFromRevision =
@@ -2341,6 +2951,7 @@ export async function applyProposal(
             })
           : { ok: true as const, commitId: null };
       if (!committed.ok) {
+        await written.rollback();
         return { ok: false, failure: committed.failure };
       }
 

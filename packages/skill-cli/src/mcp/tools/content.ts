@@ -35,13 +35,16 @@ import {
 } from '@psb/core-schema';
 import {
   ID_PATTERN,
+  PROJECT_FILE_NAME,
   canonicalJson,
   collectionsFilePath,
   computeContentRevision,
+  projectFilePath,
   readAiPolicy,
   readPageDocument,
   readPageDocuments,
   readProjectDocument,
+  unlinkWithRetry,
   writeFrontMatter,
   writeProjectV2,
   writeTextAtomic,
@@ -50,7 +53,17 @@ import {
 } from '@psb/project-io';
 
 import { ensureProjectProtectedVariants } from '../../commands/media-protection.js';
-import { commitChanges, ioFailureOf } from '../../commands/content-shared.js';
+import {
+  allocateWorkAddresses,
+  commitChanges,
+  createDiskRollbackTracker,
+  ioFailureOf,
+  syncPrimaryAndLocalized,
+  syncSceneNotesAndLocalized,
+  validateAddressEntry,
+  validateLocalizedTitleEntries,
+  validatePrimaryTitle,
+} from '../../commands/content-shared.js';
 import { preconditionError } from '../../errors.js';
 import { validateBlockPageDraft } from '../../page-draft.js';
 import { loadBlockContent } from '../../project.js';
@@ -177,6 +190,21 @@ async function routeProposalItems(options: {
   }
 
   return runWithV2WriteLock(options.ctx, options.root, async (lockedDeps) => {
+    const insidePolicyRes = await readAiPolicy(options.root, lockedDeps.now);
+    const insideTier = insidePolicyRes.ok ? insidePolicyRes.value.safetyTier : 'tiered';
+    if (shouldStageProposal(insideTier, intentSize)) {
+      return {
+        ok: false,
+        failure: {
+          errorKind: 'precondition',
+          precondition: {
+            reason: 'human-approval-required',
+            path: '.studio/ai-policy.json',
+            safetyTier: insideTier,
+          },
+        },
+      };
+    }
     const revInside = await checkExpectedRevision(options.root, options.expectedRevision);
     if (!revInside.ok) {
       return { ok: false, failure: revInside.failure };
@@ -198,6 +226,7 @@ async function routeProposalItems(options: {
       noCommit: options.noCommit,
     });
     if (!committed.ok) {
+      await written.rollback();
       return { ok: false, failure: committed.failure };
     }
     let afterExtra: Readonly<Record<string, unknown>> | undefined;
@@ -221,7 +250,7 @@ async function routeProposalItems(options: {
       value: {
         staged: false,
         ...(afterExtra === undefined ? {} : afterExtra),
-        safetyTier,
+        safetyTier: insideTier,
         intentSize,
         touchedPaths: written.touchedPaths,
         revision: nextRev.ok ? nextRev.value.revision : revInside.currentRevision,
@@ -296,6 +325,20 @@ async function handleCreateWork(
     return errorResult('assetIds 必须是非空的素材 ULID 数组');
   }
   const assetIds = rawAssets;
+  if (new Set(assetIds).size !== assetIds.length) {
+    return errorResult('assetIds 不允许包含重复的素材 ULID', {
+      reason: 'duplicate-asset-ids',
+    });
+  }
+  if (args['title'] !== undefined && typeof args['title'] !== 'string') {
+    return errorResult('title 必须是字符串');
+  }
+  if (typeof args['title'] === 'string') {
+    const titleErr = validatePrimaryTitle('作品标题', args['title']);
+    if (titleErr !== null) {
+      return errorResult(titleErr.message, titleErr.details);
+    }
+  }
   const title =
     typeof args['title'] === 'string' && args['title'].trim().length > 0
       ? args['title'].trim()
@@ -329,7 +372,8 @@ async function handleCreateWork(
   }
   const policyRes = await readAiPolicy(root, deps.now);
   const safetyTier = policyRes.ok ? policyRes.value.safetyTier : 'tiered';
-  const shouldStage = shouldStageProposal(safetyTier, classifyWriteIntent('upsert-work', 1));
+  const workCreateIntentSize = classifyWriteIntent('upsert-work', 1);
+  const shouldStage = shouldStageProposal(safetyTier, workCreateIntentSize);
 
   if (dryRun || shouldStage) {
     const loaded = await loadBlockContent(root, { includePages: false });
@@ -438,6 +482,21 @@ async function handleCreateWork(
   }
 
   return runWithV2WriteLock(ctx, root, async (lockedDeps) => {
+    const insidePolicyRes = await readAiPolicy(root, lockedDeps.now);
+    const insideTier = insidePolicyRes.ok ? insidePolicyRes.value.safetyTier : 'tiered';
+    if (shouldStageProposal(insideTier, workCreateIntentSize)) {
+      return {
+        ok: false,
+        failure: {
+          errorKind: 'precondition',
+          precondition: {
+            reason: 'human-approval-required',
+            path: '.studio/ai-policy.json',
+            safetyTier: insideTier,
+          },
+        },
+      };
+    }
     const revInside = await checkExpectedRevision(root, expectedRevision);
     if (!revInside.ok) {
       return { ok: false, failure: revInside.failure };
@@ -509,9 +568,12 @@ async function handleCreateWork(
 
     const workRelative = `content/works/${id}.md`;
     const workPath = join(root, ...workRelative.split('/'));
+    const tracker = createDiskRollbackTracker();
     try {
+      await tracker.captureFile(workPath);
       await writeTextAtomic(workPath, writeFrontMatter(parsed.data, body));
     } catch (error) {
+      await unlinkWithRetry(workPath).catch(() => undefined);
       return { ok: false, failure: ioFailureOf(error) };
     }
 
@@ -526,11 +588,23 @@ async function handleCreateWork(
           : entry,
       );
       try {
+        await tracker.captureFile(collectionsFilePath(root));
         await writeTextAtomic(collectionsFilePath(root), canonicalJson(nextCollections));
         touchedPaths.push('content/collections.json');
       } catch (error) {
-        const { rm } = await import('node:fs/promises');
-        await rm(workPath, { force: true }).catch(() => undefined);
+        await tracker.rollback();
+        return { ok: false, failure: ioFailureOf(error) };
+      }
+    }
+
+    const allocated = allocateWorkAddresses(loaded.value.project, id);
+    if (allocated.changed) {
+      try {
+        await tracker.captureFile(projectFilePath(root));
+        await writeProjectV2(root, allocated.project);
+        touchedPaths.push(PROJECT_FILE_NAME);
+      } catch (error) {
+        await tracker.rollback();
         return { ok: false, failure: ioFailureOf(error) };
       }
     }
@@ -548,6 +622,7 @@ async function handleCreateWork(
       noCommit,
     });
     if (!committed.ok) {
+      await tracker.rollback();
       return { ok: false, failure: committed.failure };
     }
 
@@ -558,6 +633,7 @@ async function handleCreateWork(
         kind: parsed.data.kind,
         title: parsed.data.title,
         path: workRelative,
+        addresses: pageAddressesOf(allocated.project.addresses, id),
         ...(collectionId === undefined ? {} : { collectionId }),
         ...(committed.commitId === null ? {} : { commit: committed.commitId }),
       },
@@ -598,6 +674,15 @@ async function handleManageCollection(
     return errorResult('action 必须是 create | rename | set_works | add_works | remove_works');
   }
   const collectionId = typeof args['collectionId'] === 'string' ? args['collectionId'] : undefined;
+  if (args['name'] !== undefined && typeof args['name'] !== 'string') {
+    return errorResult('name 必须是字符串');
+  }
+  if (typeof args['name'] === 'string') {
+    const nameErr = validatePrimaryTitle('合集名称', args['name']);
+    if (nameErr !== null) {
+      return errorResult(nameErr.message, nameErr.details);
+    }
+  }
   const name = typeof args['name'] === 'string' ? args['name'].trim() : undefined;
   const parentId =
     args['parentId'] === null
@@ -605,9 +690,16 @@ async function handleManageCollection(
       : typeof args['parentId'] === 'string'
         ? args['parentId']
         : undefined;
-  const workIds = Array.isArray(args['workIds'])
-    ? args['workIds'].filter((item): item is string => typeof item === 'string')
-    : undefined;
+  let workIds: string[] | undefined;
+  if (args['workIds'] !== undefined) {
+    if (
+      !Array.isArray(args['workIds']) ||
+      !args['workIds'].every((item): item is string => typeof item === 'string')
+    ) {
+      return errorResult('workIds 必须是作品 ULID 字符串数组');
+    }
+    workIds = args['workIds'];
+  }
   const noCommit = args['noCommit'] === true;
   const dryRun = args['dryRun'] === true;
   const expectedRevision =
@@ -622,17 +714,25 @@ async function handleManageCollection(
   if (!preRev.ok) {
     return errorResult('内容修订指纹冲突或项目不可读', preRev.failure);
   }
+  const preLoaded = await loadBlockContent(root, { includePages: false });
+  if (!preLoaded.ok) {
+    return errorResult('无法加载项目内容', preLoaded.failure);
+  }
+  const existingTargetCount =
+    action === 'set_works' && collectionId !== undefined
+      ? (preLoaded.value.collections.find((entry) => entry.id === collectionId)?.workIds.length ??
+        0)
+      : 0;
+  const affectedCount = Math.max(1, workIds?.length ?? 1, existingTargetCount);
   const policyRes = await readAiPolicy(root, deps.now);
   const safetyTier = policyRes.ok ? policyRes.value.safetyTier : 'tiered';
-  const shouldStage = shouldStageProposal(safetyTier, classifyWriteIntent('upsert-collection', 1));
+  const manageCollectionIntentSize = classifyWriteIntent('upsert-collection', affectedCount);
+  const shouldStage = shouldStageProposal(safetyTier, manageCollectionIntentSize);
 
   if (dryRun || shouldStage) {
-    const loaded = await loadBlockContent(root, { includePages: false });
-    if (!loaded.ok) {
-      return errorResult('无法加载项目内容', loaded.failure);
-    }
+    const loaded = preLoaded;
     const knownWorks = new Set(loaded.value.works.map((work) => work.id));
-    if (workIds !== undefined) {
+    if (workIds !== undefined && action !== 'remove_works') {
       const missingWorks = workIds.filter((id) => !knownWorks.has(id));
       if (missingWorks.length > 0) {
         return errorResult('操作未通过校验，未写入任何文件', {
@@ -643,6 +743,7 @@ async function handleManageCollection(
     }
 
     const current = [...loaded.value.collections];
+    const sourceLocale = loaded.value.project.site.sourceLocale;
     let targetId = collectionId ?? '';
     let nextCollection: Collection;
 
@@ -675,7 +776,18 @@ async function handleManageCollection(
         if (name === undefined || name.length === 0) {
           return errorResult('合集名称不能为空', { reason: 'empty-name' });
         }
-        updated = { ...updated, name };
+        const synced = syncPrimaryAndLocalized({
+          sourceLocale,
+          existingPrimary: updated.name,
+          existingLocalized: updated.nameLocalized,
+          incomingPrimary: name,
+        });
+        updated = { ...updated, name: synced.primary };
+        if (synced.localized === undefined) {
+          delete updated.nameLocalized;
+        } else {
+          updated.nameLocalized = synced.localized;
+        }
       } else if (action === 'set_works') {
         updated = { ...updated, workIds: [...new Set(workIds ?? [])] };
       } else if (action === 'add_works') {
@@ -721,9 +833,9 @@ async function handleManageCollection(
       title: item.title,
       summary: `合集 ${action}`,
       operation: 'upsert-collection',
-      entityCount: 1,
+      entityCount: affectedCount,
       items: [item],
-      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      expectedRevision: expectedRevision ?? preRev.currentRevision,
       dryRun,
       noCommit,
       commitCommand: action === 'create' ? 'content collection create' : 'link set',
@@ -740,8 +852,30 @@ async function handleManageCollection(
     if (!loaded.ok) {
       return { ok: false, failure: loaded.failure };
     }
+    const insideTargetCount =
+      action === 'set_works' && collectionId !== undefined
+        ? (loaded.value.collections.find((entry) => entry.id === collectionId)?.workIds.length ?? 0)
+        : 0;
+    const insideAffectedCount = Math.max(1, workIds?.length ?? 1, insideTargetCount);
+    const insidePolicyRes = await readAiPolicy(root, lockedDeps.now);
+    const insideTier = insidePolicyRes.ok ? insidePolicyRes.value.safetyTier : 'tiered';
+    if (
+      shouldStageProposal(insideTier, classifyWriteIntent('upsert-collection', insideAffectedCount))
+    ) {
+      return {
+        ok: false,
+        failure: {
+          errorKind: 'precondition',
+          precondition: {
+            reason: 'human-approval-required',
+            path: '.studio/ai-policy.json',
+            safetyTier: insideTier,
+          },
+        },
+      };
+    }
     const knownWorks = new Set(loaded.value.works.map((work) => work.id));
-    if (workIds !== undefined) {
+    if (workIds !== undefined && action !== 'remove_works') {
       const missingWorks = workIds.filter((id) => !knownWorks.has(id));
       if (missingWorks.length > 0) {
         return { ok: false, failure: { reason: 'works-not-found', missingWorks } };
@@ -749,6 +883,7 @@ async function handleManageCollection(
     }
 
     const current = [...loaded.value.collections];
+    const sourceLocale = loaded.value.project.site.sourceLocale;
     let targetId = collectionId ?? '';
     let nextCollections: Collection[];
 
@@ -781,7 +916,18 @@ async function handleManageCollection(
         if (name === undefined || name.length === 0) {
           return { ok: false, failure: { reason: 'empty-name' } };
         }
-        updated = { ...updated, name };
+        const synced = syncPrimaryAndLocalized({
+          sourceLocale,
+          existingPrimary: updated.name,
+          existingLocalized: updated.nameLocalized,
+          incomingPrimary: name,
+        });
+        updated = { ...updated, name: synced.primary };
+        if (synced.localized === undefined) {
+          delete updated.nameLocalized;
+        } else {
+          updated.nameLocalized = synced.localized;
+        }
       } else if (action === 'set_works') {
         updated = { ...updated, workIds: [...new Set(workIds ?? [])] };
       } else if (action === 'add_works') {
@@ -815,7 +961,9 @@ async function handleManageCollection(
       return { ok: false, failure: parsed.error.issues };
     }
 
+    const tracker = createDiskRollbackTracker();
     try {
+      await tracker.captureFile(collectionsFilePath(root));
       await writeTextAtomic(collectionsFilePath(root), canonicalJson(parsed.data));
     } catch (error) {
       return { ok: false, failure: ioFailureOf(error) };
@@ -830,6 +978,7 @@ async function handleManageCollection(
       noCommit,
     });
     if (!committed.ok) {
+      await tracker.rollback();
       return { ok: false, failure: committed.failure };
     }
 
@@ -1143,10 +1292,10 @@ async function handleUpdatePageBlocks(
   const policyRes = await readAiPolicy(root, deps.now);
   const safetyTier = policyRes.ok ? policyRes.value.safetyTier : 'tiered';
   const blockInputCount = Array.isArray(args['blocks']) ? args['blocks'].length : 1;
-  const shouldStage = shouldStageProposal(
-    safetyTier,
-    classifyWriteIntent('update-page-blocks', blockInputCount, { subOp: operation }),
-  );
+  const pageBlocksIntentSize = classifyWriteIntent('update-page-blocks', blockInputCount, {
+    subOp: operation,
+  });
+  const shouldStage = shouldStageProposal(safetyTier, pageBlocksIntentSize);
 
   if (dryRun || shouldStage) {
     const computed = await computeNextPageFromBlockOp(root, pageId, operation, args, deps);
@@ -1189,7 +1338,7 @@ async function handleUpdatePageBlocks(
       entityCount: blockInputCount,
       subOp: operation,
       items: [item],
-      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      expectedRevision: expectedRevision ?? preRev.currentRevision,
       dryRun,
       noCommit,
       commitCommand: 'link set',
@@ -1198,6 +1347,21 @@ async function handleUpdatePageBlocks(
   }
 
   return runWithV2WriteLock(ctx, root, async (lockedDeps) => {
+    const insidePolicyRes = await readAiPolicy(root, lockedDeps.now);
+    const insideTier = insidePolicyRes.ok ? insidePolicyRes.value.safetyTier : 'tiered';
+    if (shouldStageProposal(insideTier, pageBlocksIntentSize)) {
+      return {
+        ok: false,
+        failure: {
+          errorKind: 'precondition',
+          precondition: {
+            reason: 'human-approval-required',
+            path: '.studio/ai-policy.json',
+            safetyTier: insideTier,
+          },
+        },
+      };
+    }
     const revInside = await checkExpectedRevision(root, expectedRevision);
     if (!revInside.ok) {
       return { ok: false, failure: revInside.failure };
@@ -1221,7 +1385,9 @@ async function handleUpdatePageBlocks(
     }
 
     const relativePath = `content/pages/${pageId}.md`;
+    const tracker = createDiskRollbackTracker();
     try {
+      await tracker.captureFile(computed.path);
       await writeTextAtomic(computed.path, writeFrontMatter(computed.after, computed.body));
     } catch (error) {
       return { ok: false, failure: ioFailureOf(error) };
@@ -1236,6 +1402,7 @@ async function handleUpdatePageBlocks(
       noCommit,
     });
     if (!committed.ok) {
+      await tracker.rollback();
       return { ok: false, failure: committed.failure };
     }
 
@@ -1292,7 +1459,8 @@ async function handleUpdateSiteTheme(
   }
   const policyRes = await readAiPolicy(root, deps.now);
   const safetyTier = policyRes.ok ? policyRes.value.safetyTier : 'tiered';
-  const shouldStage = shouldStageProposal(safetyTier, classifyWriteIntent('update-site-theme', 1));
+  const themeIntentSize = classifyWriteIntent('update-site-theme', 1);
+  const shouldStage = shouldStageProposal(safetyTier, themeIntentSize);
 
   if (dryRun || shouldStage) {
     const projectDoc = await readProjectDocument(root);
@@ -1322,7 +1490,7 @@ async function handleUpdateSiteTheme(
       operation: 'update-site-theme',
       entityCount: 1,
       items: [item],
-      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      expectedRevision: expectedRevision ?? preRev.currentRevision,
       dryRun,
       noCommit,
       commitCommand: 'link set',
@@ -1330,7 +1498,22 @@ async function handleUpdateSiteTheme(
     });
   }
 
-  return runWithV2WriteLock(ctx, root, async () => {
+  return runWithV2WriteLock(ctx, root, async (lockedDeps) => {
+    const insidePolicyRes = await readAiPolicy(root, lockedDeps.now);
+    const insideTier = insidePolicyRes.ok ? insidePolicyRes.value.safetyTier : 'tiered';
+    if (shouldStageProposal(insideTier, themeIntentSize)) {
+      return {
+        ok: false,
+        failure: {
+          errorKind: 'precondition',
+          precondition: {
+            reason: 'human-approval-required',
+            path: '.studio/ai-policy.json',
+            safetyTier: insideTier,
+          },
+        },
+      };
+    }
     const revInside = await checkExpectedRevision(root, expectedRevision);
     if (!revInside.ok) {
       return { ok: false, failure: revInside.failure };
@@ -1355,7 +1538,9 @@ async function handleUpdateSiteTheme(
       return { ok: false, failure: parsedProject.error.issues };
     }
 
+    const tracker = createDiskRollbackTracker();
     try {
+      await tracker.captureFile(projectFilePath(root));
       await writeProjectV2(root, parsedProject.data);
     } catch (error) {
       return { ok: false, failure: ioFailureOf(error) };
@@ -1370,6 +1555,7 @@ async function handleUpdateSiteTheme(
       noCommit,
     });
     if (!committed.ok) {
+      await tracker.rollback();
       return { ok: false, failure: committed.failure };
     }
 
@@ -1406,22 +1592,52 @@ async function handleUpsertWorksAndCollections(
   const expectedRevision =
     typeof args['expectedRevision'] === 'string' ? args['expectedRevision'] : undefined;
 
+  const preRev = await checkExpectedRevision(root, expectedRevision);
+  if (!preRev.ok) {
+    return errorResult('内容修订指纹冲突或项目不可读', preRev.failure);
+  }
+  const effectiveExpectedRevision = expectedRevision ?? preRev.currentRevision;
+
   const loaded = await loadBlockContent(root, { includePages: false });
   if (!loaded.ok) {
     return errorResult('无法加载项目内容', loaded.failure);
   }
+  const sourceLocale = loaded.value.project.site.sourceLocale;
   const knownAssets = new Set(loaded.value.assets.map((a) => a.id));
   const workMap = new Map(loaded.value.works.map((w) => [w.id, w]));
   const workingCollections = [...loaded.value.collections];
 
+  if (args['works'] !== undefined && !Array.isArray(args['works'])) {
+    return errorResult('works 必须是数组');
+  }
+  if (args['collections'] !== undefined && !Array.isArray(args['collections'])) {
+    return errorResult('collections 必须是数组');
+  }
+  let deleteWorkIds: string[] = [];
+  if (args['deleteWorkIds'] !== undefined) {
+    if (
+      !Array.isArray(args['deleteWorkIds']) ||
+      !args['deleteWorkIds'].every((id): id is string => typeof id === 'string')
+    ) {
+      return errorResult('deleteWorkIds 必须是作品 ULID 字符串数组');
+    }
+    deleteWorkIds = args['deleteWorkIds'];
+  }
+  let deleteCollectionIds: string[] = [];
+  if (args['deleteCollectionIds'] !== undefined) {
+    if (
+      !Array.isArray(args['deleteCollectionIds']) ||
+      !args['deleteCollectionIds'].every((id): id is string => typeof id === 'string')
+    ) {
+      return errorResult('deleteCollectionIds 必须是合集 ULID 字符串数组');
+    }
+    deleteCollectionIds = args['deleteCollectionIds'];
+  }
+
   const rawWorks = Array.isArray(args['works']) ? args['works'] : [];
   const rawCollections = Array.isArray(args['collections']) ? args['collections'] : [];
-  const deleteWorkIds = Array.isArray(args['deleteWorkIds'])
-    ? args['deleteWorkIds'].filter((id): id is string => typeof id === 'string')
-    : [];
-  const deleteCollectionIds = Array.isArray(args['deleteCollectionIds'])
-    ? args['deleteCollectionIds'].filter((id): id is string => typeof id === 'string')
-    : [];
+  const deleteWorkSet = new Set(deleteWorkIds);
+  const deleteCollectionSet = new Set(deleteCollectionIds);
 
   if (
     rawWorks.length === 0 &&
@@ -1444,24 +1660,65 @@ async function handleUpsertWorksAndCollections(
       return errorResult(`找不到要更新的作品：${existingId}`);
     }
     const workId = existing?.id ?? deps.newId();
-    const assetIds = Array.isArray(raw['assetIds'])
-      ? raw['assetIds'].filter((id): id is string => typeof id === 'string')
-      : existing !== undefined
-        ? existing.kind === 'single'
-          ? [existing.assetId]
-          : existing.members
-        : [];
+
+    let assetIds: readonly string[];
+    if (raw['assetIds'] !== undefined) {
+      if (
+        !Array.isArray(raw['assetIds']) ||
+        !raw['assetIds'].every((id): id is string => typeof id === 'string')
+      ) {
+        return errorResult('作品 assetIds 必须是素材 ULID 字符串数组');
+      }
+      assetIds = raw['assetIds'];
+    } else if (existing !== undefined) {
+      assetIds = existing.kind === 'single' ? [existing.assetId] : existing.members;
+    } else {
+      assetIds = [];
+    }
     if (assetIds.length === 0) {
       return errorResult('新建作品必须提供非空 assetIds');
     }
-    const missingAsset = assetIds.find((id) => !knownAssets.has(id));
-    if (missingAsset !== undefined) {
-      return errorResult(`素材不存在：${missingAsset}`);
+
+    if (raw['title'] !== undefined && typeof raw['title'] !== 'string') {
+      return errorResult('作品 title 必须是字符串');
     }
-    const title =
-      typeof raw['title'] === 'string' && raw['title'].trim() !== ''
-        ? raw['title'].trim()
-        : (existing?.title ?? '未命名作品');
+    if (typeof raw['title'] === 'string') {
+      const titleErr = validatePrimaryTitle('作品标题', raw['title']);
+      if (titleErr !== null) {
+        return errorResult(titleErr.message, titleErr.details);
+      }
+    }
+    let incomingTitleLocalized: Record<string, string> | undefined;
+    if (raw['titleLocalized'] !== undefined) {
+      if (!isRecord(raw['titleLocalized'])) {
+        return errorResult('作品 titleLocalized 必须是语言到字符串的映射对象');
+      }
+      incomingTitleLocalized = {};
+      for (const [loc, val] of Object.entries(raw['titleLocalized'])) {
+        if (typeof val !== 'string') {
+          return errorResult(`作品 titleLocalized.${loc} 必须是字符串`);
+        }
+        incomingTitleLocalized[loc] = val;
+      }
+      const locErr = validateLocalizedTitleEntries('作品 titleLocalized', incomingTitleLocalized);
+      if (locErr !== null) {
+        return errorResult(locErr.message, locErr.details);
+      }
+    }
+    const syncedTitle = syncPrimaryAndLocalized({
+      sourceLocale,
+      existingPrimary: existing?.title ?? '未命名作品',
+      existingLocalized: existing?.titleLocalized,
+      ...(typeof raw['title'] === 'string' ? { incomingPrimary: raw['title'] } : {}),
+      ...(incomingTitleLocalized === undefined
+        ? {}
+        : { incomingLocalized: incomingTitleLocalized }),
+    });
+    const finalTitleErr = validatePrimaryTitle('作品标题', syncedTitle.primary);
+    if (finalTitleErr !== null) {
+      return errorResult(finalTitleErr.message, finalTitleErr.details);
+    }
+
     const text: Record<string, string> =
       existing?.text === undefined ? {} : copyStringMap(existing.text);
     if (raw['text'] !== undefined) {
@@ -1475,66 +1732,90 @@ async function handleUpsertWorksAndCollections(
         text[loc] = val;
       }
     }
-    let mergedTitleLocalized: Record<string, string> | undefined =
-      existing?.titleLocalized === undefined ? undefined : copyStringMap(existing.titleLocalized);
-    if (raw['titleLocalized'] !== undefined) {
-      if (!isRecord(raw['titleLocalized'])) {
-        return errorResult('作品 titleLocalized 必须是语言到字符串的映射对象');
+
+    let incomingSceneNotes: Record<string, string> | undefined;
+    if (raw['sceneNotes'] !== undefined) {
+      if (!isRecord(raw['sceneNotes'])) {
+        return errorResult('作品 sceneNotes 必须是素材 ID 到字符串的映射对象');
       }
-      mergedTitleLocalized = { ...(mergedTitleLocalized ?? {}) };
-      for (const [loc, val] of Object.entries(raw['titleLocalized'])) {
+      if (assetIds.length <= 1) {
+        return errorResult('单图作品不支持 sceneNotes');
+      }
+      incomingSceneNotes = {};
+      for (const [aid, val] of Object.entries(raw['sceneNotes'])) {
         if (typeof val !== 'string') {
-          return errorResult(`作品 titleLocalized.${loc} 必须是字符串`);
+          return errorResult(`作品 sceneNotes.${aid} 必须是字符串`);
         }
-        mergedTitleLocalized[loc] = val;
+        incomingSceneNotes[aid] = val;
       }
     }
-    let mergedSceneNotesLocalized: Record<string, Record<string, string>> | undefined =
-      existing?.kind === 'series' && existing.sceneNotesLocalized !== undefined
-        ? Object.fromEntries(
-            Object.entries(existing.sceneNotesLocalized).map(([aid, map]) => [
-              aid,
-              map === undefined ? {} : copyStringMap(map),
-            ]),
-          )
-        : undefined;
+
+    let incomingSceneNotesLocalized: Record<string, Record<string, string>> | undefined;
     if (raw['sceneNotesLocalized'] !== undefined) {
       if (!isRecord(raw['sceneNotesLocalized'])) {
         return errorResult('作品 sceneNotesLocalized 必须是素材 ID 到多语言对象的映射');
       }
-      mergedSceneNotesLocalized = { ...(mergedSceneNotesLocalized ?? {}) };
+      if (assetIds.length <= 1) {
+        return errorResult('单图作品不支持 sceneNotesLocalized');
+      }
+      incomingSceneNotesLocalized = {};
       for (const [aid, locMap] of Object.entries(raw['sceneNotesLocalized'])) {
         if (!isRecord(locMap)) {
           return errorResult(`作品 sceneNotesLocalized.${aid} 必须是语言到字符串的映射对象`);
         }
-        const nextLocMap: Record<string, string> = { ...(mergedSceneNotesLocalized[aid] ?? {}) };
+        const nextLocMap: Record<string, string> = {};
         for (const [loc, val] of Object.entries(locMap)) {
           if (typeof val !== 'string') {
             return errorResult(`作品 sceneNotesLocalized.${aid}.${loc} 必须是字符串`);
           }
           nextLocMap[loc] = val;
         }
-        mergedSceneNotesLocalized[aid] = nextLocMap;
+        incomingSceneNotesLocalized[aid] = nextLocMap;
       }
     }
+
     const withdrawn =
       typeof raw['withdrawn'] === 'boolean' ? raw['withdrawn'] : (existing?.withdrawn ?? false);
-    const coverAssetId =
-      raw['coverAssetId'] === null || typeof raw['coverAssetId'] === 'string'
-        ? raw['coverAssetId']
-        : existing?.kind === 'series'
-          ? existing.coverAssetId
-          : null;
+
+    let coverAssetId: string | null = null;
+    const hasExplicitCover = Object.hasOwn(raw, 'coverAssetId');
+    if (assetIds.length > 1) {
+      if (hasExplicitCover) {
+        if (raw['coverAssetId'] !== null && typeof raw['coverAssetId'] !== 'string') {
+          return errorResult('coverAssetId 必须是素材 ULID 或 null');
+        }
+        coverAssetId = raw['coverAssetId'];
+      } else {
+        const inheritedCover = existing?.kind === 'series' ? existing.coverAssetId : null;
+        coverAssetId =
+          inheritedCover !== null && assetIds.includes(inheritedCover) ? inheritedCover : null;
+      }
+    }
+
+    const syncedNotes =
+      assetIds.length > 1
+        ? syncSceneNotesAndLocalized({
+            sourceLocale,
+            memberIds: assetIds,
+            existingNotes: existing?.kind === 'series' ? existing.sceneNotes : undefined,
+            existingLocalized:
+              existing?.kind === 'series' ? existing.sceneNotesLocalized : undefined,
+            ...(incomingSceneNotes === undefined ? {} : { incomingNotes: incomingSceneNotes }),
+            ...(incomingSceneNotesLocalized === undefined
+              ? {}
+              : { incomingLocalized: incomingSceneNotesLocalized }),
+          })
+        : undefined;
 
     const nextWork: Work =
       assetIds.length === 1
         ? {
             id: workId,
             kind: 'single',
-            title,
-            ...(mergedTitleLocalized === undefined || Object.keys(mergedTitleLocalized).length === 0
+            title: syncedTitle.primary,
+            ...(syncedTitle.localized === undefined
               ? {}
-              : { titleLocalized: mergedTitleLocalized }),
+              : { titleLocalized: syncedTitle.localized }),
             text,
             customFields: existing?.customFields ?? [],
             createdAt: existing?.createdAt ?? deps.now().toISOString(),
@@ -1544,34 +1825,77 @@ async function handleUpsertWorksAndCollections(
         : {
             id: workId,
             kind: 'series',
-            title,
-            ...(mergedTitleLocalized === undefined || Object.keys(mergedTitleLocalized).length === 0
+            title: syncedTitle.primary,
+            ...(syncedTitle.localized === undefined
               ? {}
-              : { titleLocalized: mergedTitleLocalized }),
+              : { titleLocalized: syncedTitle.localized }),
             text,
             customFields: existing?.customFields ?? [],
             createdAt: existing?.createdAt ?? deps.now().toISOString(),
             withdrawn,
             members: [...assetIds],
             coverAssetId,
-            sceneNotes: existing?.kind === 'series' ? existing.sceneNotes : {},
-            ...(mergedSceneNotesLocalized === undefined ||
-            Object.keys(mergedSceneNotesLocalized).length === 0
+            sceneNotes: syncedNotes?.sceneNotes ?? {},
+            ...(syncedNotes?.sceneNotesLocalized === undefined
               ? {}
-              : { sceneNotesLocalized: mergedSceneNotesLocalized }),
+              : { sceneNotesLocalized: syncedNotes.sceneNotesLocalized }),
           };
 
     const parsed = WorkSchema.safeParse(nextWork);
     if (!parsed.success) {
       return schemaValidationErrorResult('作品校验失败', parsed.error.issues);
     }
+    if (new Set(assetIds).size !== assetIds.length) {
+      return errorResult('作品 assetIds 不允许包含重复的素材 ID', {
+        reason: 'duplicate-asset-ids',
+      });
+    }
+    const missingAsset = assetIds.find((id) => !knownAssets.has(id));
+    if (missingAsset !== undefined) {
+      return errorResult(`素材不存在：${missingAsset}`, {
+        reason: 'assets-not-found',
+        missingAssets: [missingAsset],
+      });
+    }
+    if (assetIds.length > 1) {
+      if (
+        hasExplicitCover &&
+        coverAssetId !== null &&
+        (!assetIds.includes(coverAssetId) || !knownAssets.has(coverAssetId))
+      ) {
+        return errorResult('操作未通过校验，未写入任何文件', {
+          reason: 'cover-not-in-members',
+          coverAssetId,
+        });
+      }
+      const memberSet = new Set(assetIds);
+      if (incomingSceneNotes !== undefined) {
+        for (const aid of Object.keys(incomingSceneNotes)) {
+          if (!memberSet.has(aid)) {
+            return errorResult(`作品 sceneNotes 引用了不在组照成员中的素材：${aid}`, {
+              reason: 'scene-note-not-in-members',
+              assetId: aid,
+            });
+          }
+        }
+      }
+      if (incomingSceneNotesLocalized !== undefined) {
+        for (const aid of Object.keys(incomingSceneNotesLocalized)) {
+          if (!memberSet.has(aid)) {
+            return errorResult(`作品 sceneNotesLocalized 引用了不在组照成员中的素材：${aid}`, {
+              reason: 'scene-note-not-in-members',
+              assetId: aid,
+            });
+          }
+        }
+      }
+    }
     if (parsed.data.kind === 'single') {
       const targetAssetId = parsed.data.assetId;
-      const deletedSet = new Set(deleteWorkIds);
       const conflictingSingle = [...workMap.values()].find(
         (candidate) =>
           candidate.id !== workId &&
-          !deletedSet.has(candidate.id) &&
+          !deleteWorkSet.has(candidate.id) &&
           candidate.kind === 'single' &&
           candidate.assetId === targetAssetId,
       );
@@ -1583,9 +1907,25 @@ async function handleUpsertWorksAndCollections(
         });
       }
     }
+    const collectionId = typeof raw['collectionId'] === 'string' ? raw['collectionId'] : undefined;
+    if (raw['collectionId'] !== undefined && typeof raw['collectionId'] !== 'string') {
+      return errorResult('作品 collectionId 必须是合集 ULID 字符串');
+    }
+    if (collectionId !== undefined) {
+      if (
+        !ID_PATTERN.test(collectionId) ||
+        deleteCollectionSet.has(collectionId) ||
+        !workingCollections.some((c) => c.id === collectionId)
+      ) {
+        return errorResult('操作未通过校验，未写入任何文件', {
+          reason: 'collection-not-found',
+          collectionId,
+        });
+      }
+    }
+
     workMap.set(workId, parsed.data);
     const body = typeof raw['body'] === 'string' ? raw['body'] : undefined;
-    const collectionId = typeof raw['collectionId'] === 'string' ? raw['collectionId'] : undefined;
 
     items.push({
       id: deps.newId(),
@@ -1635,37 +1975,78 @@ async function handleUpsertWorksAndCollections(
     if (existing !== undefined && wouldCreateCollectionCycle(workingCollections, colId, parentId)) {
       return errorResult(`合集父级设置会形成环：${colId}`);
     }
-    const nextWorkIds = Array.isArray(raw['workIds'])
-      ? [...new Set(raw['workIds'].filter((id): id is string => typeof id === 'string'))]
-      : (existing?.workIds ?? []);
-    let mergedNameLocalized: Record<string, string> | undefined =
-      existing?.nameLocalized === undefined ? undefined : copyStringMap(existing.nameLocalized);
+
+    let nextWorkIds: string[];
+    if (raw['workIds'] !== undefined) {
+      if (
+        !Array.isArray(raw['workIds']) ||
+        !raw['workIds'].every((id): id is string => typeof id === 'string')
+      ) {
+        return errorResult('合集 workIds 必须是作品 ULID 字符串数组');
+      }
+      nextWorkIds = [...new Set(raw['workIds'])];
+      const missingWorks = nextWorkIds.filter((wid) => !workMap.has(wid) || deleteWorkSet.has(wid));
+      if (missingWorks.length > 0) {
+        return errorResult('操作未通过校验，未写入任何文件', {
+          reason: 'works-not-found',
+          missingWorks,
+        });
+      }
+    } else {
+      nextWorkIds = existing?.workIds ? [...existing.workIds] : [];
+    }
+
+    if (raw['name'] !== undefined && typeof raw['name'] !== 'string') {
+      return errorResult('合集 name 必须是字符串');
+    }
+    if (typeof raw['name'] === 'string') {
+      const nameErr = validatePrimaryTitle('合集名称', raw['name']);
+      if (nameErr !== null) {
+        return errorResult(nameErr.message, nameErr.details);
+      }
+    }
+    let incomingNameLocalized: Record<string, string> | undefined;
     if (raw['nameLocalized'] !== undefined) {
       if (!isRecord(raw['nameLocalized'])) {
         return errorResult('合集 nameLocalized 必须是语言到字符串的映射对象');
       }
-      mergedNameLocalized = { ...(mergedNameLocalized ?? {}) };
+      incomingNameLocalized = {};
       for (const [loc, val] of Object.entries(raw['nameLocalized'])) {
         if (typeof val !== 'string') {
           return errorResult(`合集 nameLocalized.${loc} 必须是字符串`);
         }
-        mergedNameLocalized[loc] = val;
+        incomingNameLocalized[loc] = val;
+      }
+      const locErr = validateLocalizedTitleEntries('合集 nameLocalized', incomingNameLocalized);
+      if (locErr !== null) {
+        return errorResult(locErr.message, locErr.details);
       }
     }
+    const syncedName = syncPrimaryAndLocalized({
+      sourceLocale,
+      existingPrimary: existing?.name ?? '未命名合集',
+      existingLocalized: existing?.nameLocalized,
+      ...(typeof raw['name'] === 'string' ? { incomingPrimary: raw['name'] } : {}),
+      ...(incomingNameLocalized === undefined ? {} : { incomingLocalized: incomingNameLocalized }),
+    });
+    const finalNameErr = validatePrimaryTitle('合集名称', syncedName.primary);
+    if (finalNameErr !== null) {
+      return errorResult(finalNameErr.message, finalNameErr.details);
+    }
+
+    const siblingOrders = workingCollections
+      .filter((c) => c.parentId === parentId)
+      .map((c) => c.order);
+    const defaultOrder = Math.max(-1, ...siblingOrders) + 1;
     const nextCol: Collection = {
       id: colId,
       parentId,
-      name:
-        typeof raw['name'] === 'string' && raw['name'].trim() !== ''
-          ? raw['name'].trim()
-          : (existing?.name ?? '未命名合集'),
-      ...(mergedNameLocalized === undefined || Object.keys(mergedNameLocalized).length === 0
-        ? {}
-        : { nameLocalized: mergedNameLocalized }),
+      name: syncedName.primary,
+      ...(syncedName.localized === undefined ? {} : { nameLocalized: syncedName.localized }),
       order:
         typeof raw['order'] === 'number' && Number.isInteger(raw['order'])
           ? raw['order']
-          : (existing?.order ?? workingCollections.length),
+          : (existing?.order ?? defaultOrder),
       workIds: nextWorkIds,
       withdrawn:
         typeof raw['withdrawn'] === 'boolean' ? raw['withdrawn'] : (existing?.withdrawn ?? false),
@@ -1763,7 +2144,7 @@ async function handleUpsertWorksAndCollections(
     operation: primaryOp,
     entityCount: items.length,
     items,
-    ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    expectedRevision: effectiveExpectedRevision,
     dryRun,
     noCommit,
     commitCommand: 'content upsert',
@@ -1782,6 +2163,12 @@ async function handleManagePagesAndNav(
   const noCommit = args['noCommit'] === true;
   const expectedRevision =
     typeof args['expectedRevision'] === 'string' ? args['expectedRevision'] : undefined;
+
+  const preRev = await checkExpectedRevision(root, expectedRevision);
+  if (!preRev.ok) {
+    return errorResult('内容修订指纹冲突或项目不可读', preRev.failure);
+  }
+  const effectiveExpectedRevision = expectedRevision ?? preRev.currentRevision;
 
   const projectDoc = await readProjectDocument(root);
   if (!projectDoc.ok || projectDoc.value.kind !== 'v2') {
@@ -1803,6 +2190,15 @@ async function handleManagePagesAndNav(
     const kindParsed = PageKindSchema.safeParse(args['kind'] ?? 'custom');
     if (!kindParsed.success || kindParsed.data === 'home') {
       return errorResult('新建页面 kind 必须是 about | gallery | custom | detail-preset');
+    }
+    if (args['title'] !== undefined && typeof args['title'] !== 'string') {
+      return errorResult('页面 title 必须是字符串');
+    }
+    if (typeof args['title'] === 'string') {
+      const titleErr = validatePrimaryTitle('页面标题', args['title']);
+      if (titleErr !== null) {
+        return errorResult(titleErr.message, titleErr.details);
+      }
     }
     const pageId = deps.newId();
     const title =
@@ -1845,11 +2241,36 @@ async function handleManagePagesAndNav(
       },
     };
     const slugInput = isRecord(args['addresses']) ? args['addresses'] : undefined;
+    if (args['addresses'] !== undefined && slugInput === undefined) {
+      return errorResult('addresses 必须是 { 语言代码: 地址 } 映射对象');
+    }
+    if (slugInput !== undefined) {
+      for (const [loc, val] of Object.entries(slugInput)) {
+        if (typeof val !== 'string') {
+          return errorResult(`addresses.${loc} 必须是字符串`);
+        }
+        const addrErr = validateAddressEntry({
+          project,
+          target: { entityId: pageId, kind: 'page', pageKind: kindParsed.data, parentId },
+          locale: loc,
+          slug: val,
+        });
+        if (addrErr !== null) {
+          return errorResult(addrErr.message, addrErr.details);
+        }
+      }
+    }
     const addressesPatch: Record<string, string> = {};
     for (const locale of project.site.locales) {
       const provided =
         slugInput && typeof slugInput[locale] === 'string' ? slugInput[locale] : undefined;
-      addressesPatch[locale] = provided ?? `page-${pageId.slice(-6).toLowerCase()}`;
+      if (provided !== undefined) {
+        addressesPatch[locale] = provided;
+      } else {
+        const parentSlug = parentId !== null ? project.addresses[locale]?.[parentId] : undefined;
+        const leaf = `page-${pageId.slice(-6).toLowerCase()}`;
+        addressesPatch[locale] = parentSlug !== undefined ? `${parentSlug}/${leaf}` : leaf;
+      }
     }
     const nextNavigation = inNavigation
       ? [
@@ -1881,58 +2302,153 @@ async function handleManagePagesAndNav(
       selectedByDefault: true,
     });
   } else if (action === 'update_page' || action === 'update_address') {
-    const pageId = typeof args['pageId'] === 'string' ? args['pageId'] : '';
-    const existing = v2Pages.get(pageId);
-    if (existing === undefined) {
-      return errorResult(`找不到页面：${pageId}`);
-    }
-    const nextIntro: Record<string, string> = copyStringMap(existing.page.intro);
-    if (args['intro'] !== undefined) {
-      if (!isRecord(args['intro'])) {
-        return errorResult('页面 intro 必须是语言到字符串的映射对象');
+    const rawPageId = typeof args['pageId'] === 'string' ? args['pageId'] : '';
+    const rawWorkId = typeof args['workId'] === 'string' ? args['workId'] : '';
+    const existingPage = rawPageId !== '' ? v2Pages.get(rawPageId) : undefined;
+
+    // W-06：`update_address` 同时支持更新作品的多语地址（可通过 workId 或直接传作品 ULID 至 pageId）
+    if (action === 'update_address' && (rawWorkId !== '' || existingPage === undefined)) {
+      const candidateWorkId = rawWorkId !== '' ? rawWorkId : rawPageId;
+      const loadedContent = await loadBlockContent(root, { includePages: false });
+      if (!loadedContent.ok) {
+        return errorResult('无法加载站点作品列表', loadedContent.failure);
       }
-      for (const [loc, val] of Object.entries(args['intro'])) {
+      const existingWork = loadedContent.value.works.find((work) => work.id === candidateWorkId);
+      if (existingWork === undefined) {
+        return errorResult(
+          rawWorkId !== '' ? `找不到作品：${rawWorkId}` : `找不到页面或作品：${candidateWorkId}`,
+        );
+      }
+      if (!isRecord(args['addresses']) || Object.keys(args['addresses']).length === 0) {
+        return errorResult('update_address 必须提供非空 addresses 映射');
+      }
+      const addressesPatch: Record<string, string> = {};
+      for (const [loc, val] of Object.entries(args['addresses'])) {
         if (typeof val !== 'string') {
-          return errorResult(`页面 intro.${loc} 必须是字符串`);
+          return errorResult(`addresses.${loc} 必须是字符串`);
         }
-        nextIntro[loc] = val;
+        const addrErr = validateAddressEntry({
+          project,
+          target: { entityId: existingWork.id, kind: 'work' },
+          locale: loc,
+          slug: val,
+        });
+        if (addrErr !== null) {
+          return errorResult(addrErr.message, addrErr.details);
+        }
+        addressesPatch[loc] = val;
       }
+      primaryOp = 'upsert-work';
+      items.push({
+        id: deps.newId(),
+        title: `更新作品地址 ${existingWork.title}`,
+        meta: '作品地址调整',
+        operation: 'upsert-work',
+        targetKind: 'work',
+        targetId: existingWork.id,
+        targetPath: PROJECT_FILE_NAME,
+        risk: 'low',
+        before: existingWork,
+        after: existingWork,
+        patch: {
+          work: existingWork,
+          addresses: addressesPatch,
+        },
+        selectedByDefault: true,
+      });
+    } else {
+      const pageId = rawPageId;
+      const existing = existingPage;
+      if (existing === undefined) {
+        return errorResult(`找不到页面：${pageId}`);
+      }
+      if (args['title'] !== undefined && typeof args['title'] !== 'string') {
+        return errorResult('页面 title 必须是字符串');
+      }
+      if (typeof args['title'] === 'string') {
+        const titleErr = validatePrimaryTitle('页面标题', args['title']);
+        if (titleErr !== null) {
+          return errorResult(titleErr.message, titleErr.details);
+        }
+      }
+      const nextIntro: Record<string, string> = copyStringMap(existing.page.intro);
+      if (args['intro'] !== undefined) {
+        if (!isRecord(args['intro'])) {
+          return errorResult('页面 intro 必须是语言到字符串的映射对象');
+        }
+        for (const [loc, val] of Object.entries(args['intro'])) {
+          if (typeof val !== 'string') {
+            return errorResult(`页面 intro.${loc} 必须是字符串`);
+          }
+          nextIntro[loc] = val;
+        }
+      }
+      const nextParentId =
+        args['parentId'] === null || typeof args['parentId'] === 'string'
+          ? args['parentId']
+          : existing.page.parentId;
+      const nextPage: PageV2 = {
+        ...existing.page,
+        ...(typeof args['title'] === 'string' ? { title: args['title'].trim() } : {}),
+        ...(args['intro'] === undefined ? {} : { intro: nextIntro }),
+        parentId: nextParentId,
+        ...(typeof args['order'] === 'number' && Number.isInteger(args['order'])
+          ? { order: args['order'] }
+          : {}),
+        ...(typeof args['withdrawn'] === 'boolean' ? { withdrawn: args['withdrawn'] } : {}),
+        ...(typeof args['inNavigation'] === 'boolean'
+          ? { inNavigation: args['inNavigation'] }
+          : {}),
+      };
+      const body = typeof args['body'] === 'string' ? args['body'] : existing.body;
+      let addressesPatch: Record<string, string> | undefined;
+      if (args['addresses'] !== undefined) {
+        if (!isRecord(args['addresses'])) {
+          return errorResult('addresses 必须是 { 语言代码: 地址 } 映射对象');
+        }
+        addressesPatch = {};
+        for (const [loc, val] of Object.entries(args['addresses'])) {
+          if (typeof val !== 'string') {
+            return errorResult(`addresses.${loc} 必须是字符串`);
+          }
+          const addrErr = validateAddressEntry({
+            project,
+            target: {
+              entityId: pageId,
+              kind: 'page',
+              pageKind: nextPage.kind,
+              parentId: nextParentId,
+            },
+            locale: loc,
+            slug: val,
+          });
+          if (addrErr !== null) {
+            return errorResult(addrErr.message, addrErr.details);
+          }
+          addressesPatch[loc] = val;
+        }
+      } else if (action === 'update_address') {
+        return errorResult('update_address 必须提供非空 addresses 映射');
+      }
+      items.push({
+        id: deps.newId(),
+        title: `更新页面 ${nextPage.title}`,
+        meta: action === 'update_address' ? '地址调整' : '页面设置',
+        operation: 'upsert-page',
+        targetKind: 'page',
+        targetId: pageId,
+        targetPath: `content/pages/${pageId}.md`,
+        risk: 'low',
+        before: existing.page,
+        after: nextPage,
+        patch: {
+          page: nextPage,
+          body,
+          ...(addressesPatch === undefined ? {} : { addresses: addressesPatch }),
+        },
+        selectedByDefault: true,
+      });
     }
-    const nextPage: PageV2 = {
-      ...existing.page,
-      ...(typeof args['title'] === 'string' && args['title'].trim() !== ''
-        ? { title: args['title'].trim() }
-        : {}),
-      ...(args['intro'] === undefined ? {} : { intro: nextIntro }),
-      ...(args['parentId'] === null || typeof args['parentId'] === 'string'
-        ? { parentId: args['parentId'] }
-        : {}),
-      ...(typeof args['order'] === 'number' && Number.isInteger(args['order'])
-        ? { order: args['order'] }
-        : {}),
-      ...(typeof args['withdrawn'] === 'boolean' ? { withdrawn: args['withdrawn'] } : {}),
-      ...(typeof args['inNavigation'] === 'boolean' ? { inNavigation: args['inNavigation'] } : {}),
-    };
-    const body = typeof args['body'] === 'string' ? args['body'] : existing.body;
-    const addressesPatch = isRecord(args['addresses']) ? args['addresses'] : undefined;
-    items.push({
-      id: deps.newId(),
-      title: `更新页面 ${nextPage.title}`,
-      meta: action === 'update_address' ? '地址调整' : '页面设置',
-      operation: 'upsert-page',
-      targetKind: 'page',
-      targetId: pageId,
-      targetPath: `content/pages/${pageId}.md`,
-      risk: 'low',
-      before: existing.page,
-      after: nextPage,
-      patch: {
-        page: nextPage,
-        body,
-        ...(addressesPatch === undefined ? {} : { addresses: addressesPatch }),
-      },
-      selectedByDefault: true,
-    });
   } else if (action === 'delete_page') {
     const pageId = typeof args['pageId'] === 'string' ? args['pageId'] : '';
     const existing = v2Pages.get(pageId);
@@ -2001,7 +2517,7 @@ async function handleManagePagesAndNav(
     operation: primaryOp,
     entityCount: items.length,
     items,
-    ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    expectedRevision: effectiveExpectedRevision,
     dryRun,
     noCommit,
     commitCommand: 'content page',
@@ -2166,6 +2682,12 @@ async function handleUpdateCopyAndI18n(
   const expectedRevision =
     typeof args['expectedRevision'] === 'string' ? args['expectedRevision'] : undefined;
 
+  const preRev = await checkExpectedRevision(root, expectedRevision);
+  if (!preRev.ok) {
+    return errorResult('内容修订指纹冲突或项目不可读', preRev.failure);
+  }
+  const effectiveExpectedRevision = expectedRevision ?? preRev.currentRevision;
+
   const rawUpdates = Array.isArray(args['updates']) ? args['updates'] : [];
   if (rawUpdates.length === 0) {
     return errorResult('updates 必须是非空数组');
@@ -2186,7 +2708,7 @@ async function handleUpdateCopyAndI18n(
       existingPageIds.add(doc.value.id);
     }
   }
-  const existingWorkIds = new Set(loaded.value.works.map((work) => work.id));
+  const workById = new Map(loaded.value.works.map((work) => [work.id, work]));
   const existingCollectionIds = new Set(loaded.value.collections.map((col) => col.id));
 
   const items: ProposalItem[] = [];
@@ -2218,7 +2740,8 @@ async function handleUpdateCopyAndI18n(
         preconditionError('not-found', `content/pages/${targetId}.md`),
       );
     }
-    if (targetKind === 'work' && !existingWorkIds.has(targetId)) {
+    const targetWork = targetKind === 'work' ? workById.get(targetId) : undefined;
+    if (targetKind === 'work' && targetWork === undefined) {
       return errorResult(
         `找不到目标作品：${targetId}`,
         preconditionError('not-found', `content/works/${targetId}.md`),
@@ -2247,16 +2770,124 @@ async function handleUpdateCopyAndI18n(
         return schemaValidationErrorResult('footerLinks 参数不合法', linksCheck.error.issues);
       }
     }
+    if (raw['title'] !== undefined && (targetKind === 'work' || targetKind === 'page')) {
+      if (typeof raw['title'] !== 'string') {
+        return errorResult(`${targetKind}.title 必须是字符串`);
+      }
+      const titleErr = validatePrimaryTitle(
+        targetKind === 'work' ? '作品标题' : '页面标题',
+        raw['title'],
+      );
+      if (titleErr !== null) {
+        return errorResult(titleErr.message, titleErr.details);
+      }
+    }
+    if (raw['name'] !== undefined && targetKind === 'collection') {
+      if (typeof raw['name'] !== 'string') {
+        return errorResult('collection.name 必须是字符串');
+      }
+      const nameErr = validatePrimaryTitle('合集名称', raw['name']);
+      if (nameErr !== null) {
+        return errorResult(nameErr.message, nameErr.details);
+      }
+    }
+    if (raw['titleLocalized'] !== undefined) {
+      if (targetKind !== 'work' && targetKind !== 'page') {
+        return errorResult('titleLocalized 仅支持 work 或 page');
+      }
+      if (!isRecord(raw['titleLocalized'])) {
+        return errorResult('titleLocalized 必须是语言到字符串的映射对象');
+      }
+      const map: Record<string, string> = {};
+      for (const [loc, val] of Object.entries(raw['titleLocalized'])) {
+        if (typeof val !== 'string') {
+          return errorResult(`titleLocalized.${loc} 必须是字符串`);
+        }
+        map[loc] = val;
+      }
+      const locErr = validateLocalizedTitleEntries('titleLocalized', map);
+      if (locErr !== null) {
+        return errorResult(locErr.message, locErr.details);
+      }
+    }
+    if (raw['nameLocalized'] !== undefined) {
+      if (targetKind !== 'collection') {
+        return errorResult('nameLocalized 仅支持 collection');
+      }
+      if (!isRecord(raw['nameLocalized'])) {
+        return errorResult('nameLocalized 必须是语言到字符串的映射对象');
+      }
+      const map: Record<string, string> = {};
+      for (const [loc, val] of Object.entries(raw['nameLocalized'])) {
+        if (typeof val !== 'string') {
+          return errorResult(`nameLocalized.${loc} 必须是字符串`);
+        }
+        map[loc] = val;
+      }
+      const locErr = validateLocalizedTitleEntries('nameLocalized', map);
+      if (locErr !== null) {
+        return errorResult(locErr.message, locErr.details);
+      }
+    }
+    if (raw['sceneNotes'] !== undefined) {
+      if (targetKind !== 'work' || targetWork?.kind !== 'series') {
+        return errorResult('sceneNotes 仅支持组照作品（kind=series）');
+      }
+      if (!isRecord(raw['sceneNotes'])) {
+        return errorResult('sceneNotes 必须是素材 ID 到字符串的映射对象');
+      }
+      const memberSet = new Set(targetWork.members);
+      for (const [aid, val] of Object.entries(raw['sceneNotes'])) {
+        if (typeof val !== 'string') {
+          return errorResult(`sceneNotes.${aid} 必须是字符串`);
+        }
+        if (!memberSet.has(aid)) {
+          return errorResult(`sceneNotes 引用了不在组照成员中的素材：${aid}`, {
+            reason: 'scene-note-not-in-members',
+            assetId: aid,
+          });
+        }
+      }
+    }
+    if (raw['sceneNotesLocalized'] !== undefined) {
+      if (targetKind !== 'work' || targetWork?.kind !== 'series') {
+        return errorResult('sceneNotesLocalized 仅支持组照作品（kind=series）');
+      }
+      if (!isRecord(raw['sceneNotesLocalized'])) {
+        return errorResult('sceneNotesLocalized 必须是素材 ID 到多语言对象的映射');
+      }
+      const memberSet = new Set(targetWork.members);
+      for (const [aid, locMap] of Object.entries(raw['sceneNotesLocalized'])) {
+        if (!isRecord(locMap)) {
+          return errorResult(`sceneNotesLocalized.${aid} 必须是语言到字符串的映射对象`);
+        }
+        if (!memberSet.has(aid)) {
+          return errorResult(`sceneNotesLocalized 引用了不在组照成员中的素材：${aid}`, {
+            reason: 'scene-note-not-in-members',
+            assetId: aid,
+          });
+        }
+        for (const [loc, val] of Object.entries(locMap)) {
+          if (typeof val !== 'string') {
+            return errorResult(`sceneNotesLocalized.${aid}.${loc} 必须是字符串`);
+          }
+        }
+      }
+    }
 
     const patch: Record<string, unknown> = {};
     for (const key of [
       'name',
+      'nameLocalized',
       'author',
       'footer',
       'footerLinks',
       'title',
+      'titleLocalized',
       'intro',
       'text',
+      'sceneNotes',
+      'sceneNotesLocalized',
       'body',
       'localeSwitcher',
       'navigation',
@@ -2288,7 +2919,7 @@ async function handleUpdateCopyAndI18n(
     operation: 'update-copy-i18n',
     entityCount: items.length,
     items,
-    ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    expectedRevision: effectiveExpectedRevision,
     dryRun,
     noCommit,
     commitCommand: 'content copy',
@@ -2648,7 +3279,7 @@ export const CONTENT_TOOL_ENTRIES: readonly McpToolEntry[] = [
     definition: {
       name: 'psb_manage_pages_and_nav',
       description:
-        '创建、更新、删除非首页页面，修改多语页面地址或调整顶部导航顺序，受安全把关与 If-Match 并发守卫保护。',
+        '创建、更新、删除非首页页面，修改多语页面或作品地址，或调整顶部导航顺序，受安全把关与 If-Match 并发守卫保护。',
       annotations: {
         title: '管理页面与导航',
         readOnlyHint: false,
@@ -2666,6 +3297,10 @@ export const CONTENT_TOOL_ENTRIES: readonly McpToolEntry[] = [
             enum: ['create_page', 'update_page', 'delete_page', 'update_address', 'set_navigation'],
           },
           pageId: { type: 'string' },
+          workId: {
+            type: 'string',
+            description: '可选：update_address 时用于更新作品多语地址的作品 ULID。',
+          },
           kind: { type: 'string', enum: ['about', 'gallery', 'custom', 'detail-preset'] },
           title: { type: 'string' },
           intro: { type: 'object', additionalProperties: { type: 'string' } },

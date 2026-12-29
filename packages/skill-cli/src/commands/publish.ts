@@ -179,21 +179,14 @@ export async function runPublish(
 
   try {
     if (await isBlockProject(root)) {
-      if (publish.excludes.length > 0)
-        return failed(
-          usageError({
-            arg: '--exclude',
-            expected: '板块站请在作品或页面中撤下内容',
-            received: '--exclude',
-          }),
-        );
       const publishId = ctx.deps.newId();
       return await runBlockBuild(ctx, {
         global,
         build: { locales: publish.locales, preview: false, allowPartial: false },
         publish: {
           id: publishId,
-          record: async (plan, directory) => {
+          excludes: publish.excludes,
+          record: async (plan, directory, archive) => {
             const previousPublishId = (await readPublishRecord(directory))?.publishId ?? null;
             const record: PublishRecord = {
               publishId,
@@ -201,8 +194,8 @@ export async function runPublish(
               publishedAt: plan.manifest.builtAt,
               previousPublishId,
               manifestDigest: sha256Hex(ENCODER.encode(serializeManifest(plan.manifest))),
-              blocking: [],
-              excluded: [],
+              blocking: archive.blocking,
+              excluded: archive.excluded,
             };
             return { previousPublishId, content: canonicalJson(record) };
           },

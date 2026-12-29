@@ -166,7 +166,7 @@ describe('source snapshot promotion guard', () => {
     );
     expect(deleted).toBe(1);
     expect(JSON.parse(deletion.out.join(''))).toMatchObject({
-      diagnostics: [expect.objectContaining({ code: 'block.binding_missing' })],
+      diagnostics: [expect.objectContaining({ code: 'work.missing' })],
     });
   });
 

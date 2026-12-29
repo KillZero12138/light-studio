@@ -762,43 +762,53 @@ describe('坏 JSON / 未来版本 / 合法 v2：逐动作记录实际首先命�
         ) as { id: string; workIds: string[] }[];
         expect(collections.find((entry) => entry.id === C_TARGET)?.workIds).toContain(WORK);
       }
-      // 写入目标不包含 project.json：原字节不动。
-      expect((await readFile(join(root, 'project.json'))).equals(v2Bytes)).toBe(true);
+      if (action.name === 'work create') {
+        const created = String(result.envelope.value?.['id']);
+        const afterProject = JSON.parse(await readFile(join(root, 'project.json'), 'utf8')) as {
+          addresses: Record<string, Record<string, string>>;
+        };
+        expect(afterProject.addresses['zh-CN']?.[created]).toBe(`work-${created.toLowerCase()}`);
+      } else {
+        // 写入目标不包含 project.json：原字节不动。
+        expect((await readFile(join(root, 'project.json'))).equals(v2Bytes)).toBe(true);
+      }
     }, 30_000);
   }
 });
 
-describe('合法 v2 下删除两动作的 isBlockProject 预检查早于 versionGate（实测对照）', () => {
-  it('损坏的 work 文件让两个删除动作在预检查层被拒；collection create 同样被严格读盘拒（与 work create 同口径）', async () => {
+describe('合法 v2 下坏作品文件对建合集与删除动作的分流（W-28）', () => {
+  it('损坏的 work 文件仍阻断 collection create（schema/2），但不阻断 work/collection delete（允许删坏文件）', async () => {
     const { root } = await prepareRoot('guard-v2-precheck');
     roots.push(root);
     await writeProjectV2(root, v2Document('guard-v2-precheck'));
-    // 预检查分支里的 loadContentTolerant(skipPages:true) 会对不可解析的 frontmatter
-    // 累积 issue；这是测试准备（直接写文件），不经任何被门的 CLI 写动作。
+    await upgradePagesToV2(root);
+    // 坏 work 文件：直接写文件做测试准备，不经 CLI 写动作。
     await writeFile(join(root, 'content', 'works', `${ABSENT}.md`), '这不是 frontmatter\n', 'utf8');
 
-    // 返修 Stage A：`collection create` 的 v2 分支改走与 `work create` 同源的严格读盘
-    // （loadBlockContent，includePages:false），坏 work 文件也在其校验范围 → schema/2。
-    // 本夹具下拒绝发生在写盘与提交之前；「F1-02 放行合法 v2 成功建合集」的正路径
-    // 对照在上面按动作参数化的 `合法 v2（外部显式准备，原字节不被请求改动）` 用例里。
+    // `collection create` 的 v2 分支走严格读盘（loadBlockContent，includePages:false），坏 work 文件 → schema/2。
     const control = await runMain(['content', 'collection', 'create', '--root', root], root);
     expect(control.code).toBe(2);
     expect(control.envelope).toMatchObject({ ok: false, errorKind: 'schema', exitCode: 2 });
     expect(control.newIdCalls).toBe(0);
     await waitForLockRelease(root);
 
-    for (const argv of [
-      ['content', 'work', 'delete', '--root', root, '--id', WORK_SPARE],
-      ['content', 'collection', 'delete', '--root', root, '--id', C_TARGET],
-    ]) {
-      const result = await runMain(argv, root);
-      expect(result.envelope.ok).toBe(false);
-      // 不是上游 version/6：证明删除两动作先经过 content.ts:507 的预检查层。
-      expect(result.code).not.toBe(6);
-      expect(result.envelope.errorKind).not.toBe('version');
-      expect(result.envelope.value).toBeUndefined();
-      await waitForLockRelease(root);
-    }
+    // W-28：删除动作走容错引用检查，不被无关坏作品文件阻断，且坏作品本身也能被删入回收区。
+    const delBroken = await runMain(
+      ['content', 'work', 'delete', '--root', root, '--id', ABSENT, '--no-commit'],
+      root,
+    );
+    expect(delBroken.code).toBe(0);
+    expect(delBroken.envelope.ok).toBe(true);
+    expect(existsSync(join(root, '.trash', 'content', 'works', `${ABSENT}.md`))).toBe(true);
+    await waitForLockRelease(root);
+
+    const delCol = await runMain(
+      ['content', 'collection', 'delete', '--root', root, '--id', C_TARGET, '--no-commit'],
+      root,
+    );
+    expect(delCol.code).toBe(0);
+    expect(delCol.envelope.ok).toBe(true);
+    await waitForLockRelease(root);
   }, 30_000);
 });
 
@@ -1003,7 +1013,16 @@ describe('同一保存的 argv/deps 三相连续（content 一路 + link 一路�
             readFileSync(join(root, 'content', 'collections.json'), 'utf8'),
           ) as { id: string; workIds: string[] }[];
           expect(collections.find((entry) => entry.id === C_ROOT)?.workIds).toContain(created);
-          expect((await readFile(join(root, 'project.json'))).equals(v2Bytes)).toBe(true);
+          const v2Before = JSON.parse(v2Bytes.toString('utf8')) as {
+            addresses: Record<string, Record<string, string>>;
+          };
+          const v2After = JSON.parse(await readFile(join(root, 'project.json'), 'utf8')) as {
+            addresses: Record<string, Record<string, string>>;
+          };
+          expect(v2After.addresses['zh-CN']).toEqual({
+            ...v2Before.addresses['zh-CN'],
+            [created]: `work-${created.toLowerCase()}`,
+          });
           return;
         }
         // Track 1B 起 link set --work 同样已在命令层放行合法 v2。

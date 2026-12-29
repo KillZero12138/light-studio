@@ -305,8 +305,34 @@ async function runBlockProjectCheck(
     sha256Hex,
     ...(wantsArtifactCheck && !artifactPresent ? { artifactMissing: true } : {}),
   });
+  if (hasRuleCrashed(run)) {
+    return failed(internalError('check'));
+  }
   const permission = await resolveWritePermission(global.root, global.session, 'block-project');
   const writable = permission.ok && permission.value.writable;
+
+  let wouldBlock: CheckCommandValue['wouldBlock'];
+  if (levels.includes('publish')) {
+    const publishedWorkIds = await readPrevPublishedWorkIds(
+      global.root,
+      loaded.snapshot.project.site.locales,
+      loaded.snapshot.works,
+    );
+    const upgrade = assembleReport({
+      level: 'publish',
+      diagnostics: run.diagnostics,
+      previouslyPublishedWorkIds: [...publishedWorkIds],
+    });
+    const items = upgrade.blocking.flatMap((item) =>
+      item.reason === 'previously-published'
+        ? [{ code: item.code, target: item.target, reason: item.reason }]
+        : [],
+    );
+    if (items.length > 0) {
+      wouldBlock = items;
+    }
+  }
+
   const value: CheckCommandValue = {
     level: [...levels],
     only: [...check.only],
@@ -317,11 +343,9 @@ async function runBlockProjectCheck(
     readonly: !writable,
     writable,
     artifactPresent,
+    ...(wouldBlock === undefined ? {} : { wouldBlock }),
     ...(global.session === undefined ? {} : { session: global.session }),
   };
-  if (hasRuleCrashed(run)) {
-    return failed(internalError('check'));
-  }
   if (check.assertWritable && !writable) return failed(readonlyError());
   return run.exitCode === 1
     ? failed({ errorKind: 'diagnostics', diagnostics: blockingDiagnostics(run), value })
