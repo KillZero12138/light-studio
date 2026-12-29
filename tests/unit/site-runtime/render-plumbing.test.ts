@@ -494,7 +494,84 @@ describe('site-runtime 渲染水管完整贯通（resolvePageBlocks -> renderBlo
     const projected = projectBlockRenderItems(resolved.blocks[0]!, pageView, mainBlock.resource);
     expect(projected[0]?.exif).toBeNull();
     expect(projected[0]?.params).toEqual([]);
+    expect(projected[0]?.exifLine).toBe('');
     expect(projected[0]?.text).toBe('清晨山谷薄雾。');
     void decEmptyBlock;
+  });
+
+  it('W-15 & W-45：Asset.params 手动参数渲染到 exifLine；current-work 同时绑定 cover+members 不重复输出；详情页省略自指 item.href', () => {
+    const { snapshot, homePage, mainBlock } = makeSnapshot(true);
+    // 1. W-15: mainAsset 含 manual note 参数，启用 params 时 exifLine 应包含手填参数
+    const resolved = resolvePageBlocks(homePage, snapshot, { locale: 'zh-CN', sha256Hex });
+    const homeView = createBlockPageView(snapshot, resolved);
+    const homeItems = projectBlockRenderItems(resolved.blocks[0]!, homeView, mainBlock.resource);
+    expect(homeItems[0]?.exifLine).toBe('FUJIFILM X-T5 · 手调反转片');
+
+    // 2. W-45: 详情页上 current-work 同时绑定 cover 与 members 时不重复输出封面，且省略指向本详情页的 item.href
+    const detailBundle = makeBlockBundle({
+      id: 'detail-combo',
+      inputs: [
+        {
+          name: 'current',
+          type: 'context',
+          required: true,
+          role: 'content',
+          localizable: true,
+          expand: 'members',
+        },
+      ],
+      html: '<section class="detail">{{#items}}<figure><img src="{{item.image}}" alt="{{item.alt}}"></figure>{{/items}}</section>',
+      css: '.detail { display: grid; }',
+    });
+    const detailResource: BlockResourceView = {
+      ...detailBundle.resource,
+      pageKinds: [...detailBundle.resource.pageKinds, 'detail-preset'],
+    };
+    const detailPage: PageV2 = {
+      id: SERIES_ID,
+      kind: 'detail-preset',
+      parentId: null,
+      title: '山谷组照',
+      intro: {},
+      order: 0,
+      inNavigation: false,
+      withdrawn: false,
+      layout: {
+        mode: 'blocks',
+        chrome: { navigation: 'neutral', footer: 'neutral' },
+        blocks: [
+          {
+            source: 'design',
+            instanceId: '01JD8Q2W3X4Y5Z6A7B8C9D0099',
+            blockId: 'detail-combo',
+            blockVersion: '1.0.0',
+            variantId: 'default',
+            params: {},
+            bindings: {
+              current: { type: 'current-work', fields: ['cover', 'members'] },
+            },
+          },
+        ],
+      },
+    };
+    const detailSnapshot: BlockSourceSnapshot = {
+      ...snapshot,
+      pages: [homePage, detailPage],
+      resources: [...snapshot.resources, detailResource],
+    };
+    const detailResolved = resolvePageBlocks(detailPage, detailSnapshot, {
+      locale: 'zh-CN',
+      currentWorkId: SERIES_ID,
+      sha256Hex,
+    });
+    const detailView = createBlockPageView(detailSnapshot, detailResolved);
+    expect(detailView.kind).toBe('detail');
+    const detailItems = projectBlockRenderItems(
+      detailResolved.blocks[0]!,
+      detailView,
+      detailResource,
+    );
+    expect(detailItems).toHaveLength(1);
+    expect(detailItems[0]?.href).toBeUndefined();
   });
 });

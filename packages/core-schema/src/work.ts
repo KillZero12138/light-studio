@@ -13,6 +13,23 @@ export const CustomFieldSchema = z.object({
 });
 export type CustomField = z.infer<typeof CustomFieldSchema>;
 
+/** 自定义文字栏列表：同一作品内 `key` 去首尾空白且大小写折叠后必须唯一（Q-03 / W-57）。 */
+export const CustomFieldsSchema = z.array(CustomFieldSchema).superRefine((fields, ctx) => {
+  const seen = new Set<string>();
+  fields.forEach((field, index) => {
+    const normalized = field.key.trim().toLowerCase();
+    if (seen.has(normalized)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'duplicate customField key',
+        path: [index, 'key'],
+      });
+    } else {
+      seen.add(normalized);
+    }
+  });
+});
+
 const WorkBaseSchema = z.object({
   id: zId,
   kind: z.enum(['single', 'series']),
@@ -21,7 +38,7 @@ const WorkBaseSchema = z.object({
   /** 可选多语言标题映射（缺省或缺键回退 `title`，向后兼容 v1/v2，ADR-0117 / D-318）。 */
   titleLocalized: zLocalized(z.string()).optional(),
   text: zLocalized(z.string()),
-  customFields: z.array(CustomFieldSchema),
+  customFields: CustomFieldsSchema,
   createdAt: z.iso.datetime(),
   /**
    * 撤下：文件与地址保留、站点不出现（ADR-0041 / D-179，镜像 `Page.withdrawn`）。

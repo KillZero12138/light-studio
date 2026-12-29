@@ -15,7 +15,7 @@
 
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, readFile, readdir, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, realpath } from 'node:fs/promises';
 import { basename, join, relative, resolve, sep } from 'node:path';
 
 import {
@@ -32,7 +32,7 @@ import {
   type Work,
 } from '@psb/core-schema';
 
-import { errorMessage, renameWithRetry, writeTextAtomic } from './atomic.js';
+import { errorMessage, renameWithRetry, unlinkWithRetry, writeTextAtomic } from './atomic.js';
 import { canonicalJson } from './canonical.js';
 import { readFrontMatter, readFrontMatterBody, writeFrontMatter } from './frontmatter.js';
 import {
@@ -49,7 +49,12 @@ import {
 import { ID_PATTERN } from './project.js';
 import { isPathWithinRoot } from './project-blocks.js';
 import { resolveSafeOriginalPath } from './original-path.js';
-import { readProjectDocument, writeProject, writeProjectV2 } from './project-file.js';
+import {
+  readProjectDocument,
+  writeProject,
+  writeProjectV2,
+  type ProjectDocument,
+} from './project-file.js';
 import {
   isActiveTrashEntry,
   readTrashManifest,
@@ -181,6 +186,7 @@ export type PurgeContentOutcome =
       readonly kind: ContentTrashKind;
       readonly id: string;
       readonly removedFile: boolean;
+      readonly changedPaths: readonly string[];
     }
   | {
       readonly ok: false;
@@ -516,6 +522,7 @@ function allocateSafeAddress(
 
 function ensureEntityAddresses(params: {
   readonly locales: readonly string[];
+  readonly sourceLocale: string;
   readonly currentAddresses: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly entityId: string;
   readonly fallbackPrefix: 'work' | 'page';
@@ -535,6 +542,15 @@ function ensureEntityAddresses(params: {
   let changed = false;
 
   for (const locale of params.locales) {
+    const existingTable = params.currentAddresses[locale];
+    const hadKey =
+      existingTable !== undefined &&
+      Object.prototype.hasOwnProperty.call(existingTable, params.entityId);
+    // D-021：仅保留/修复该实体原本已有地址的语言，外加缺失时的源语言；
+    // 绝不把只发布在主语言的实体偷偷发布到未翻译的副语言。
+    if (!hadKey && locale !== params.sourceLocale) {
+      continue;
+    }
     const table = (nextAddresses[locale] ??= {});
     const takenByOthers = new Set<string>();
     for (const [otherId, addr] of Object.entries(table)) {
@@ -743,15 +759,16 @@ export async function restoreWorkFromTrash(
     return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
   }
   const front = readFrontMatter(markdownText);
+  const body = readFrontMatterBody(markdownText);
   const parsedWork = WorkSchema.safeParse(front);
-  if (!parsedWork.success || parsedWork.data.id !== workId) {
+  if (!parsedWork.success || parsedWork.data.id !== workId || !isRecord(front)) {
     return {
       ok: false,
       reason: 'unreadable',
       detail: 'trashed work frontmatter failed validation',
     };
   }
-  const work = parsedWork.data;
+  let work = parsedWork.data;
 
   // 引用完整性守卫（CHK-06）：作品引用的全部原片必须现存于 content/assets.json。
   const rawAssets = await readRawJsonArray(assetsIndexFilePath(root));
@@ -763,6 +780,17 @@ export async function restoreWorkFromTrash(
     if (isRecord(item) && typeof item['id'] === 'string') {
       liveAssetIds.add(item['id']);
     }
+  }
+  if (
+    work.kind === 'series' &&
+    work.coverAssetId !== null &&
+    !work.members.includes(work.coverAssetId)
+  ) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      detail: 'trashed series coverAssetId is not in members',
+    };
   }
   const requiredAssetIds =
     work.kind === 'single'
@@ -778,6 +806,52 @@ export async function restoreWorkFromTrash(
   const missingAssetIds = requiredAssetIds.filter((assetId) => !liveAssetIds.has(assetId));
   if (missingAssetIds.length > 0) {
     return { ok: false, reason: 'missing-asset', missingAssetIds };
+  }
+
+  let rewrittenMarkdown: string | null = null;
+  if (work.kind === 'series') {
+    const memberSet = new Set(work.members);
+    const keepKey = (assetId: string): boolean =>
+      memberSet.has(assetId) && liveAssetIds.has(assetId);
+    let notesPruned = false;
+    const prunedSceneNotes: Record<string, string> = {};
+    for (const [noteKey, noteVal] of Object.entries(work.sceneNotes)) {
+      if (keepKey(noteKey)) {
+        prunedSceneNotes[noteKey] = noteVal;
+      } else {
+        notesPruned = true;
+      }
+    }
+    let prunedSceneNotesLocalized: Record<string, Record<string, string | undefined>> | undefined;
+    if (work.sceneNotesLocalized !== undefined) {
+      prunedSceneNotesLocalized = {};
+      for (const [noteKey, noteMap] of Object.entries(work.sceneNotesLocalized)) {
+        if (keepKey(noteKey)) {
+          prunedSceneNotesLocalized[noteKey] = noteMap;
+        } else {
+          notesPruned = true;
+        }
+      }
+    }
+    if (notesPruned) {
+      const nextFront: Record<string, unknown> = {
+        ...front,
+        sceneNotes: prunedSceneNotes,
+        ...(prunedSceneNotesLocalized === undefined
+          ? {}
+          : { sceneNotesLocalized: prunedSceneNotesLocalized }),
+      };
+      const rechecked = WorkSchema.safeParse(nextFront);
+      if (!rechecked.success) {
+        return {
+          ok: false,
+          reason: 'unreadable',
+          detail: 'pruned work frontmatter failed validation',
+        };
+      }
+      work = rechecked.data;
+      rewrittenMarkdown = writeFrontMatter(nextFront, body);
+    }
   }
 
   // 单图作品唯一性守卫（含 withdrawn: true 现存作品）：防止恢复后同一原片出现两件单图作品。
@@ -819,6 +893,7 @@ export async function restoreWorkFromTrash(
   }
   const addressCheck = ensureEntityAddresses({
     locales: projectDoc.value.site.locales,
+    sourceLocale: projectDoc.value.site.sourceLocale,
     currentAddresses: projectDoc.value.addresses,
     entityId: workId,
     fallbackPrefix: 'work',
@@ -873,10 +948,22 @@ export async function restoreWorkFromTrash(
     if (!isStrictlyWithin(verified.projectReal, worksDirReal)) {
       return { ok: false, reason: 'path-escape', detail: 'content/works escapes project root' };
     }
-    await renameWithRetry(verified.trashFileAbs, targetAbs);
+    if (rewrittenMarkdown !== null) {
+      await writeTextAtomic(targetAbs, rewrittenMarkdown);
+    } else {
+      await renameWithRetry(verified.trashFileAbs, targetAbs);
+    }
   } catch (error) {
     return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
   }
+
+  const rollbackWorkFile = async (): Promise<void> => {
+    if (rewrittenMarkdown !== null) {
+      await unlinkWithRetry(targetAbs).catch(() => undefined);
+    } else {
+      await renameWithRetry(targetAbs, verified.trashFileAbs).catch(() => undefined);
+    }
+  };
 
   const changedPaths: string[] = [toPosix(relative(root, targetAbs))];
   const collectionsFile = collectionsFilePath(root);
@@ -886,7 +973,7 @@ export async function restoreWorkFromTrash(
       await writeTextAtomic(collectionsFile, canonicalJson(nextCollections));
       changedPaths.push(toPosix(relative(root, collectionsFile)));
     } catch (error) {
-      await renameWithRetry(targetAbs, verified.trashFileAbs).catch(() => undefined);
+      await rollbackWorkFile();
       return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
     }
   }
@@ -905,13 +992,13 @@ export async function restoreWorkFromTrash(
           () => undefined,
         );
       }
-      await renameWithRetry(targetAbs, verified.trashFileAbs).catch(() => undefined);
+      await rollbackWorkFile();
       return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
     }
   }
 
-  const nextManifest = manifest.map((item, idx) =>
-    idx === entryIndex
+  const nextManifest = manifest.map((item) =>
+    item.kind === 'work' && item.id === workId && isActiveTrashEntry(item)
       ? {
           ...item,
           restored: true,
@@ -934,8 +1021,12 @@ export async function restoreWorkFromTrash(
         () => undefined,
       );
     }
-    await renameWithRetry(targetAbs, verified.trashFileAbs).catch(() => undefined);
+    await rollbackWorkFile();
     return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+  }
+
+  if (rewrittenMarkdown !== null) {
+    await unlinkWithRetry(verified.trashFileReal).catch(() => undefined);
   }
 
   return {
@@ -1048,13 +1139,18 @@ export async function restoreCollectionFromTrash(
     parentPromotedToRoot = true;
   }
 
-  // 过滤已不存在的作品 ID，确保不引入悬空 workIds。
+  // 过滤已不存在的作品 ID 并去重，确保不引入悬空或重复 workIds。
   const liveWorkIds = new Set(
     (await listMarkdownFiles(worksDirPath(root))).map((file) => file.slice(0, -'.md'.length)),
   );
   const reattachedWorkIds: string[] = [];
   const skippedWorkIds: string[] = [];
+  const seenWorkIds = new Set<string>();
   for (const wid of parsedCollection.data.workIds) {
+    if (seenWorkIds.has(wid)) {
+      continue;
+    }
+    seenWorkIds.add(wid);
     if (liveWorkIds.has(wid)) {
       reattachedWorkIds.push(wid);
     } else {
@@ -1083,8 +1179,8 @@ export async function restoreCollectionFromTrash(
     return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
   }
 
-  const nextManifest = manifest.map((item, idx) =>
-    idx === entryIndex
+  const nextManifest = manifest.map((item) =>
+    item.kind === 'collection' && item.id === collectionId && isActiveTrashEntry(item)
       ? {
           ...item,
           restored: true,
@@ -1102,7 +1198,7 @@ export async function restoreCollectionFromTrash(
   }
 
   // 快照文件在恢复与清单更新均落盘后再移除单文件，不影响已成功恢复。
-  await unlink(verified.trashFileReal).catch(() => undefined);
+  await unlinkWithRetry(verified.trashFileReal).catch(() => undefined);
 
   return {
     ok: true,
@@ -1263,6 +1359,7 @@ export async function restorePageFromTrash(
         }
       : ensureEntityAddresses({
           locales: projectDoc.value.site.locales,
+          sourceLocale: projectDoc.value.site.sourceLocale,
           currentAddresses: projectDoc.value.addresses,
           entityId: pageId,
           fallbackPrefix: 'page',
@@ -1295,7 +1392,7 @@ export async function restorePageFromTrash(
 
   const rollbackPageFile = async (): Promise<void> => {
     if (rewrittenMarkdown !== null) {
-      await unlink(targetAbs).catch(() => undefined);
+      await unlinkWithRetry(targetAbs).catch(() => undefined);
     } else {
       await renameWithRetry(targetAbs, verified.trashFileAbs).catch(() => undefined);
     }
@@ -1317,8 +1414,8 @@ export async function restorePageFromTrash(
     }
   }
 
-  const nextManifest = manifest.map((item, idx) =>
-    idx === entryIndex
+  const nextManifest = manifest.map((item) =>
+    item.kind === 'page' && item.id === pageId && isActiveTrashEntry(item)
       ? {
           ...item,
           restored: true,
@@ -1342,7 +1439,7 @@ export async function restorePageFromTrash(
 
   // 升顶重写分支：在目标页与清单均落盘后移除原回收区单文件。
   if (rewrittenMarkdown !== null) {
-    await unlink(verified.trashFileReal).catch(() => undefined);
+    await unlinkWithRetry(verified.trashFileReal).catch(() => undefined);
   }
 
   return {
@@ -1418,16 +1515,17 @@ export async function purgeTrashedContent(
     }
   }
 
+  let targetReal: string | null = null;
   if (fileExists) {
     try {
       const trashRootReal = await realpath(trashRoot);
       const trashContentDirReal = await realpath(trashContentDir);
-      const targetReal = await realpath(targetFile);
+      const resolvedTarget = await realpath(targetFile);
       if (
         !isStrictlyWithin(projectReal, trashRootReal) ||
         !isStrictlyWithin(trashRootReal, trashContentDirReal) ||
-        !isStrictlyWithin(trashContentDirReal, targetReal) ||
-        basename(targetReal) !== fileName
+        !isStrictlyWithin(trashContentDirReal, resolvedTarget) ||
+        basename(resolvedTarget) !== fileName
       ) {
         return {
           ok: false,
@@ -1435,9 +1533,92 @@ export async function purgeTrashedContent(
           detail: 'purge target escapes .trash/content/<dir>/<file>',
         };
       }
-      await unlink(targetReal);
+      targetReal = resolvedTarget;
+    } catch (error) {
+      return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+    }
+  }
+
+  // W-10：彻底清理 work/page 时，若盘上无同 ID 活动实体，从 project.addresses 跨全部语言摘除该 ID，
+  // 释放其旧 slug 避免被 CHK-03 永久占用。所有读检在动盘前完成。
+  let projectDoc: ProjectDocument | null = null;
+  let prunedAddresses: Record<string, Record<string, string>> | null = null;
+  if (kind === 'work' || kind === 'page') {
+    const liveFile = join(kind === 'work' ? worksDirPath(root) : pagesDirPath(root), `${id}.md`);
+    let hasLiveEntity = false;
+    try {
+      await lstat(liveFile);
+      hasLiveEntity = true;
+    } catch (error) {
+      if (!isAbsentError(error)) {
+        return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+      }
+    }
+    if (!hasLiveEntity) {
+      let readResult;
+      try {
+        readResult = await readProjectDocument(root);
+      } catch (error) {
+        return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+      }
+      if (!readResult.ok) {
+        return {
+          ok: false,
+          reason: 'unreadable',
+          detail: 'project.json schemaVersion unsupported',
+        };
+      }
+      projectDoc = readResult.value;
+      const nextAddresses: Record<string, Record<string, string>> = {};
+      let pruned = false;
+      for (const [locale, table] of Object.entries(projectDoc.value.addresses)) {
+        if (Object.prototype.hasOwnProperty.call(table, id)) {
+          const rest: Record<string, string> = {};
+          for (const [entityId, slug] of Object.entries(table)) {
+            if (entityId !== id) {
+              rest[entityId] = slug;
+            }
+          }
+          nextAddresses[locale] = rest;
+          pruned = true;
+        } else {
+          nextAddresses[locale] = { ...table };
+        }
+      }
+      if (pruned) {
+        prunedAddresses = nextAddresses;
+      }
+    }
+  }
+
+  let backupContent: string | null = null;
+  if (targetReal !== null) {
+    try {
+      backupContent = await readFile(targetReal, 'utf8');
+      await unlinkWithRetry(targetReal);
       removedFile = true;
     } catch (error) {
+      return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
+    }
+  }
+
+  const restoreDeletedTrashFile = async (): Promise<void> => {
+    if (removedFile && targetReal !== null && backupContent !== null) {
+      await writeTextAtomic(targetReal, backupContent).catch(() => undefined);
+    }
+  };
+
+  const changedPaths: string[] = [];
+  if (projectDoc !== null && prunedAddresses !== null) {
+    try {
+      if (projectDoc.kind === 'v2') {
+        await writeProjectV2(root, { ...projectDoc.value, addresses: prunedAddresses });
+      } else {
+        await writeProject(root, { ...projectDoc.value, addresses: prunedAddresses });
+      }
+      changedPaths.push(PROJECT_FILE_NAME);
+    } catch (error) {
+      await restoreDeletedTrashFile();
       return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
     }
   }
@@ -1449,8 +1630,16 @@ export async function purgeTrashedContent(
   try {
     await writeTextAtomic(trashManifestPath(root), canonicalJson(nextManifest));
   } catch (error) {
+    if (projectDoc !== null && prunedAddresses !== null) {
+      if (projectDoc.kind === 'v2') {
+        await writeProjectV2(root, projectDoc.value).catch(() => undefined);
+      } else {
+        await writeProject(root, projectDoc.value).catch(() => undefined);
+      }
+    }
+    await restoreDeletedTrashFile();
     return { ok: false, reason: 'unreadable', detail: errorMessage(error) };
   }
 
-  return { ok: true, kind, id, removedFile };
+  return { ok: true, kind, id, removedFile, changedPaths };
 }

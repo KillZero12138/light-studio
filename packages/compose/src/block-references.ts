@@ -54,6 +54,15 @@ export function collectBlockReferences(pages: readonly PageV2[]): BlockEntityRef
       };
       if (instance.source === 'design' || instance.source === 'project') {
         for (const [name, value] of Object.entries(instance.bindings)) binding(name, value);
+        if (instance.blockLink !== undefined) {
+          const target = instance.blockLink;
+          if (target.type === 'work') add('blockLink', 'work', target.workId);
+          else if (target.type === 'page') add('blockLink', 'page', target.pageId);
+          else if (target.type === 'block-anchor') {
+            add('blockLink', 'page', target.pageId);
+            add('blockLink', 'instance', target.instanceId, target.pageId);
+          }
+        }
       } else if (instance.blockId === 'system.legacy-module') {
         const parsed = ModuleSchema.safeParse(instance.legacyPayload);
         if (!parsed.success) continue;

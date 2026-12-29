@@ -77,4 +77,23 @@ describe('writeFrontMatter', () => {
     expect(readFrontMatter(text)).toBeNull();
     expect(readFrontMatter('---\na: 1\n---')).toEqual({ a: 1 });
   });
+
+  it('W-40：末尾含 2+ 个换行的 |+ YAML 块标量与正文前导空白行往返完全一致', () => {
+    const twoNewlines = { id: '01JD8Q2W3X4Y5Z6A7B8C9D0E2G', text: { 'zh-CN': 'hello\n\n' } };
+    const written1 = writeFrontMatter(twoNewlines, '正文\n');
+    expect(readFrontMatter(written1)).toEqual(twoNewlines);
+    const written2 = writeFrontMatter(readFrontMatter(written1), readFrontMatterBody(written1));
+    expect(written2).toBe(written1);
+
+    const threeNewlines = { id: '01JD8Q2W3X4Y5Z6A7B8C9D0E2G', text: { 'zh-CN': 'hello\n\n\n' } };
+    expect(readFrontMatter(writeFrontMatter(threeNewlines, ''))).toEqual(threeNewlines);
+
+    const onlyNewlines = { id: '01JD8Q2W3X4Y5Z6A7B8C9D0E2G', text: { 'zh-CN': '\n\n' } };
+    expect(readFrontMatter(writeFrontMatter(onlyNewlines, ''))).toEqual(onlyNewlines);
+
+    // 正文前导空白行（单换行后跟纯空白行）不被 frontmatter 分隔符吞掉
+    expect(readFrontMatterBody('---\na: 1\n---\n   \n正文\n')).toBe('   \n正文\n');
+    const wsWritten = writeFrontMatter({ a: 1 }, '   \n正文\n');
+    expect(readFrontMatterBody(wsWritten)).toBe('   \n正文\n');
+  });
 });

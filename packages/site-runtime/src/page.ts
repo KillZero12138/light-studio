@@ -10,7 +10,7 @@ import type {
   Module,
   RenderedPage,
 } from '@psb/core-schema';
-import { pageArtifactPath } from '@psb/core-schema';
+import { isDefaultFocalPoint, normalizeFocalPoint, pageArtifactPath } from '@psb/core-schema';
 import type { TemplateBundle } from '@psb/templates';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ReactElement, ReactNode } from 'react';
@@ -22,7 +22,7 @@ import type { Result } from './result.js';
 import type { RenderContext } from './render-context.js';
 import { runRendererScript } from './sandbox.js';
 import { fillSlots } from './slots.js';
-import { buildSrcset } from './srcset.js';
+import { buildSrcset, splitResponsiveFiles } from './srcset.js';
 
 /**
  * 页面渲染（packages.md §5.9；D-072 的 React 例外）。
@@ -155,10 +155,12 @@ function footerSlot(input: DocumentInput): ReactElement {
  */
 function detailMetaSlot(input: DocumentInput): ReactElement {
   const fields = input.page.work?.customFields ?? [];
+  const workText = localized(input.page.work?.text, input.ctx).trim();
   return create(
     'div',
     { 'data-slot': 'detail.meta' },
     create('h1', { className: 'tpl-title' }, input.page.title),
+    workText === '' ? null : create('p', { className: 'tpl-lede' }, workText),
     fields.map((field) =>
       create('p', { key: field.key, className: 'tpl-caption' }, `${field.label}: ${field.value}`),
     ),
@@ -166,6 +168,12 @@ function detailMetaSlot(input: DocumentInput): ReactElement {
 }
 
 function imageMarkup(image: ComposedImage, src: string, srcset: string): string {
+  const styleDecls = ['display:block', 'width:100%', 'height:auto'];
+  if (image.focalPoint !== undefined && !isDefaultFocalPoint(image.focalPoint)) {
+    const fp = normalizeFocalPoint(image.focalPoint);
+    const pct = (axis: number): string => `${String(Number((axis * 100).toFixed(2)))}%`;
+    styleDecls.push(`object-position:${pct(fp.x)} ${pct(fp.y)}`);
+  }
   const attributes = [
     `src="${escapeHtml(src)}"`,
     `alt="${escapeHtml(image.alt)}"`,
@@ -173,7 +181,7 @@ function imageMarkup(image: ComposedImage, src: string, srcset: string): string 
     `height="${String(image.height)}"`,
     'loading="lazy"',
     'decoding="async"',
-    'style="display:block;width:100%;height:auto"',
+    `style="${styleDecls.join(';')}"`,
     srcset,
   ];
   return `<img ${attributes.filter((attribute) => attribute !== '').join(' ')}>`;
@@ -199,7 +207,8 @@ function mediaFrame(
     ...file,
     path: internalHref(page.path, file.path, ctx),
   }));
-  const primary = [...files].sort((left, right) => left.w - right.w)[0];
+  const { avifFiles, fallbackFiles } = splitResponsiveFiles(files);
+  const primary = fallbackFiles[0];
   if (primary === undefined) {
     return create('div', {
       className,
@@ -208,10 +217,15 @@ function mediaFrame(
       role: 'img',
     });
   }
-  const srcset = buildSrcset({ files, sizes: IMAGE_SIZES });
+  const fallbackSrcset = buildSrcset({ files: fallbackFiles, sizes: IMAGE_SIZES });
+  const imgHtml = imageMarkup(image, primary.path, fallbackSrcset);
+  const html =
+    avifFiles.length > 0 && fallbackFiles !== avifFiles
+      ? `<picture><source type="image/avif" ${buildSrcset({ files: avifFiles, sizes: IMAGE_SIZES })}>${imgHtml}</picture>`
+      : imgHtml;
   return create('div', {
     className,
-    dangerouslySetInnerHTML: { __html: imageMarkup(image, primary.path, srcset) },
+    dangerouslySetInnerHTML: { __html: html },
   });
 }
 
@@ -318,13 +332,16 @@ function detailGallerySlot(input: DocumentInput): ReactElement | null {
     page.work === null ? works : works.filter((work) => work.work.id === page.work?.id);
   const source = scoped.length > 0 ? scoped : works;
   const figures = source.flatMap((work) =>
-    work.images.map((image, index) =>
-      create(
+    work.images.map((image, index) => {
+      const note =
+        work.work.kind === 'series' ? (work.work.sceneNotes[image.assetId] ?? '').trim() : '';
+      return create(
         'figure',
         { key: `${work.work.id}-${image.assetId}-${String(index)}`, className: 'tpl-item' },
         mediaFrame(image, FRAME_CLASSES, input),
-      ),
-    ),
+        note === '' ? null : create('figcaption', { className: CAPTION_CLASSES }, note),
+      );
+    }),
   );
   if (figures.length === 0) {
     return null;

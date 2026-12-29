@@ -269,6 +269,39 @@ describe('Stage 4 templates v4 契约与渲染能力（ADR-0096）', () => {
     ).toBe('Tokyo · Leica M11 · f/2 · ISO 400');
 
     expect(assembleItemExifLine(null, '')).toBe('');
+
+    // W-15: 手填/编辑后的 Asset.params 优先参与渲染，并过滤 GPS 红线键
+    expect(
+      assembleItemExifLine(null, 'Kyoto', [
+        { key: 'camera', label: '相机', value: 'Leica M6', source: 'manual' },
+        { key: 'iso', label: 'ISO', value: '400', source: 'manual' },
+        { key: 'film', label: '胶片', value: 'Portra 400', source: 'manual' },
+        { key: 'gps', label: 'GPS', value: '35.01, 135.76', source: 'manual' },
+      ]),
+    ).toBe('Kyoto · Leica M6 · ISO 400 · Portra 400');
+
+    // 同键 manual 覆写 exif，且从 params 删除的旧 exif 行不再回流
+    expect(
+      assembleItemExifLine(
+        {
+          capturedAt: null,
+          camera: 'Old Camera',
+          lens: 'Removed Lens',
+          focalLength: null,
+          aperture: 'f/2',
+          shutter: null,
+          iso: 100,
+          location: null,
+          readOk: true,
+        },
+        '',
+        [
+          { key: 'camera', label: '相机', value: 'Old Camera', source: 'exif' },
+          { key: 'camera', label: '相机', value: 'Edited Camera', source: 'manual' },
+          { key: 'aperture', label: '光圈', value: 'f/1.4', source: 'manual' },
+        ],
+      ),
+    ).toBe('Edited Camera · f/1.4');
   });
 
   it('裁剪轻富文本白名单：保留合法排版与安全链接，拦截脚本/危险协议/属性注入', () => {

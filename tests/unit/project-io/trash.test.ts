@@ -226,7 +226,7 @@ describe('moveWorkToTrash（ADR-0037 §2.3 ④ / ADR-0038）', () => {
     expect(outcome.record.landing).toEqual({ kind: 'origin', targetId: SERIES_ID });
   });
 
-  it('不存在的 id → not-found；manifest 损坏 → 拒绝并抛出（不清空取回依据）', async () => {
+  it('不存在的 id → not-found；manifest 损坏 → 返回 unreadable（不抛未捕获异常、不动原文件，W-56）', async () => {
     const root = await makeRoot('work-miss');
     const missing = await moveWorkToTrash(root, { id: ULID, deletedAt: DELETED_AT });
     expect(missing.ok).toBe(false);
@@ -235,15 +235,62 @@ describe('moveWorkToTrash（ADR-0037 §2.3 ④ / ADR-0038）', () => {
     }
 
     await seedWork(root, singleWorkFront(ULID));
-    // 既有 manifest 损坏：没有记录的回收区等于丢了的取回依据，写路径拒绝继续。
+    await seedCollections(root, [
+      { id: COLLECTION_ID, parentId: null, name: '精选', order: 0, workIds: [] },
+    ]);
+    await seedPage(root, pageFront(ULID_ALT));
+    // 既有 manifest 损坏：统一返回 TrashOutcome unreadable，而不是抛未捕获异常。
     await mkdir(join(root, '.trash'), { recursive: true });
     await writeFile(join(root, '.trash', 'manifest.json'), '{broken', 'utf8');
-    await expect(moveWorkToTrash(root, { id: ULID, deletedAt: DELETED_AT })).rejects.toThrow(
-      /corrupt/u,
-    );
+
+    const corruptWork = await moveWorkToTrash(root, { id: ULID, deletedAt: DELETED_AT });
+    expect(corruptWork.ok).toBe(false);
+    if (!corruptWork.ok) {
+      expect(corruptWork.reason).toBe('unreadable');
+      expect(corruptWork.detail).toMatch(/corrupt/u);
+    }
+    const corruptCol = await moveCollectionToTrash(root, {
+      id: COLLECTION_ID,
+      deletedAt: DELETED_AT,
+    });
+    expect(corruptCol.ok).toBe(false);
+    if (!corruptCol.ok) {
+      expect(corruptCol.reason).toBe('unreadable');
+    }
+    const corruptPage = await movePageToTrash(root, { id: ULID_ALT, deletedAt: DELETED_AT });
+    expect(corruptPage.ok).toBe(false);
+    if (!corruptPage.ok) {
+      expect(corruptPage.reason).toBe('unreadable');
+    }
     // 损坏 manifest 在任何移文件动作前就被拦截拒绝：原位文件完好、回收区无脏文件。
     expect(existsSync(join(root, '.trash', 'content', 'works', `${ULID}.md`))).toBe(false);
     expect(existsSync(join(root, 'content', 'works', `${ULID}.md`))).toBe(true);
+  });
+
+  it('W-56：落点查找 findSeriesOwningAsset 跳过 withdrawn=true 的组照', async () => {
+    const root = await makeRoot('work-withdrawn-series-landing');
+    await seedWork(root, singleWorkFront(ULID));
+    await seedCollections(root, [
+      { id: COLLECTION_ID, parentId: null, name: '精选', order: 0, workIds: [ULID] },
+    ]);
+    await seedWork(root, {
+      id: SERIES_ID,
+      kind: 'series',
+      title: '已撤下组照',
+      text: {},
+      customFields: [],
+      createdAt: '2026-10-20T00:00:00.000Z',
+      members: [ASSET_ID],
+      coverAssetId: null,
+      sceneNotes: {},
+      withdrawn: true,
+    });
+
+    const outcome = await moveWorkToTrash(root, { id: ULID, deletedAt: DELETED_AT });
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.record.landing).toEqual({ kind: 'origin', targetId: COLLECTION_ID });
+    }
   });
 });
 
@@ -488,6 +535,52 @@ describe('ensureTrashGitignoreLine（ADR-0038 §2.2 幂等补行）', () => {
         '---',
         '',
       ].join('\n'),
+      'utf8',
+    );
+    const outcome = await moveWorkToTrash(root, { id: ULID, deletedAt: DELETED_AT });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.reason).toBe('referenced-by-page');
+      expect(outcome.references?.pageIds).toEqual([ULID_ALT]);
+    }
+  });
+
+  it('W-08：v2 页面通过 blockLink 直接引用作品时，moveWorkToTrash 必须拦截删除', async () => {
+    const root = await makeRoot('v2-blocklink-guard');
+    await seedWork(root, singleWorkFront(ULID));
+    const pagePath = join(root, 'content', 'pages', `${ULID_ALT}.md`);
+    await mkdir(join(root, 'content', 'pages'), { recursive: true });
+    await writeFile(
+      pagePath,
+      writeFrontMatter(
+        {
+          id: ULID_ALT,
+          kind: 'custom',
+          parentId: null,
+          title: '整块链接页',
+          intro: {},
+          inNavigation: false,
+          order: 0,
+          withdrawn: false,
+          layout: {
+            mode: 'blocks',
+            chrome: { navigation: 'neutral', footer: 'neutral' },
+            blocks: [
+              {
+                source: 'design',
+                instanceId: '01J9Z6Q8V3XK2M4N5P7R9T1W9A',
+                blockId: 'hero-banner',
+                blockVersion: '1.0.0',
+                variantId: 'default',
+                params: {},
+                bindings: {},
+                blockLink: { type: 'work', workId: ULID },
+              },
+            ],
+          },
+        },
+        '',
+      ),
       'utf8',
     );
     const outcome = await moveWorkToTrash(root, { id: ULID, deletedAt: DELETED_AT });

@@ -72,7 +72,7 @@ export function createBlockPageView(
   const localized = (value: Readonly<Record<string, string | undefined>>): string =>
     resolveLocalizedValue(value, locale, project.site.sourceLocale);
   const address = project.addresses[locale]?.[pageId];
-  if (address === undefined) throw new Error('Unpublished block page');
+  if (address === undefined || address === '') throw new Error('Unpublished block page');
   const withdrawn = page?.withdrawn ?? work?.withdrawn ?? false;
   const detailPreset = snapshot.pages.find((candidate) => candidate.kind === 'detail-preset');
   const layoutBlocks = page?.layout.blocks ?? detailPreset?.layout.blocks ?? [];
@@ -117,7 +117,8 @@ export function createBlockPageView(
           target.withdrawn ||
           target.kind === 'detail-preset' ||
           snapshot.exclude?.pageIds.includes(item.pageId) ||
-          targetAddress === undefined
+          targetAddress === undefined ||
+          targetAddress === ''
           ? []
           : [
               {
@@ -149,7 +150,9 @@ export function createBlockPageView(
       ? []
       : project.site.locales.flatMap((language) => {
           const alternate = project.addresses[language]?.[pageId];
-          return alternate === undefined ? [] : [{ locale: language, address: alternate }];
+          return alternate === undefined || alternate === ''
+            ? []
+            : [{ locale: language, address: alternate }];
         }),
     resolved,
     detailFields: !withdrawn && project.settings.params.enabled ? (work?.customFields ?? []) : [],

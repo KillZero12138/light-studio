@@ -44,6 +44,57 @@ describe('诊断构造与查表', () => {
     expect(adopted.target).toEqual(addressTarget);
   });
 
+  it('W-16：adoptDiagnostic 与 assembleReport 兼容 compose 发出的 block.* instanceId 参数，且继续严拒其余未声明参数', () => {
+    const composeBlockDiags: DiagnosticLike[] = [
+      {
+        code: 'block.binding_missing',
+        params: {
+          blockId: 'wall',
+          instanceId: 'I1',
+          inputName: 'content',
+          entityId: 'W1',
+          kind: 'work',
+        },
+        target: { kind: 'page', id: 'P1' },
+      },
+      {
+        code: 'block.incompatible',
+        params: { blockId: 'wall', instanceId: 'I2', reason: 'page-kind' },
+        target: { kind: 'page', id: 'P1' },
+      },
+      {
+        code: 'block.params_invalid',
+        params: { blockId: 'wall', instanceId: 'I3', field: 'zoom', reason: 'schema' },
+        target: { kind: 'page', id: 'P1' },
+      },
+    ];
+    const report = assembleReport({ level: 'publish', diagnostics: composeBlockDiags });
+    expect(report.diagnostics).toHaveLength(3);
+    expect(report.blocking).toHaveLength(3);
+    expect(report.diagnostics[0]?.params).toEqual({
+      blockId: 'wall',
+      inputName: 'content',
+      entityId: 'W1',
+      kind: 'work',
+    });
+
+    // 非法多余字段（即便混在 block.* 里）与非 block.* 的 instanceId 依然被拒绝
+    expect(() =>
+      adoptDiagnostic({
+        code: 'block.incompatible',
+        params: { blockId: 'wall', instanceId: 'I1', reason: 'page-kind', extra: true },
+        target: { kind: 'page', id: 'P1' },
+      }),
+    ).toThrow(/params keys/u);
+    expect(() =>
+      adoptDiagnostic({
+        code: 'address.too_long',
+        params: { slug: 'x', length: 61, max: 60, instanceId: 'I1' },
+        target: addressTarget,
+      }),
+    ).toThrow(/params keys/u);
+  });
+
   it('createDiagnostic 拒绝未知 code、参数键不符与非法的 target 种类', () => {
     expect(() =>
       createDiagnostic({ code: 'nope.nope', params: {}, target: addressTarget }),

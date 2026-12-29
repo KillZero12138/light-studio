@@ -522,11 +522,31 @@ export function resolvePageBlocks(
       : { defaultLightbox: snapshot.project.settings.defaultLightbox }),
     ...(snapshot.project.site.theme === undefined ? {} : { theme: snapshot.project.site.theme }),
   });
-  dependencies.add(
-    'project',
-    `project/addresses/${options.locale}/${page.id}`,
-    snapshot.project.addresses[options.locale]?.[page.id] ?? null,
-  );
+  const addressLocales = page.withdrawn
+    ? [options.locale]
+    : [...new Set([options.locale, ...snapshot.project.site.locales])].sort();
+  for (const addressLocale of addressLocales) {
+    dependencies.add(
+      'project',
+      `project/addresses/${addressLocale}/${page.id}`,
+      snapshot.project.addresses[addressLocale]?.[page.id] ?? null,
+    );
+  }
+  const detailWorkId =
+    options.currentWorkId ??
+    (page.kind === 'detail-preset' && snapshot.works.some((candidate) => candidate.id === page.id)
+      ? page.id
+      : undefined);
+  if (detailWorkId !== undefined) {
+    const detailWork = snapshot.works.find((candidate) => candidate.id === detailWorkId);
+    if (detailWork !== undefined) {
+      const paramsEnabled = snapshot.project.settings.params.enabled;
+      dependencies.add('content', `content/works/${detailWork.id}/detail-fields`, {
+        paramsEnabled,
+        customFields: !detailWork.withdrawn && paramsEnabled ? detailWork.customFields : [],
+      });
+    }
+  }
   dependencies.add(
     'project',
     'project/navigation',
@@ -539,7 +559,8 @@ export function resolvePageBlocks(
           target.withdrawn ||
           target.kind === 'detail-preset' ||
           snapshot.exclude?.pageIds.includes(item.pageId) ||
-          address === undefined
+          address === undefined ||
+          address === ''
         )
           return [];
         return [
@@ -583,7 +604,7 @@ export function resolvePageBlocks(
       : page.layout.blocks.map((instance) => resolveInstance(page, instance, snapshot, options));
   const instances = new Set<string>();
   for (const block of blocks) {
-    if (instances.has(block.instanceId))
+    if (instances.has(block.instanceId)) {
       diagnostics.push(
         diagnostic(
           'block.incompatible',
@@ -591,6 +612,9 @@ export function resolvePageBlocks(
           { blockId: block.blockId, instanceId: block.instanceId, reason: 'duplicate-instance' },
         ),
       );
+      diagnostics.push(...block.diagnostics);
+      continue;
+    }
     instances.add(block.instanceId);
     dependencies.merge(block.dependencies);
     diagnostics.push(...block.diagnostics);

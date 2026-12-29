@@ -358,19 +358,50 @@ function resolveCatalogCount(target: CatalogEntry['target'], ctx: ComposeContext
   if (module === undefined || module.source.mode !== 'follow') {
     return null;
   }
-  const collection = ctx.index.collections.get(module.source.collectionId);
+  const rootCollection = ctx.index.collections.get(module.source.collectionId);
   if (
-    collection === undefined ||
+    rootCollection === undefined ||
     // 撤下的合集不可数（站点不出现，ADR-0041 / D-179），按「算不出」处理。
-    ctx.index.withdrawnCollections.has(collection.id)
+    ctx.index.withdrawnCollections.has(rootCollection.id)
   ) {
     return null;
   }
-  // 计数也按排除与撤下后的集合算（ADR-0031 / D-162、ADR-0041 / D-179）：
-  // 目录上的数字不能把被排除或撤下的作品算进去。
-  return collection.workIds.filter(
-    (workId) => !ctx.index.excludedWorks.has(workId) && !ctx.index.withdrawnWorks.has(workId),
-  ).length;
+  // 计数也按排除、撤下与存在性后的集合去重算（ADR-0031 / D-162、ADR-0041 / D-179），
+  // 并在 includeDescendants === true 时递归统计后代合集。
+  const includeDescendants = module.source.includeDescendants;
+  const visitedCollections = new Set<string>();
+  const countedWorks = new Set<string>();
+  const walk = (collectionId: string): void => {
+    if (visitedCollections.has(collectionId)) {
+      return;
+    }
+    visitedCollections.add(collectionId);
+    const collection = ctx.index.collections.get(collectionId);
+    if (collection === undefined) {
+      return;
+    }
+    if (!ctx.index.withdrawnCollections.has(collection.id)) {
+      for (const workId of collection.workIds) {
+        if (
+          ctx.index.works.has(workId) &&
+          !ctx.index.excludedWorks.has(workId) &&
+          !ctx.index.withdrawnWorks.has(workId)
+        ) {
+          countedWorks.add(workId);
+        }
+      }
+    }
+    if (!includeDescendants) {
+      return;
+    }
+    for (const child of ctx.index.collections.values()) {
+      if (child.parentId === collectionId) {
+        walk(child.id);
+      }
+    }
+  };
+  walk(rootCollection.id);
+  return countedWorks.size;
 }
 
 function composeModuleData(
@@ -622,8 +653,11 @@ function resolveDeletedWorkTarget(
     }
   }
   for (const collectionId of deleted.collectionIds) {
-    if (!ctx.index.collections.has(collectionId)) {
-      // 合集自身也已删除或不存在：呈现页无从谈起，试下一候选。
+    if (
+      !ctx.index.collections.has(collectionId) ||
+      ctx.index.withdrawnCollections.has(collectionId)
+    ) {
+      // 合集自身也已删除、不存在或已撤下：呈现页无从谈起，试下一候选。
       continue;
     }
     for (const page of ctx.index.pages.values()) {
@@ -924,8 +958,13 @@ function buildComposedSite(input: ComposeInput): Result<ComposedSite> {
       }
     }
 
-    // 本次新移走的地址：同 id、address 变了，且旧地址没被当前产物占用。
+    const aliasCountById = new Map<string, number>();
+
+    // 本次新移走的地址：同 id、address 变了，且旧地址没被当前产物占用、现行实体未撤下。
     for (const draft of [...pageDrafts]) {
+      if (draft.composed.kind === 'withdrawn') {
+        continue;
+      }
       const previous = publishedById.get(draft.composed.id);
       if (previous === undefined || previous.address === draft.composed.address) {
         continue;
@@ -953,10 +992,11 @@ function buildComposedSite(input: ComposeInput): Result<ComposedSite> {
       );
       pageDrafts.push({ composed: alias, workIds: [], assetIds: [], hasFollow: false });
       occupied.add(previous.address);
+      aliasCountById.set(draft.composed.id, (aliasCountById.get(draft.composed.id) ?? 0) + 1);
     }
 
-    // D-034「保留最近 2 次发布」：结转上一版 manifest 里的 moved-alias，地址未被占用就原样带进。
-    // 被排除实体不结转：目标页/作品本轮不存在，别名只会指向空地址（D-162）。
+    // D-034「保留最近 2 次发布」：结转上一版 manifest 里的 moved-alias（每实体封顶 2 条），
+    // 目标指向当前现行产物（跳过已删除、已撤下或被排除的实体）。
     const excludedIds = new Set([...index.excludedPages, ...index.excludedWorks]);
     for (const artifact of previousPages) {
       if (
@@ -966,19 +1006,27 @@ function buildComposedSite(input: ComposeInput): Result<ComposedSite> {
       ) {
         continue;
       }
-      const target = publishedById.get(artifact.id);
-      if (target === undefined) {
+      if ((aliasCountById.get(artifact.id) ?? 0) >= 2) {
         continue;
       }
-      const current = pageDrafts.find((draft) => draft.composed.id === artifact.id);
+      const current = pageDrafts.find(
+        (draft) => draft.composed.id === artifact.id && draft.composed.kind !== 'moved-alias',
+      );
+      if (current === undefined || current.composed.kind === 'withdrawn') {
+        continue;
+      }
       const alias = movedAliasPage(
         {
           id: artifact.id,
           address: artifact.address,
           path: artifact.path,
-          title: artifact.title,
-          layout: current?.composed.layout ?? 'custom',
-          target: { address: target.address, path: target.path, title: target.title },
+          title: current.composed.title,
+          layout: current.composed.layout,
+          target: {
+            address: current.composed.address,
+            path: current.composed.path,
+            title: current.composed.title,
+          },
         },
         ctx,
         aliasInputs,
@@ -986,6 +1034,7 @@ function buildComposedSite(input: ComposeInput): Result<ComposedSite> {
       );
       pageDrafts.push({ composed: alias, workIds: [], assetIds: [], hasFollow: false });
       occupied.add(artifact.address);
+      aliasCountById.set(artifact.id, (aliasCountById.get(artifact.id) ?? 0) + 1);
     }
   }
 

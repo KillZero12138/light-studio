@@ -190,7 +190,9 @@ function contentItems(value: unknown): Array<{
       };
     });
   }
-  return ['members', 'cover'].flatMap((key) => contentItems(entry[key]));
+  const fromMembers = contentItems(entry['members']);
+  if (fromMembers.length > 0) return fromMembers;
+  return contentItems(entry['cover']);
 }
 
 function localBlockHref(page: BlockPageView, href: string): string {
@@ -209,6 +211,54 @@ function resolvedBlockHref(page: BlockPageView, href: string): string {
   if (isSafeExternalUrl(href))
     return resolveHref({ from: page.path, to: href, basePath: page.basePath });
   return localBlockHref(page, href);
+}
+
+function safeRelativizeBootHref(page: BlockPageView, rawHref: string): string {
+  if (rawHref === '') return rawHref;
+  if (isSafeExternalUrl(rawHref)) {
+    return resolveHref({ from: page.path, to: rawHref, basePath: page.basePath });
+  }
+  const root = page.basePath + '/';
+  const hash = rawHref.indexOf('#');
+  const path = hash === -1 ? rawHref : rawHref.slice(0, hash);
+  if (path.startsWith(root) && path.endsWith('/')) {
+    return localBlockHref(page, rawHref);
+  }
+  return rawHref;
+}
+
+function relativizeBootInputValue(page: BlockPageView, value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => relativizeBootInputValue(page, item));
+  }
+  const obj = record(value);
+  if (obj === undefined) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  const isImageLike = typeof obj['assetId'] === 'string' && Array.isArray(obj['files']);
+  for (const [key, entry] of Object.entries(obj)) {
+    if (isImageLike && key === 'files' && Array.isArray(entry)) {
+      out[key] = entry.map((file: unknown): unknown => {
+        const fileObj = record(file);
+        if (
+          fileObj === undefined ||
+          typeof fileObj['path'] !== 'string' ||
+          fileObj['path'] === ''
+        ) {
+          return file;
+        }
+        return { ...fileObj, path: blockHref(page, fileObj['path']) };
+      });
+    } else if (isImageLike && key === 'fullImage' && typeof entry === 'string' && entry !== '') {
+      out[key] = blockHref(page, entry);
+    } else if (key === 'href' && typeof entry === 'string' && entry !== '') {
+      out[key] = safeRelativizeBootHref(page, entry);
+    } else {
+      out[key] = relativizeBootInputValue(page, entry);
+    }
+  }
+  return out;
 }
 
 function diagnostic(page: BlockPageView, block: ResolvedBlock, reason: string): Diagnostic {
@@ -465,7 +515,14 @@ export function projectBlockRenderItems(
           ? {}
           : { locationNameOverride: item.image.locationNameOverride }),
       });
-      const exifLine = assembleItemExifLine(sanitizedExif, effectiveLocation);
+      const exifLine = assembleItemExifLine(sanitizedExif, effectiveLocation, item.image.params);
+      const resolvedItemHref =
+        item.href === undefined ? undefined : localBlockHref(page, item.href);
+      const isCurrentDetailSelfLink =
+        page.kind === 'detail' &&
+        resolvedItemHref !== undefined &&
+        resolvedItemHref === blockHref(page, page.path);
+      const itemHref = isCurrentDetailSelfLink ? undefined : resolvedItemHref;
       return {
         image: blockHref(page, primary.path),
         alt: item.image.alt,
@@ -475,7 +532,7 @@ export function projectBlockRenderItems(
         variants,
         ...(srcset === undefined ? {} : { srcset }),
         ...(hasSizes ? { sizes: BLOCK_IMAGE_SIZES } : {}),
-        ...(item.href === undefined ? {} : { href: localBlockHref(page, item.href) }),
+        ...(itemHref === undefined ? {} : { href: itemHref }),
         ...(item.image.text === undefined ? {} : { text: item.image.text }),
         ...(item.workText === undefined ? {} : { workText: item.workText }),
         ...(item.sceneNote === undefined ? {} : { sceneNote: item.sceneNote }),
@@ -1011,7 +1068,10 @@ export function renderBlockPage(input: {
           instanceId: block.instanceId,
           module: module.path,
           inputs: Object.fromEntries(
-            Object.entries(block.inputs).map(([name, input]) => [name, input.value]),
+            Object.entries(block.inputs).map(([name, input]) => [
+              name,
+              relativizeBootInputValue(page, input.value),
+            ]),
           ),
           params: block.params,
           motion: bundle.enhancement.motion,

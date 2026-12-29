@@ -770,8 +770,22 @@ interface SlugInspection {
   readonly invalidChar?: string;
 }
 
-/** 校验单段 slug；子页地址允许 `parent/child`，逐段校验。 */
-function inspectSlug(slug: string): SlugInspection {
+/** 校验单段或多段 slug；仅子页地址允许 `parent/child`，作品与根页禁止含 `/`（I-02）。 */
+function inspectSlug(slug: string, allowSlash: boolean): SlugInspection {
+  if (!allowSlash) {
+    for (const character of slug) {
+      if (!SLUG_CHARACTER.test(character)) {
+        return { invalidChar: character };
+      }
+    }
+    if (slug.length === 0) {
+      return { invalidChar: '' };
+    }
+    if (!SLUG_SEGMENT.test(slug)) {
+      return { invalidChar: '-' };
+    }
+    return {};
+  }
   const segments = slug.split('/');
   for (const segment of segments) {
     for (const character of segment) {
@@ -865,7 +879,9 @@ function checkAddressValidity(input: CheckInput): Diagnostic[] {
   const reserved = new Set(RESERVED_ADDRESSES.map((word) => word.toLowerCase()));
   for (const use of collectAddressUses(input, pagesById)) {
     const target: DiagnosticTarget = { kind: 'address', id: `${use.locale}:${use.slug}` };
-    const inspection = inspectSlug(use.slug);
+    const owner = use.pageId === null ? undefined : pagesById.get(use.pageId);
+    const allowSlash = owner !== undefined && owner.parentId !== null;
+    const inspection = inspectSlug(use.slug, allowSlash);
     if (inspection.invalidChar !== undefined) {
       diagnostics.push(
         emit(
@@ -881,11 +897,11 @@ function checkAddressValidity(input: CheckInput): Diagnostic[] {
       );
       continue;
     }
-    const owner = use.pageId === null ? undefined : pagesById.get(use.pageId);
     const lowerSlug = use.slug.toLowerCase();
-    if (reserved.has(lowerSlug) && !(owner?.kind === 'home' && lowerSlug === 'index')) {
+    const firstSegment = lowerSlug.split('/')[0] ?? lowerSlug;
+    if (reserved.has(firstSegment) && !(owner?.kind === 'home' && lowerSlug === 'index')) {
       diagnostics.push(
-        emit('address.reserved_word', { slug: use.slug, reserved: use.slug }, target),
+        emit('address.reserved_word', { slug: use.slug, reserved: firstSegment }, target),
       );
     }
     if (use.pageId !== null) {
@@ -1041,12 +1057,21 @@ function checkTitleLength(input: CheckInput): Diagnostic[] {
   return diagnostics;
 }
 
-/** CHK-05：同一个 assetId 被 2 个及以上单幅作品引用。 */
+/** CHK-05：同一个 assetId 被 2 个及以上单幅作品引用，以及保存级组照封面在成员内约束（I-06）。 */
 function checkSingleAssetConflict(input: CheckInput): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const worksByAsset = new Map<string, string[]>();
   for (const work of input.works) {
-    if (work.kind !== 'single') {
+    if (work.kind === 'series') {
+      if (work.coverAssetId !== null && !work.members.includes(work.coverAssetId)) {
+        diagnostics.push(
+          emit(
+            'work.cover_not_in_members',
+            { workId: work.id, coverAssetId: work.coverAssetId },
+            { kind: 'work', id: work.id },
+          ),
+        );
+      }
       continue;
     }
     const existing = worksByAsset.get(work.assetId);
@@ -1260,6 +1285,7 @@ function checkWorkIntegrity(input: CheckInput): Diagnostic[] {
       }
       continue;
     }
+    const uniqueMembers = new Set(work.members);
     const reported = new Set<string>();
     for (const memberId of work.members) {
       if (!assetIds.has(memberId) && !reported.has(memberId)) {
@@ -1280,7 +1306,7 @@ function checkWorkIntegrity(input: CheckInput): Diagnostic[] {
       ]),
     ].sort(compareText);
     for (const noteKey of noteKeys) {
-      if (!assetIds.has(noteKey) && !reported.has(noteKey)) {
+      if ((!assetIds.has(noteKey) || !uniqueMembers.has(noteKey)) && !reported.has(noteKey)) {
         reported.add(noteKey);
         diagnostics.push(
           emit(
@@ -1291,31 +1317,20 @@ function checkWorkIntegrity(input: CheckInput): Diagnostic[] {
         );
       }
     }
-    if (work.coverAssetId !== null) {
-      if (!work.members.includes(work.coverAssetId)) {
-        diagnostics.push(
-          emit(
-            'work.cover_not_in_members',
-            { workId: work.id, coverAssetId: work.coverAssetId },
-            { kind: 'work', id: work.id },
-          ),
-        );
-      } else if (!assetIds.has(work.coverAssetId) && !reported.has(work.coverAssetId)) {
-        reported.add(work.coverAssetId);
-        diagnostics.push(
-          emit(
-            'work.missing_asset',
-            { workId: work.id, assetId: work.coverAssetId, field: 'coverAssetId' },
-            { kind: 'work', id: work.id },
-          ),
-        );
-      }
+    if (work.coverAssetId !== null && !uniqueMembers.has(work.coverAssetId)) {
+      diagnostics.push(
+        emit(
+          'work.cover_not_in_members',
+          { workId: work.id, coverAssetId: work.coverAssetId },
+          { kind: 'work', id: work.id },
+        ),
+      );
     }
-    if (work.members.length === 1) {
+    if (uniqueMembers.size === 1) {
       diagnostics.push(
         emit(
           'work.series_single_member',
-          { workId: work.id, memberCount: work.members.length },
+          { workId: work.id, memberCount: uniqueMembers.size },
           { kind: 'work', id: work.id },
         ),
       );
@@ -1324,12 +1339,101 @@ function checkWorkIntegrity(input: CheckInput): Diagnostic[] {
   return diagnostics;
 }
 
-/** CHK-09：follow 目标、detail-preset 唯一性、导航指向与翻译、catalog 目标。 */
+/** CHK-09：follow 目标、合集父子环与悬空引用、作品引用缺失、detail-preset 唯一性、导航指向与翻译、catalog 目标。 */
 function checkPageRelations(input: CheckInput): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const pagesById = new Map(input.pages.map((page) => [page.id, page] as const));
-  const collectionIds = new Set(input.collections.map((collection) => collection.id));
+  const worksById = new Map(input.works.map((work) => [work.id, work] as const));
+  const collectionsById = new Map(
+    input.collections.map((collection) => [collection.id, collection] as const),
+  );
+  const collectionIds = new Set(collectionsById.keys());
 
+  // 1. 合集父子环（collection.cycle）、悬空 parentId（collection.has_children）与悬空 workIds（work.missing）
+  const sortedCollections = [...input.collections].sort((left, right) =>
+    compareText(left.id, right.id),
+  );
+  const reportedCycles = new Set<string>();
+  const orphanChildrenByParent = new Map<string, string[]>();
+  const reportedMissingCollectionWorks = new Set<string>();
+  for (const collection of sortedCollections) {
+    if (collection.parentId !== null) {
+      if (!collectionsById.has(collection.parentId)) {
+        const orphans = orphanChildrenByParent.get(collection.parentId);
+        if (orphans === undefined) {
+          orphanChildrenByParent.set(collection.parentId, [collection.id]);
+        } else {
+          orphans.push(collection.id);
+        }
+      } else {
+        const walkIndex = new Map<string, number>();
+        const path: string[] = [];
+        let cursor: string | null = collection.id;
+        while (cursor !== null) {
+          const hit = walkIndex.get(cursor);
+          if (hit !== undefined) {
+            const cycleNodes = path.slice(hit);
+            const canonicalIds = joinIds(cycleNodes);
+            if (!reportedCycles.has(canonicalIds)) {
+              reportedCycles.add(canonicalIds);
+              const canonicalId = uniqueSorted(cycleNodes)[0] ?? cursor;
+              diagnostics.push(
+                emit(
+                  'collection.cycle',
+                  {
+                    collectionId: canonicalId,
+                    count: cycleNodes.length,
+                    ids: canonicalIds,
+                  },
+                  { kind: 'collection', id: canonicalId },
+                ),
+              );
+            }
+            break;
+          }
+          const node = collectionsById.get(cursor);
+          if (node === undefined) {
+            break;
+          }
+          walkIndex.set(cursor, path.length);
+          path.push(cursor);
+          cursor = node.parentId;
+        }
+      }
+    }
+    for (const workId of collection.workIds ?? []) {
+      if (!worksById.has(workId) && !reportedMissingCollectionWorks.has(workId)) {
+        reportedMissingCollectionWorks.add(workId);
+        diagnostics.push(
+          emit(
+            'work.missing',
+            { workId, field: 'collection.workIds' },
+            { kind: 'work', id: workId },
+          ),
+        );
+      }
+    }
+  }
+  for (const missingParentId of [...orphanChildrenByParent.keys()].sort(compareText)) {
+    const childIds = orphanChildrenByParent.get(missingParentId);
+    if (childIds === undefined || childIds.length === 0) {
+      continue;
+    }
+    diagnostics.push(
+      emit(
+        'collection.has_children',
+        {
+          collectionId: missingParentId,
+          count: childIds.length,
+          ids: joinIds(childIds),
+        },
+        { kind: 'collection', id: missingParentId },
+      ),
+    );
+  }
+
+  // 2. 页面模块关系（catalog 目标、follow 合集、v1 fixed 作品引用）
+  const reportedMissingFixedWorks = new Set<string>();
   for (const page of input.pages) {
     for (let moduleIndex = 0; moduleIndex < page.modules.length; moduleIndex += 1) {
       const module = page.modules[moduleIndex];
@@ -1343,7 +1447,13 @@ function checkPageRelations(input: CheckInput): Diagnostic[] {
       if (module.type === 'catalog') {
         for (let entryIndex = 0; entryIndex < module.entries.length; entryIndex += 1) {
           const entry = module.entries[entryIndex];
-          if (entry === undefined || entry.target.kind !== 'missing') {
+          if (entry === undefined) {
+            continue;
+          }
+          const missingTarget =
+            entry.target.kind === 'missing' ||
+            (entry.target.kind === 'page' && !pagesById.has(entry.target.pageId));
+          if (!missingTarget) {
             continue;
           }
           diagnostics.push(
@@ -1368,6 +1478,19 @@ function checkPageRelations(input: CheckInput): Diagnostic[] {
             moduleTarget,
           ),
         );
+      } else if (module.source.mode === 'fixed') {
+        for (const workId of module.source.workIds) {
+          if (!worksById.has(workId) && !reportedMissingFixedWorks.has(workId)) {
+            reportedMissingFixedWorks.add(workId);
+            diagnostics.push(
+              emit(
+                'work.missing',
+                { workId, field: 'gallery.fixed.workIds' },
+                { kind: 'work', id: workId },
+              ),
+            );
+          }
+        }
       }
     }
   }
@@ -1973,7 +2096,7 @@ const RAW_RULES: readonly RawRule[] = [
   {
     id: 'CHK-05',
     title: '单幅资产复用',
-    codes: ['work.single_asset_conflict'],
+    codes: ['work.single_asset_conflict', 'work.cover_not_in_members'],
     readOnly: true,
     requiresExternal: false,
     fn: checkSingleAssetConflict,
@@ -2010,6 +2133,9 @@ const RAW_RULES: readonly RawRule[] = [
     id: 'CHK-09',
     title: '页面引用关系',
     codes: [
+      'collection.cycle',
+      'collection.has_children',
+      'work.missing',
       'page.module_follow_missing',
       'page.detail_preset_multiple',
       'page.nav_missing_page',

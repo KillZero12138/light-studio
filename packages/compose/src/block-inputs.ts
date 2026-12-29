@@ -114,12 +114,12 @@ export function localized(
   sourceLocale: string,
 ): string {
   const direct = Object.prototype.hasOwnProperty.call(value, locale) ? value[locale] : undefined;
-  if (typeof direct === 'string') {
+  if (typeof direct === 'string' && direct.trim().length > 0) {
     return direct;
   }
   const entries: ComposeLocalizedEntry[] = [];
   for (const [rawKey, rawVal] of Object.entries(value)) {
-    if (typeof rawVal === 'string') {
+    if (typeof rawVal === 'string' && rawVal.trim().length > 0) {
       entries.push({
         normKey: rawKey.trim().replace(/_/g, '-').toLowerCase(),
         value: rawVal,
@@ -136,7 +136,7 @@ export function localized(
   const sourceDirect = Object.prototype.hasOwnProperty.call(value, sourceLocale)
     ? value[sourceLocale]
     : undefined;
-  if (typeof sourceDirect === 'string') {
+  if (typeof sourceDirect === 'string' && sourceDirect.trim().length > 0) {
     return sourceDirect;
   }
   return matchComposeTag(entries, sourceLocale) ?? '';
@@ -481,7 +481,7 @@ function workView(
   const customFields = context.snapshot.project.settings.params.enabled ? work.customFields : [];
   const title = resolveEntityTitle(work.title, work.titleLocalized, locale, sourceLocale);
   const sceneNotes =
-    work.kind === 'series'
+    work.kind === 'series' && expand === 'members'
       ? Object.fromEntries(
           ids.flatMap((memberId) => {
             const primaryNote = work.sceneNotes[memberId];
@@ -529,11 +529,12 @@ function collectionWorks(
 ): string[] {
   reference(context, 'collection', collectionId);
   if (ancestors.includes(collectionId)) {
+    const cycleIds = [...ancestors, collectionId];
     context.diagnostics.push(
       diagnostic(
         'collection.cycle',
         { kind: 'collection', id: collectionId },
-        { collectionId, count: ancestors.length + 1, ids: [...ancestors, collectionId] },
+        { collectionId, count: cycleIds.length, ids: cycleIds.join(',') },
       ),
     );
     return [];
@@ -680,27 +681,68 @@ export function legacyCatalogMetadata(
     module?.source.mode !== 'follow'
   )
     return metadata;
-  const collectionId = module.source.collectionId;
-  reference(context, 'collection', collectionId);
-  const collection = context.snapshot.collections.find(
-    (candidate) => candidate.id === collectionId,
+  const rootCollectionId = module.source.collectionId;
+  const includeDescendants = module.source.includeDescendants;
+  reference(context, 'collection', rootCollectionId);
+  const rootCollection = context.snapshot.collections.find(
+    (candidate) => candidate.id === rootCollectionId,
   );
   context.dependencies.add(
     'content',
-    `content/collections/${module.source.collectionId}/catalog-members`,
-    collection === undefined
+    `content/collections/${rootCollectionId}/catalog-members`,
+    rootCollection === undefined
       ? null
-      : { workIds: collection.workIds, withdrawn: collection.withdrawn },
+      : { workIds: rootCollection.workIds, withdrawn: rootCollection.withdrawn },
   );
-  if (collection === undefined || collection.withdrawn) return metadata;
-  context.dependencies.consume('collection', collection.id);
-  metadata.count = collection.workIds.filter((id) => {
-    const work = context.snapshot.works.find((candidate) => candidate.id === id);
-    const visible =
-      work !== undefined && !work.withdrawn && !context.snapshot.exclude?.workIds.includes(id);
-    context.dependencies.add('content', `content/works/${id}/catalog-visible`, visible);
-    return visible;
-  }).length;
+  if (rootCollection === undefined || rootCollection.withdrawn) return metadata;
+
+  const visitedCollections = new Set<string>();
+  const visibleWorkIds = new Set<string>();
+  const walk = (collectionId: string): void => {
+    if (visitedCollections.has(collectionId)) return;
+    visitedCollections.add(collectionId);
+    reference(context, 'collection', collectionId);
+    const collection = context.snapshot.collections.find(
+      (candidate) => candidate.id === collectionId,
+    );
+    context.dependencies.add(
+      'content',
+      `content/collections/${collectionId}/catalog-members`,
+      collection === undefined
+        ? null
+        : { workIds: collection.workIds, withdrawn: collection.withdrawn },
+    );
+    if (collection === undefined) return;
+    if (!collection.withdrawn) {
+      context.dependencies.consume('collection', collection.id);
+      for (const id of collection.workIds) {
+        const work = context.snapshot.works.find((candidate) => candidate.id === id);
+        const visible =
+          work !== undefined && !work.withdrawn && !context.snapshot.exclude?.workIds.includes(id);
+        context.dependencies.add('content', `content/works/${id}/catalog-visible`, visible);
+        if (visible) {
+          visibleWorkIds.add(id);
+        }
+      }
+    }
+    if (!includeDescendants) return;
+    const children = context.snapshot.collections
+      .filter((candidate) => candidate.parentId === collectionId)
+      .sort(
+        (left, right) =>
+          left.order - right.order || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      );
+    context.dependencies.add(
+      'content',
+      `content/collections/${collectionId}/catalog-children`,
+      children.map((child) => child.id),
+    );
+    for (const child of children) {
+      walk(child.id);
+    }
+  };
+  walk(rootCollectionId);
+  metadata.count = visibleWorkIds.size;
   return metadata;
 }
 
@@ -781,35 +823,46 @@ export function resolveLinkTarget(context: BlockInputContext, target: LinkTarget
     target.type === 'work'
       ? context.snapshot.works.find((work) => work.id === entityId)
       : context.snapshot.pages.find((page) => page.id === entityId);
-  let valid =
-    entity !== undefined &&
-    !entity.withdrawn &&
-    !(
-      target.type === 'work' ? context.snapshot.exclude?.workIds : context.snapshot.exclude?.pageIds
-    )?.includes(entityId);
+  const excluded =
+    (target.type === 'work'
+      ? context.snapshot.exclude?.workIds
+      : context.snapshot.exclude?.pageIds
+    )?.includes(entityId) ?? false;
+  const suppressed = entity !== undefined && (entity.withdrawn || excluded);
+  const visible = entity !== undefined && !suppressed;
   context.dependencies.add(
     'content',
     `content/${target.type === 'work' ? 'works' : 'pages'}/${entityId}/link-visible`,
-    valid,
+    visible,
   );
   if (target.type === 'block-anchor') {
     reference(context, 'instance', target.instanceId, target.pageId);
     const targetPage = context.snapshot.pages.find((page) => page.id === target.pageId);
-    valid =
-      valid &&
+    const anchorExists =
       targetPage?.layout.blocks.some((block) => block.instanceId === target.instanceId) === true;
     context.dependencies.add(
       'content',
       `content/pages/${target.pageId}/anchors/${target.instanceId}`,
-      valid,
+      visible && anchorExists,
     );
+    if (suppressed) {
+      return null;
+    }
+    if (!visible || !anchorExists) {
+      missing(context, target.type, target.instanceId);
+      return null;
+    }
+    const address = href(context, entityId);
+    return address === null ? null : `${address}#block-${target.instanceId}`;
   }
-  if (!valid)
-    missing(context, target.type, target.type === 'block-anchor' ? target.instanceId : entityId);
-  const address = valid ? href(context, entityId) : null;
-  return address === null
-    ? null
-    : `${address}${target.type === 'block-anchor' ? `#block-${target.instanceId}` : ''}`;
+  if (suppressed) {
+    return null;
+  }
+  if (!visible) {
+    missing(context, target.type, entityId);
+    return null;
+  }
+  return href(context, entityId);
 }
 
 export function resolveBinding(

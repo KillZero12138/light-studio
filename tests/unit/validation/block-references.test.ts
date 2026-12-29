@@ -67,4 +67,57 @@ describe('block deletion guards', () => {
       collectBlockReferences([page([instance({ type: 'text', value: { zh: 'W2' } })])]),
     ).toEqual([]);
   });
+
+  it('W-08：collectBlockReferences 与 checkBlockDeletion 捕获 blockLink 对作品、页面和区块锚点的引用', () => {
+    const targetPage = page([instance(undefined, { instanceId: 'I_TARGET' })], 'P2');
+    const hostPage = page(
+      [
+        instance(undefined, {
+          instanceId: 'I_WORK_LINK',
+          bindings: {},
+          blockLink: { type: 'work', workId: 'W2' },
+        }),
+        instance(undefined, {
+          instanceId: 'I_ANCHOR_LINK',
+          bindings: {},
+          blockLink: { type: 'block-anchor', pageId: 'P2', instanceId: 'I_TARGET' },
+        }),
+      ],
+      'P1',
+    );
+    const input = snapshot([hostPage, targetPage]);
+    const refs = collectBlockReferences(input.pages);
+    expect(refs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          pageId: 'P1',
+          instanceId: 'I_WORK_LINK',
+          inputName: 'blockLink',
+          kind: 'work',
+          entityId: 'W2',
+        }),
+        expect.objectContaining({
+          pageId: 'P1',
+          instanceId: 'I_ANCHOR_LINK',
+          inputName: 'blockLink',
+          kind: 'page',
+          entityId: 'P2',
+        }),
+        expect.objectContaining({
+          pageId: 'P1',
+          instanceId: 'I_ANCHOR_LINK',
+          inputName: 'blockLink',
+          kind: 'instance',
+          entityId: 'I_TARGET',
+          targetPageId: 'P2',
+        }),
+      ]),
+    );
+    expect(
+      checkBlockDeletion(input, refs, { kind: 'work', id: 'W2' }).map((d) => d.code),
+    ).toContain('block.binding_missing');
+    expect(
+      checkBlockDeletion(input, refs, { kind: 'instance', id: 'I_TARGET', pageId: 'P2' }),
+    ).toMatchObject([{ code: 'block.binding_missing', target: { kind: 'page', id: 'P1' } }]);
+  });
 });

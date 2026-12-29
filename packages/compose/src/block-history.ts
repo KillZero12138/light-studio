@@ -45,12 +45,26 @@ export function blockHistoryViews(input: {
       layout: { mode: 'blocks', blocks: [], chrome: { navigation: 'neutral', footer: 'neutral' } },
     };
     const resolved = resolvePageBlocks(page, snapshot, { locale, purpose: 'review', sha256Hex });
+    const historyKey = path.replaceAll('/', '__').replace(/[^a-zA-Z0-9._-]/gu, '_');
     const dependencies = new BlockDependencies(snapshot, sha256Hex);
-    dependencies.merge(resolved.dependencies);
+    for (const entry of resolved.dependencies.entries) {
+      if (entry.path === `content/pages/${id}/layout`) {
+        dependencies.file({ ...entry, path: `history/${historyKey}/layout` });
+      } else if (entry.path === `content/pages/${id}/excluded`) {
+        dependencies.file({ ...entry, path: `history/${historyKey}/excluded` });
+      } else {
+        dependencies.file(entry);
+      }
+    }
+    for (const ref of resolved.dependencies.references) dependencies.reference(ref);
+    for (const assetId of resolved.dependencies.assetIds) dependencies.consume('asset', assetId);
+    for (const workId of resolved.dependencies.workIds) dependencies.consume('work', workId);
+    for (const colId of resolved.dependencies.collectionIds)
+      dependencies.consume('collection', colId);
     dependencies.add('content', '.trash/landings', input.history ?? null);
     // 上一份清单只决定“生成哪些别名、旧 slug 是什么”，是缓存而非源事实；把它放进
     // 指纹会让构建（用构建前清单规划）与导出（用刚写出的清单复核）各算一套。
-    dependencies.add('project', 'history/addresses', {
+    dependencies.add('project', `history/${historyKey}/addresses`, {
       current: snapshot.project.addresses[locale],
       id,
       title,
@@ -71,15 +85,23 @@ export function blockHistoryViews(input: {
       ...(movedTo === undefined ? {} : { movedTo }),
     };
   };
-  for (const old of input.previous?.pages ?? []) {
+  const aliasCountById = new Map<string, number>();
+  const previousPages = input.previous?.pages ?? [];
+  const previousOrdered = [
+    ...previousPages.filter((old) => old.kind !== 'moved-alias'),
+    ...previousPages.filter((old) => old.kind === 'moved-alias'),
+  ];
+  for (const old of previousOrdered) {
     if (occupied.has(old.path)) continue;
     const current = input.current.find((page) => page.id === old.id);
-    if (!current) continue;
+    if (!current || current.kind === 'withdrawn') continue;
     if (old.kind !== 'moved-alias' && old.address === current.address) continue;
+    if ((aliasCountById.get(old.id) ?? 0) >= 2) continue;
     const path = old.kind === 'moved-alias' ? old.path : old.address + '/index.html';
     if (occupied.has(path)) continue;
     result.push(seed(old.id, current.title, old.address, 'moved-alias', path, current.path));
     occupied.add(path);
+    aliasCountById.set(old.id, (aliasCountById.get(old.id) ?? 0) + 1);
   }
   const addresses = snapshot.project.addresses[locale] ?? {};
   for (const deleted of [
@@ -112,7 +134,12 @@ export function blockHistoryViews(input: {
         destination = input.current.find((page) => page.id === series.id && page.kind === 'detail');
       if (!destination)
         for (const collectionId of deleted.collectionIds) {
-          if (!snapshot.collections.some((collection) => collection.id === collectionId)) continue;
+          if (
+            !snapshot.collections.some(
+              (collection) => collection.id === collectionId && !collection.withdrawn,
+            )
+          )
+            continue;
           const follows = snapshot.pages.find(
             (page) =>
               !page.withdrawn &&

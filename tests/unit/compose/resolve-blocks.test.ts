@@ -846,7 +846,7 @@ describe('resolvePageBlocks', () => {
     }
   });
 
-  it('resolves text bindings with BCP-47 cognate fallback and preserves explicit empty string', () => {
+  it('W-17: resolves text bindings with BCP-47 cognate fallback and falls back on explicit empty string', () => {
     const base = snapshot();
     const bcpSnapshot = {
       ...base,
@@ -887,7 +887,7 @@ describe('resolvePageBlocks', () => {
       resolvePageBlocks(bcpPage, input, { ...review, locale: 'en' }).blocks.map(
         (b) => b.inputs['content']?.value,
       ),
-    ).toEqual(['Hello US', '']);
+    ).toEqual(['Hello US', '源语言文案']);
     expect(
       resolvePageBlocks(bcpPage, input, { ...review, locale: 'ja' }).blocks[0]?.inputs['content']
         ?.value,
@@ -900,5 +900,178 @@ describe('resolvePageBlocks', () => {
       resolvePageBlocks(bcpPage, input, { ...review, locale: 'zh-CN' }).blocks[0]?.inputs['content']
         ?.value,
     ).toBe('大陆简体');
+  });
+
+  it('W-09: withdrawn or excluded link/blockLink targets silently degrade to null href without block.binding_missing', () => {
+    const base = snapshot();
+    const linkPage = page([
+      instance(
+        {
+          type: 'links',
+          entries: [
+            { label: { zh: '撤下作品' }, target: { type: 'work', workId: 'W1' } },
+            { label: { zh: '缺失作品' }, target: { type: 'work', workId: 'W_MISSING' } },
+          ],
+        },
+        { instanceId: 'I_LINKS' },
+      ),
+      instance(
+        {
+          type: 'links',
+          entries: [{ label: { zh: '排除作品' }, target: { type: 'work', workId: 'W2' } }],
+        },
+        { instanceId: 'I_BLOCKLINK', blockLink: { type: 'work', workId: 'W1' } },
+      ),
+    ]);
+    const input = {
+      ...base,
+      pages: [linkPage],
+      works: base.works.map((work) => (work.id === 'W1' ? { ...work, withdrawn: true } : work)),
+      exclude: { pageIds: [], workIds: ['W2'] },
+      resources: [resource({ inputs: [{ ...resource().inputs[0]!, type: 'links' }] })],
+    };
+    const resolved = resolvePageBlocks(linkPage, input, review);
+    const linksValue = resolved.blocks[0]?.inputs['content']?.value as Array<{
+      href: string | null;
+    }>;
+    expect(linksValue.map((item) => item.href)).toEqual([null, null]);
+    // Only truly missing W_MISSING emits block.binding_missing; withdrawn W1 and excluded W2 do NOT!
+    expect(resolved.diagnostics).toHaveLength(1);
+    expect(resolved.diagnostics[0]).toMatchObject({
+      code: 'block.binding_missing',
+      params: { entityId: 'W_MISSING', kind: 'work' },
+    });
+    expect(resolved.blocks[1]?.state).toBe('ready');
+    expect(resolved.blocks[1]?.blockLink?.href).toBeNull();
+  });
+
+  it('W-43: duplicate instanceIds with differing definitions return block.incompatible instead of throwing Conflicting block dependency', () => {
+    const base = snapshot();
+    const dupPage = page([
+      instance({ type: 'works', workIds: ['W1'] }, { instanceId: 'I_DUP', params: { a: 1 } }),
+      instance({ type: 'works', workIds: ['W2'] }, { instanceId: 'I_DUP', params: { a: 2 } }),
+    ]);
+    const resolved = resolvePageBlocks(dupPage, { ...base, pages: [dupPage] }, review);
+    expect(resolved.contentReady).toBe(false);
+    const dupDiag = resolved.diagnostics.find(
+      (diag) =>
+        diag.code === 'block.incompatible' && diag.params['reason'] === 'duplicate-instance',
+    );
+    expect(dupDiag).toBeDefined();
+    expect(dupDiag?.params).toMatchObject({ instanceId: 'I_DUP', reason: 'duplicate-instance' });
+  });
+
+  it('W-12 & W-44 & W-45: emits comma-joined collection.cycle ids, counts descendant collections in legacyCatalogMetadata, and omits sceneNotes on cover expand', () => {
+    const base = snapshot();
+    // 1. W-12: collection.cycle params.ids is comma-joined string
+    const cyclicInput = {
+      ...base,
+      collections: [
+        { id: 'C1', parentId: 'C2', name: 'one', order: 0, workIds: ['W1'], withdrawn: false },
+        { id: 'C2', parentId: 'C1', name: 'two', order: 0, workIds: ['W2'], withdrawn: false },
+      ],
+    };
+    const cyclicPage = page([
+      instance({
+        type: 'collection',
+        collectionId: 'C1',
+        includeDescendants: true,
+        selection: 'all',
+      }),
+    ]);
+    const cyclicResolved = resolvePageBlocks(cyclicPage, cyclicInput, review);
+    const cycleDiag = cyclicResolved.diagnostics.find((d) => d.code === 'collection.cycle');
+    expect(cycleDiag?.params['ids']).toBe('C1,C2,C1');
+
+    // 2. W-45: workView populates sceneNotes ONLY when expand === 'members', NOT on expand === 'cover'
+    const seriesWithNotes = {
+      ...base,
+      works: base.works.map((w) =>
+        w.id === 'W2' && w.kind === 'series' ? { ...w, sceneNotes: { A2: '首帧备注' } } : w,
+      ),
+    };
+    const coverPage = page([instance({ type: 'works', workIds: ['W2'], expand: 'cover' })]);
+    const coverWorks = resolvePageBlocks(coverPage, seriesWithNotes, review).blocks[0]?.inputs[
+      'content'
+    ]?.value as Array<{ sceneNotes?: Record<string, string> }>;
+    expect(coverWorks[0]?.sceneNotes).toBeUndefined();
+
+    // 3. W-44: legacyCatalogMetadata counts descendants with dedupe
+    const targetId = '01ARZ3NDEKTSV4RRFFQ69G5FA1';
+    const rootColId = '01ARZ3NDEKTSV4RRFFQ69G5FA2';
+    const childColId = '01ARZ3NDEKTSV4RRFFQ69G5FA3';
+    const catalog = page([
+      {
+        source: 'system',
+        instanceId: 'cat-1',
+        blockId: 'system.legacy-module',
+        blockVersion: '1.0.0',
+        variantId: 'default',
+        params: {},
+        bindings: {},
+        legacyPayload: {
+          type: 'catalog',
+          entries: [
+            {
+              title: 'All Works',
+              intro: '',
+              imageAssetId: null,
+              showCount: true,
+              target: { kind: 'page', pageId: targetId },
+            },
+          ],
+        },
+      },
+    ]);
+    const target = page(
+      [
+        {
+          source: 'system',
+          instanceId: 'gal-1',
+          blockId: 'system.legacy-module',
+          blockVersion: '1.0.0',
+          variantId: 'default',
+          params: {},
+          bindings: {},
+          legacyPayload: {
+            type: 'gallery',
+            title: 'Gallery',
+            source: { mode: 'follow', collectionId: rootColId, includeDescendants: true },
+          },
+        },
+      ],
+      targetId,
+    );
+    const catSnapshot = {
+      ...base,
+      pages: [catalog, target],
+      collections: [
+        {
+          id: rootColId,
+          parentId: null,
+          name: 'root',
+          order: 0,
+          workIds: ['W1', 'W1'],
+          withdrawn: false,
+        },
+        {
+          id: childColId,
+          parentId: rootColId,
+          name: 'child',
+          order: 0,
+          workIds: ['W2', 'W1'],
+          withdrawn: false,
+        },
+      ],
+      project: {
+        ...base.project,
+        addresses: { zh: { ...base.project.addresses['zh'], [targetId]: 'all-works' } },
+      },
+    };
+    const catResolved = resolvePageBlocks(catalog, catSnapshot, review);
+    expect(catResolved.blocks[0]?.inputs['entry-0-metadata']?.value).toEqual({
+      showCount: true,
+      count: 2,
+    });
   });
 });

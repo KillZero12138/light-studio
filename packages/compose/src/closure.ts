@@ -173,21 +173,30 @@ export function expandModule(
     }
   };
 
+  const sortedChildren = (parentId: string): Collection[] =>
+    [...index.collections.values()]
+      .filter((child) => child.parentId === parentId)
+      .sort(
+        (left, right) =>
+          left.order - right.order || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      );
+
   const walkCollection = (
     collectionId: string,
     includeDescendants: boolean,
     ancestors: readonly string[],
   ): void => {
     if (ancestors.includes(collectionId)) {
-      // 合集父子成环：`collection.cycle` 携带环上的全部 id（ADR-0017 / D-077）。
+      // 合集父子成环：`collection.cycle` 携带环上的全部 id（ADR-0017 / D-077；diagnostics.md §6.4 逗号分隔串）。
+      const cycleIds = [...ancestors, collectionId];
       diagnostics.push(
         diagnostic(
           'collection.cycle',
           { kind: 'collection', id: collectionId },
           {
             collectionId,
-            count: ancestors.length + 1,
-            ids: [...ancestors, collectionId],
+            count: cycleIds.length,
+            ids: cycleIds.join(','),
           },
         ),
       );
@@ -211,10 +220,8 @@ export function expandModule(
         return;
       }
       const hiddenAncestors = [...ancestors, collectionId];
-      for (const child of index.collections.values()) {
-        if (child.parentId === collectionId) {
-          walkCollection(child.id, true, hiddenAncestors);
-        }
+      for (const child of sortedChildren(collectionId)) {
+        walkCollection(child.id, true, hiddenAncestors);
       }
       return;
     }
@@ -228,10 +235,8 @@ export function expandModule(
       return;
     }
     const nextAncestors = [...ancestors, collectionId];
-    for (const child of index.collections.values()) {
-      if (child.parentId === collectionId) {
-        walkCollection(child.id, true, nextAncestors);
-      }
+    for (const child of sortedChildren(collectionId)) {
+      walkCollection(child.id, true, nextAncestors);
     }
   };
 

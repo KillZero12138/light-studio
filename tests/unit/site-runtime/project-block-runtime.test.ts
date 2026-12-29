@@ -298,4 +298,141 @@ describe('project block runtime & enhancement guard', () => {
       await cleanup();
     }
   });
+
+  it('W-47：嵌套子页增强引导脚本将 inputs 中的 work.href 与 files[].path/fullImage 相对化', () => {
+    const script = `export function init({ root, inputs }) { root.dataset.count = String(inputs.works?.length ?? 0); }\n`;
+    const scriptSha = sha256Hex(new TextEncoder().encode(script));
+    const nestedPage: PageV2 = page(
+      [
+        {
+          source: 'project',
+          instanceId: 'I_NESTED',
+          blockId: 'work-carousel',
+          blockVersion: '1.0.0',
+          variantId: 'default',
+          params: {},
+          bindings: { works: { type: 'works', workIds: ['W1'] } },
+        },
+      ],
+      'P_NESTED',
+    );
+    const customResource = {
+      origin: 'project' as const,
+      blockId: 'work-carousel',
+      blockVersion: '1.0.0',
+      variantId: 'default',
+      styleFamilyId: 'project',
+      familyVersion: '1.0.0',
+      digest: 'b'.repeat(64),
+      adapterVersion: 'project-custom-v1',
+      admission: 'production-approved' as const,
+      pageKinds: ['gallery', 'home', 'custom'] as ('gallery' | 'home' | 'custom')[],
+      inputs: [
+        {
+          name: 'works',
+          type: 'works' as const,
+          required: true,
+          role: 'content' as const,
+          localizable: false,
+        },
+      ],
+      contentRequirements: {},
+      files: [],
+      resolveParams: () => ({ ok: true as const, value: {} }),
+    };
+    const base = baseSnapshot([nestedPage]);
+    const source: BlockSourceSnapshot = {
+      ...base,
+      project: {
+        ...base.project,
+        site: { ...base.project.site, basePath: '' },
+        addresses: { zh: { P_NESTED: 'series/sub', W1: 'morning' } },
+      },
+      assetFiles: {
+        A1: [
+          {
+            path: 'assets/111111111111-960.webp',
+            w: 960,
+            format: 'webp',
+            bytes: 1000,
+            sha256: '1'.repeat(64),
+          },
+        ],
+      },
+      resources: [customResource],
+    };
+    const resolved = resolvePageBlocks(nestedPage, source, review);
+    const view = createBlockPageView(source, resolved);
+    expect(view.path).toBe('series/sub/index.html');
+    const bundle: BlockRenderBundle = {
+      resource: customResource,
+      bundle: {
+        manifest: {
+          manifestVersion: 1,
+          renderContractVersion: 3,
+          id: 'work-carousel',
+          version: '1.0.0',
+          styleFamilyId: 'project',
+          familyVersion: '1.0.0',
+          digest: 'b'.repeat(64),
+          name: { zh: '作品轮播' },
+          category: 'section',
+          provenance: { archiveBatch: 'project', status: 'approved' },
+          pageKinds: ['gallery', 'home', 'custom'],
+          inputs: customResource.inputs,
+          fonts: [],
+          variants: [
+            {
+              id: 'default',
+              name: { zh: '默认' },
+              files: {
+                html: { path: 'index.html', sha256: '1'.repeat(64), bytes: 10 },
+                css: { path: 'style.css', sha256: '2'.repeat(64), bytes: 10 },
+                script: { path: 'script.mjs', sha256: scriptSha, bytes: script.length },
+              },
+              paramsSchema: { type: 'object', properties: {}, additionalProperties: false },
+            },
+          ],
+        },
+        variant: {
+          id: 'default',
+          name: { zh: '默认' },
+          files: {
+            html: { path: 'index.html', sha256: '1'.repeat(64), bytes: 10 },
+            css: { path: 'style.css', sha256: '2'.repeat(64), bytes: 10 },
+            script: { path: 'script.mjs', sha256: scriptSha, bytes: script.length },
+          },
+          paramsSchema: { type: 'object', properties: {}, additionalProperties: false },
+        },
+        html: '<section class="carousel"><h2>轮播</h2></section>',
+        css: '.carousel { display: block; }',
+        script,
+        files: [],
+      },
+      enhancement: {
+        source: script,
+        sha256: scriptSha,
+        admission: 'project-guarded',
+        motion: false,
+      },
+    };
+    const rendered = renderBlockPage({
+      page: view,
+      bundles: [bundle],
+      purpose: 'production',
+      sha256Hex,
+    });
+    expect(rendered.ok).toBe(true);
+    if (!rendered.ok) return;
+    const bootScript = rendered.value.resources.find(
+      (file) =>
+        file.kind === 'script' &&
+        new TextDecoder().decode(file.bytes).includes('import {createEnhancementController}'),
+    );
+    expect(bootScript).toBeDefined();
+    const bootSource = new TextDecoder().decode(bootScript!.bytes);
+    expect(bootSource).toContain('"href":"../../morning/index.html"');
+    expect(bootSource).toContain('"path":"../../assets/111111111111-960.webp"');
+    expect(bootSource).toContain('"fullImage":"../../assets/111111111111-960.webp"');
+  });
 });

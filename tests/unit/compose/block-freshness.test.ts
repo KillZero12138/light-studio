@@ -161,7 +161,7 @@ describe.each(['neutral', 'auto'] as const)('%s chrome dependencies', (mode) => 
     expect(computeBlockPageFreshness(digest(input), digest(changed))).toEqual({ state: 'fresh' });
   });
 
-  it('keeps explicit empty localized strings from consuming source-locale fallbacks', () => {
+  it('W-17: falls back to source-locale when localized string is explicitly empty', () => {
     const before: BlockSourceSnapshot = {
       ...input,
       project: {
@@ -184,7 +184,60 @@ describe.each(['neutral', 'auto'] as const)('%s chrome dependencies', (mode) => 
         })),
       },
     };
-    expect(computeBlockPageFreshness(digest(before), digest(after))).toEqual({ state: 'fresh' });
+    expect(computeBlockPageFreshness(digest(before), digest(after))).toEqual({
+      state: 'stale',
+      scopes: ['project'],
+    });
+  });
+
+  it('W-11: invalidates current-locale freshness when another locale address for the same live page changes', () => {
+    const renamedOtherLocale: BlockSourceSnapshot = {
+      ...input,
+      project: {
+        ...input.project,
+        addresses: {
+          ...input.project.addresses,
+          zh: { ...input.project.addresses['zh'], P1: 'zh-home-renamed' },
+        },
+      },
+    };
+    expect(computeBlockPageFreshness(digest(input), digest(renamedOtherLocale))).toEqual({
+      state: 'stale',
+      scopes: ['project'],
+    });
+  });
+
+  it('W-11: invalidates detail page freshness when work.customFields or settings.params.enabled changes without explicit binding', () => {
+    const detailPreset = { ...page([]), id: 'W1', kind: 'detail-preset' as const };
+    const before = resolvePageBlocks(detailPreset, input, { ...review, currentWorkId: 'W1' });
+    const editedFields: BlockSourceSnapshot = {
+      ...input,
+      works: input.works.map((work) =>
+        work.id === 'W1'
+          ? { ...work, customFields: [{ key: 'camera', label: '相机', value: 'Leica M11' }] }
+          : work,
+      ),
+    };
+    const afterFields = resolvePageBlocks(detailPreset, editedFields, {
+      ...review,
+      currentWorkId: 'W1',
+    });
+    expect(computeBlockPageFreshness(before.dependencies, afterFields.dependencies)).toEqual({
+      state: 'stale',
+      scopes: ['content'],
+    });
+
+    const toggledParams: BlockSourceSnapshot = {
+      ...input,
+      project: { ...input.project, settings: { params: { enabled: false } } },
+    };
+    const afterToggle = resolvePageBlocks(detailPreset, toggledParams, {
+      ...review,
+      currentWorkId: 'W1',
+    });
+    expect(computeBlockPageFreshness(before.dependencies, afterToggle.dependencies).state).toBe(
+      'stale',
+    );
   });
 
   it('uses navigation order rather than unrelated index order and detects hidden targets becoming visible', () => {

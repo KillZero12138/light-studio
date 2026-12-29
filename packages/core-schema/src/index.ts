@@ -230,7 +230,13 @@ export {
   ParamItemSchema,
 } from './asset.js';
 // 常量：作品（docs/specs/data-model.md §5）
-export { CustomFieldSchema, SeriesWorkSchema, SingleWorkSchema, WorkSchema } from './work.js';
+export {
+  CustomFieldSchema,
+  CustomFieldsSchema,
+  SeriesWorkSchema,
+  SingleWorkSchema,
+  WorkSchema,
+} from './work.js';
 // 常量：合集（docs/specs/data-model.md §6.1）
 export { CollectionSchema } from './collection.js';
 // 常量：页面与模块（docs/specs/data-model.md §6.2–§6.3）

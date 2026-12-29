@@ -186,11 +186,30 @@ describe('collectClosure', () => {
     const cycle = result.diagnostics.find((item) => item.code === 'collection.cycle');
     expect(cycle).toBeDefined();
     expect(cycle?.params['collectionId']).toBe(IDS.collectionRoot);
-    expect(cycle?.params['ids']).toEqual([
-      IDS.collectionRoot,
-      IDS.collectionChild,
-      IDS.collectionRoot,
+    expect(cycle?.params['ids']).toBe(
+      `${IDS.collectionRoot},${IDS.collectionChild},${IDS.collectionRoot}`,
+    );
+  });
+
+  it('W-44：follow 展开后代合集时按 child.order 排序而非输入数组原序', () => {
+    const childLate = {
+      ...makeCollection('01ARZ3NDEKTSV4RRFFQ69G5FC8', IDS.collectionRoot, [IDS.workSeries]),
+      order: 5,
+    };
+    const childEarly = {
+      ...makeCollection('01ARZ3NDEKTSV4RRFFQ69G5FC9', IDS.collectionRoot, [IDS.workSingle]),
+      order: 1,
+    };
+    const root = makeCollection(IDS.collectionRoot, null, []);
+    const page = makePage(IDS.pageGallery, 'gallery', '展列', [
+      sectionModule(IDS.collectionRoot, true),
     ]);
+    const result = closureOf({
+      pages: [page],
+      collections: [root, childLate, childEarly],
+    });
+    expect(result.ok).toBe(true);
+    expect(assetIds(result)).toEqual([IDS.assetA, IDS.assetB]);
   });
 
   it('撤下页的模块不参与取材', () => {

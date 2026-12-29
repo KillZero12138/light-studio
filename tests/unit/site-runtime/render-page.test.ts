@@ -654,4 +654,99 @@ describe('叙事页页题（wave3 S4-b：about/custom 版式补 page.hero）', (
     // 导语走 hero 的 tpl-lede（intro 存在时）。
     expect(result.value.html).toContain('data-slot="page.hero"');
   });
+
+  it('W-46：v1 渲染器用 <picture> 拆分同宽 AVIF/WebP，并透出 focalPoint、work.text 与 sceneNotes', async () => {
+    const bundle = await loadPreset('editorial-black');
+    const dualFiles = [
+      {
+        path: 'assets/aaaaaaaaaaaa-480.avif',
+        w: 480,
+        format: 'avif' as const,
+        bytes: 100,
+        sha256: 'a'.repeat(64),
+      },
+      {
+        path: 'assets/aaaaaaaaaaaa-480.webp',
+        w: 480,
+        format: 'webp' as const,
+        bytes: 120,
+        sha256: 'b'.repeat(64),
+      },
+      {
+        path: 'assets/aaaaaaaaaaaa-960.avif',
+        w: 960,
+        format: 'avif' as const,
+        bytes: 200,
+        sha256: 'c'.repeat(64),
+      },
+      {
+        path: 'assets/aaaaaaaaaaaa-960.webp',
+        w: 960,
+        format: 'webp' as const,
+        bytes: 240,
+        sha256: 'd'.repeat(64),
+      },
+    ];
+    const work: Work = {
+      id: 'w-v1-dual',
+      kind: 'series',
+      title: '双格式组照',
+      text: { 'zh-CN': '作品完整叙述' },
+      customFields: [],
+      createdAt: '2026-10-18T00:00:00.000Z',
+      withdrawn: false,
+      members: ['asset-dual'],
+      coverAssetId: 'asset-dual',
+      sceneNotes: { 'asset-dual': '第一帧场景备注' },
+    };
+    const img = composedImage({
+      assetId: 'asset-dual',
+      files: dualFiles,
+      focalPoint: { x: 0.25, y: 0.75 },
+    });
+    const detailPage = composedPage({
+      id: 'w-v1-dual',
+      kind: 'detail',
+      address: 'dual',
+      path: 'dual/index.html',
+      title: work.title,
+      layout: 'detail-preset',
+      page: null,
+      work,
+      modules: [],
+      moduleData: [
+        {
+          type: 'gallery',
+          entries: [],
+          works: [
+            {
+              work,
+              cover: img,
+              images: [img],
+              detailAddress: 'dual',
+              detailPath: 'dual/index.html',
+            },
+          ],
+        },
+      ],
+      hreflang: [{ locale: 'zh-CN', address: 'dual' }],
+    });
+    const site = composedSite([detailPage]);
+    const result = await renderPage({ site, bundle, page: detailPage, ctx: renderContext() });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const { html } = result.value;
+    expect(html).toContain(
+      '<picture><source type="image/avif" srcset="../assets/aaaaaaaaaaaa-480.avif 480w, ../assets/aaaaaaaaaaaa-960.avif 960w"',
+    );
+    expect(html).toContain('src="../assets/aaaaaaaaaaaa-480.webp"');
+    expect(html).toContain(
+      'srcset="../assets/aaaaaaaaaaaa-480.webp 480w, ../assets/aaaaaaaaaaaa-960.webp 960w"',
+    );
+    expect(html).toContain('object-position:25% 75%');
+    expect(html).toContain('<p class="tpl-lede">作品完整叙述</p>');
+    expect(html).toContain(
+      '<figcaption class="tpl-caption tpl-item-caption">第一帧场景备注</figcaption>',
+    );
+  });
 });

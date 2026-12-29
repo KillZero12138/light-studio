@@ -15,6 +15,7 @@ import { join, relative, resolve, sep } from 'node:path';
 import { writeTextAtomic } from './atomic.js';
 import { canonicalJson } from './canonical.js';
 import { contentDirPath, projectFilePath } from './paths.js';
+import { ID_PATTERN } from './project.js';
 import { isPathWithinRoot } from './project-blocks.js';
 import type {
   AiPolicyConfig,
@@ -180,6 +181,8 @@ function parseAiPolicy(raw: unknown): AiPolicyConfig | null {
   };
 }
 
+const ULID_TARGET_KINDS = new Set<ProposalTargetKind>(['work', 'page', 'collection', 'asset']);
+
 function parseProposalItem(raw: unknown): ProposalItem | null {
   if (!isRecord(raw)) {
     return null;
@@ -199,6 +202,7 @@ function parseProposalItem(raw: unknown): ProposalItem | null {
     typeof targetKind !== 'string' ||
     !VALID_TARGET_KINDS.has(targetKind as ProposalTargetKind) ||
     typeof targetId !== 'string' ||
+    (ULID_TARGET_KINDS.has(targetKind as ProposalTargetKind) && !ID_PATTERN.test(targetId)) ||
     typeof risk !== 'string' ||
     !VALID_RISK_LEVELS.has(risk as ProposalRiskLevel)
   ) {

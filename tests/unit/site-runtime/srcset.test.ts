@@ -38,4 +38,17 @@ describe('buildSrcset / §3.2 档位', () => {
     expect(attributes).toContain('-960.jpeg 960w');
     expect(attributes).toContain('-1440.avif 1440w');
   });
+
+  it('W-46：同宽多格式去重优先保留 webp，不产出非法重复宽度描述符', () => {
+    const files = [
+      imageFile(480, 'avif'),
+      imageFile(480, 'webp'),
+      imageFile(960, 'avif'),
+      imageFile(960, 'webp'),
+    ];
+    const attributes = buildSrcset({ files, sizes: SIZES });
+    expect(attributes).toBe(
+      `srcset="assets/aaaaaaaaaaaa-480.webp 480w, assets/aaaaaaaaaaaa-960.webp 960w" sizes="${SIZES}"`,
+    );
+  });
 });

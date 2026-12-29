@@ -723,9 +723,21 @@ export function createDiagnostic(input: {
 
 /** 接收外部诊断（规则返回值 / 缓存结论）：校验并补齐 severity。 */
 export function adoptDiagnostic(like: DiagnosticLike): Diagnostic {
+  let params = like.params;
+  if (
+    like.code.startsWith('block.') &&
+    Object.prototype.hasOwnProperty.call(params, 'instanceId') &&
+    typeof params['instanceId'] === 'string'
+  ) {
+    const spec = getDiagnosticSpec(like.code);
+    if (spec !== undefined && !spec.params.includes('instanceId')) {
+      const { instanceId: _instanceId, ...rest } = params;
+      params = rest;
+    }
+  }
   return createDiagnostic({
     code: like.code,
-    params: like.params,
+    params,
     target: like.target,
     ...(like.evidence === undefined ? {} : { evidence: like.evidence }),
   });

@@ -257,6 +257,49 @@ describe('CHK-01 / CHK-02 / CHK-03 地址', () => {
     expect(diagnostics).toEqual([]);
   });
 
+  it('W-14：作品与根页禁止含 /；保留字按首段校验（拦 assets/sub 与 index/sub，仅豁免首页 index）', () => {
+    const pages = [
+      page({ id: 'home', kind: 'home', parentId: null }),
+      page({ id: 'root', kind: 'custom', parentId: null }),
+      page({ id: 'parent', kind: 'custom', parentId: null }),
+      page({ id: 'child-ok', kind: 'custom', parentId: 'parent' }),
+      page({ id: 'child-reserved', kind: 'custom', parentId: 'parent' }),
+    ];
+    const diagnostics = run('CHK-01', {
+      pages,
+      project: project({
+        addresses: {
+          zh: {
+            home: 'index',
+            root: 'nested/root',
+            work1: 'assets/my-work',
+            parent: 'studio',
+            'child-ok': 'studio/team',
+            'child-reserved': 'assets/team',
+          },
+        },
+      }),
+    });
+    expect(diagnostics.map((d) => ({ code: d.code, params: d.params }))).toEqual(
+      expect.arrayContaining([
+        {
+          code: 'address.invalid_chars',
+          params: { locale: 'zh', entityId: 'root', slug: 'nested/root', char: '/' },
+        },
+        {
+          code: 'address.invalid_chars',
+          params: { locale: 'zh', entityId: 'work1', slug: 'assets/my-work', char: '/' },
+        },
+        {
+          code: 'address.reserved_word',
+          params: { slug: 'assets/team', reserved: 'assets' },
+        },
+      ]),
+    );
+    expect(diagnostics.some((d) => d.target.id === 'zh:studio/team')).toBe(false);
+    expect(diagnostics.some((d) => d.target.id === 'zh:index')).toBe(false);
+  });
+
   it('地址长度按字素簇计数，61 超过 60', () => {
     const slug = 'a'.repeat(61);
     const diagnostics = run('CHK-02', { project: project({ addresses: { zh: { w1: slug } } }) });
@@ -316,6 +359,22 @@ describe('CHK-04 / CHK-05 标题与单幅复用', () => {
     });
     expect(codes(diagnostics)).toEqual(['work.single_asset_conflict']);
     expect(diagnostics[0]?.params).toEqual({ assetId: 'a1', count: 2, workIds: 'w1,w2' });
+  });
+
+  it('W-39：保存级 CHK-05 同步拦截 work.cover_not_in_members（I-06）', () => {
+    const diagnostics = run('CHK-05', {
+      works: [
+        {
+          id: 'w-series',
+          kind: 'series',
+          title: '组照',
+          members: ['a1', 'a2'],
+          coverAssetId: 'a3',
+        },
+      ],
+    });
+    expect(codes(diagnostics)).toEqual(['work.cover_not_in_members']);
+    expect(diagnostics[0]?.params).toEqual({ workId: 'w-series', coverAssetId: 'a3' });
   });
 });
 
@@ -458,6 +517,41 @@ describe('CHK-08 作品引用完整', () => {
       diagnostics.find((diagnostic) => diagnostic.code === 'work.missing_asset')?.params,
     ).toEqual({ workId: 'w1', assetId: 'ghost', field: 'members' });
   });
+
+  it('W-13：重复 members [A, A] 仍触发 work.series_single_member，孤立 sceneNotes/sceneNotesLocalized 键触发 work.missing_asset', () => {
+    const diagnostics = run('CHK-08', {
+      assets: [asset({ id: 'a1' }), asset({ id: 'a2' }), asset({ id: 'a3' })],
+      works: [
+        {
+          id: 'w-dup',
+          kind: 'series',
+          title: '重复成员',
+          members: ['a1', 'a1'],
+          coverAssetId: 'a1',
+          sceneNotes: { a2: '不在成员内但原片存在的备注' },
+          sceneNotesLocalized: { a3: { en: 'Orphan localized note' } },
+        },
+      ],
+    });
+    expect(codes(diagnostics).sort()).toEqual([
+      'work.missing_asset',
+      'work.missing_asset',
+      'work.series_single_member',
+    ]);
+    expect(diagnostics.find((d) => d.code === 'work.series_single_member')?.params).toEqual({
+      workId: 'w-dup',
+      memberCount: 1,
+    });
+    expect(
+      diagnostics
+        .filter((d) => d.code === 'work.missing_asset')
+        .map((d) => d.params)
+        .sort((l, r) => String(l.assetId).localeCompare(String(r.assetId))),
+    ).toEqual([
+      { workId: 'w-dup', assetId: 'a2', field: 'sceneNotes' },
+      { workId: 'w-dup', assetId: 'a3', field: 'sceneNotes' },
+    ]);
+  });
 });
 
 describe('CHK-09 页面引用', () => {
@@ -505,6 +599,61 @@ describe('CHK-09 页面引用', () => {
       moduleIndex: 1,
       entryIndex: 1,
       entryTitle: 'gone',
+    });
+  });
+
+  it('W-12：CHK-09 检测全部合集父子环、悬空 parentId、悬空 Collection.workIds / fixed.workIds 与悬空 catalog.target.pageId', () => {
+    const diagnostics = run('CHK-09', {
+      works: [{ id: 'w-live', kind: 'single', title: '现存', assetId: 'a1' }],
+      collections: [
+        { id: 'c1', parentId: 'c2', name: '环一', workIds: ['w-live', 'w-ghost-col'] },
+        { id: 'c2', parentId: 'c1', name: '环二', workIds: [] },
+        { id: 'c3', parentId: 'c-missing-parent', name: '孤儿合集', workIds: [] },
+      ],
+      pages: [
+        page({
+          id: 'p1',
+          modules: [
+            { type: 'gallery', title: '固定', source: { mode: 'fixed', workIds: ['w-ghost-fix'] } },
+            {
+              type: 'catalog',
+              entries: [{ title: '不存在页', target: { kind: 'page', pageId: 'p-missing' } }],
+            },
+          ],
+        }),
+      ],
+    });
+    expect(codes(diagnostics).sort()).toEqual([
+      'collection.cycle',
+      'collection.has_children',
+      'page.catalog_target_missing',
+      'work.missing',
+      'work.missing',
+    ]);
+    expect(diagnostics.find((d) => d.code === 'collection.cycle')?.params).toEqual({
+      collectionId: 'c1',
+      count: 2,
+      ids: 'c1,c2',
+    });
+    expect(diagnostics.find((d) => d.code === 'collection.has_children')?.params).toEqual({
+      collectionId: 'c-missing-parent',
+      count: 1,
+      ids: 'c3',
+    });
+    expect(
+      diagnostics
+        .filter((d) => d.code === 'work.missing')
+        .map((d) => d.params)
+        .sort((l, r) => String(l.field).localeCompare(String(r.field))),
+    ).toEqual([
+      { workId: 'w-ghost-col', field: 'collection.workIds' },
+      { workId: 'w-ghost-fix', field: 'gallery.fixed.workIds' },
+    ]);
+    expect(diagnostics.find((d) => d.code === 'page.catalog_target_missing')?.params).toEqual({
+      pageId: 'p1',
+      moduleIndex: 1,
+      entryIndex: 0,
+      entryTitle: '不存在页',
     });
   });
 

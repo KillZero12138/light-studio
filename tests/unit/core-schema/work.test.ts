@@ -65,4 +65,25 @@ describe('WorkSchema', () => {
       false,
     );
   });
+
+  it('W-57：customFields[].key 去首尾空白且大小写折叠后重复时拒绝', () => {
+    expect(
+      WorkSchema.safeParse({
+        ...singleWorkFixture,
+        customFields: [
+          { key: 'Camera', label: '相机', value: 'Leica M11' },
+          { key: ' camera ', label: '机身', value: 'Leica M11-P' },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      WorkSchema.safeParse({
+        ...singleWorkFixture,
+        customFields: [
+          { key: 'camera', label: '相机', value: 'Leica M11' },
+          { key: 'lens', label: '镜头', value: '35mm' },
+        ],
+      }).success,
+    ).toBe(true);
+  });
 });

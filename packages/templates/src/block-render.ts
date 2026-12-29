@@ -128,10 +128,82 @@ export function assembleItemCaption(
   return cleanText(item.locationNameOverride) || cleanText(item.locationName);
 }
 
+const GPS_PARAM_KEYS = new Set([
+  'location',
+  'gps',
+  'lat',
+  'lon',
+  'lng',
+  'latitude',
+  'longitude',
+  'coordinates',
+]);
+
+const STANDARD_EXIF_PARAM_ORDER = [
+  'camera',
+  'lens',
+  'focalLength',
+  'aperture',
+  'shutter',
+  'iso',
+] as const;
+
+function formatParamExifValue(normKey: string, rawValue: string): string {
+  const cleaned = cleanText(rawValue);
+  if (cleaned === '') return '';
+  if (normKey === 'iso' && !/^iso\b/iu.test(cleaned)) {
+    return `ISO ${cleaned}`;
+  }
+  return cleaned;
+}
+
 /**
  * 装配单条 EXIF 与地点摘要，按 `·` 拼接并折叠空字段，绝不产生前导、尾随或连续 `·`。
+ * 当传入非空 `params`（`Asset.params`，含手动填报或编辑后的相机参数，M08-R05）时优先消费，
+ * 过滤 GPS 红线键并保留 `manual` 覆写 `exif` 的优先级；否则回退 `Asset.exif`。
  */
-export function assembleItemExifLine(exif?: ExifSummary | null, locationName?: string): string {
+export function assembleItemExifLine(
+  exif?: ExifSummary | null,
+  locationName?: string,
+  params?: readonly ParamItem[],
+): string {
+  if (params !== undefined && params.length > 0) {
+    const deduped = new Map<string, { readonly key: string; readonly item: ParamItem }>();
+    for (const item of params) {
+      const rawKey = item.key.trim();
+      const normKey = rawKey.toLowerCase();
+      if (normKey === '' || GPS_PARAM_KEYS.has(normKey)) continue;
+      if (normKey === 'capturedat' && item.source === 'exif') continue;
+      const value = formatParamExifValue(normKey, item.value);
+      if (value === '') continue;
+      const existing = deduped.get(normKey);
+      if (
+        existing === undefined ||
+        (existing.item.source !== 'manual' && item.source === 'manual')
+      ) {
+        deduped.set(normKey, { key: rawKey, item });
+      }
+    }
+    const orderedValues: string[] = [];
+    const consumed = new Set<string>();
+    for (const stdKey of STANDARD_EXIF_PARAM_ORDER) {
+      const normKey = stdKey.toLowerCase();
+      const entry = deduped.get(normKey);
+      if (entry !== undefined) {
+        orderedValues.push(formatParamExifValue(normKey, entry.item.value));
+        consumed.add(normKey);
+      }
+    }
+    for (const [normKey, entry] of deduped.entries()) {
+      if (consumed.has(normKey)) continue;
+      orderedValues.push(formatParamExifValue(normKey, entry.item.value));
+    }
+    return [locationName, ...orderedValues]
+      .map((part) => cleanText(part))
+      .filter(Boolean)
+      .join(' · ');
+  }
+
   const parts: Array<string | undefined | null> = [
     locationName,
     exif?.camera,
@@ -787,6 +859,7 @@ export function prepareBlockMarkup(
             assembleItemExifLine(
               item.exif,
               cleanText(item.locationNameOverride) || cleanText(item.locationName),
+              item.params,
             );
           break;
         case 'locationName':
@@ -1250,6 +1323,7 @@ export function prepareBlockMarkup(
               assembleItemExifLine(
                 matchedItem.exif,
                 cleanText(matchedItem.locationNameOverride) || cleanText(matchedItem.locationName),
+                matchedItem.params,
               )
             ).trim(),
           );

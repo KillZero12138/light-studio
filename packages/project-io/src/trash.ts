@@ -35,7 +35,7 @@ import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import type { Asset } from '@psb/core-schema';
 
-import { errorMessage, renameWithRetry, writeTextAtomic } from './atomic.js';
+import { errorMessage, renameWithRetry, unlinkWithRetry, writeTextAtomic } from './atomic.js';
 import { canonicalJson } from './canonical.js';
 import { readFrontMatter } from './frontmatter.js';
 import {
@@ -335,12 +335,24 @@ function outcomeOf(
   };
 }
 
-async function ensureManifestHealthy(root: string): Promise<TrashManifestEntry[]> {
-  const existing = await readTrashManifest(root);
-  if (existing === null) {
-    throw new Error(`trash manifest is corrupt: ${trashManifestPath(root)}`);
+async function ensureManifestHealthy(
+  root: string,
+): Promise<
+  | { readonly ok: true; readonly entries: TrashManifestEntry[] }
+  | { readonly ok: false; readonly path: string; readonly detail: string }
+> {
+  const manifestPath = trashManifestPath(root);
+  const manifestRel = toPosix(relative(root, manifestPath));
+  let existing: TrashManifestEntry[] | null;
+  try {
+    existing = await readTrashManifest(root);
+  } catch (error) {
+    return { ok: false, path: manifestRel, detail: errorMessage(error) };
   }
-  return existing;
+  if (existing === null) {
+    return { ok: false, path: manifestRel, detail: `trash manifest is corrupt: ${manifestRel}` };
+  }
+  return { ok: true, entries: existing };
 }
 
 async function readOptionalFileUtf8(
@@ -432,12 +444,25 @@ export async function moveWorkToTrash(root: string, input: TrashInput): Promise<
   }
 
   // —— 前置健康检查：先确认 manifest 未损坏，再动盘 ——
-  await ensureManifestHealthy(root);
+  const manifestCheck = await ensureManifestHealthy(root);
+  if (!manifestCheck.ok) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: manifestCheck.path,
+      detail: manifestCheck.detail,
+    };
+  }
   const collectionsFile = collectionsFilePath(root);
   const prevCollections =
     owningCollections.length > 0 ? await readOptionalFileUtf8(collectionsFile) : null;
 
-  const gitignoreChanged = await ensureTrashGitignoreLine(root);
+  let gitignoreChanged: boolean;
+  try {
+    gitignoreChanged = await ensureTrashGitignoreLine(root);
+  } catch (error) {
+    return { ok: false, reason: 'unreadable', path: GITIGNORE_FILE_NAME, ...detail(error) };
+  }
   const changedPaths: string[] = [];
   if (gitignoreChanged) {
     changedPaths.push(GITIGNORE_FILE_NAME);
@@ -502,7 +527,12 @@ export async function moveWorkToTrash(root: string, input: TrashInput): Promise<
       await restoreOptionalFileUtf8(collectionsFile, prevCollections);
     }
     await renameWithRetry(targetFile, sourceFile).catch(() => undefined);
-    throw error;
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: toPosix(relative(root, trashManifestPath(root))),
+      ...detail(error),
+    };
   }
   return { ok: true, record: outcome.record };
 }
@@ -558,10 +588,23 @@ export async function moveCollectionToTrash(
   }
 
   // —— 前置健康检查：先确认 manifest 未损坏，再动盘 ——
-  await ensureManifestHealthy(root);
+  const manifestCheck = await ensureManifestHealthy(root);
+  if (!manifestCheck.ok) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: manifestCheck.path,
+      detail: manifestCheck.detail,
+    };
+  }
   const prevCollections = await readOptionalFileUtf8(collectionsFile);
 
-  const gitignoreChanged = await ensureTrashGitignoreLine(root);
+  let gitignoreChanged: boolean;
+  try {
+    gitignoreChanged = await ensureTrashGitignoreLine(root);
+  } catch (error) {
+    return { ok: false, reason: 'unreadable', path: GITIGNORE_FILE_NAME, ...detail(error) };
+  }
   const changedPaths: string[] = [];
   if (gitignoreChanged) {
     changedPaths.push(GITIGNORE_FILE_NAME);
@@ -588,8 +631,7 @@ export async function moveCollectionToTrash(
   } catch (error) {
     await restoreOptionalFileUtf8(snapshotFile, prevSnapshot);
     if (!prevSnapshot.existed) {
-      const { unlink } = await import('node:fs/promises');
-      await unlink(snapshotFile).catch(() => undefined);
+      await unlinkWithRetry(snapshotFile).catch(() => undefined);
     }
     return { ok: false, reason: 'unreadable', path: collectionsRelative, ...detail(error) };
   }
@@ -621,10 +663,14 @@ export async function moveCollectionToTrash(
     if (prevSnapshot.existed) {
       await restoreOptionalFileUtf8(snapshotFile, prevSnapshot);
     } else {
-      const { unlink } = await import('node:fs/promises');
-      await unlink(snapshotFile).catch(() => undefined);
+      await unlinkWithRetry(snapshotFile).catch(() => undefined);
     }
-    throw error;
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: toPosix(relative(root, trashManifestPath(root))),
+      ...detail(error),
+    };
   }
   return { ok: true, record: outcome.record };
 }
@@ -684,11 +730,24 @@ export async function movePageToTrash(root: string, input: TrashInput): Promise<
   });
 
   // —— 前置健康检查：先确认 manifest 未损坏，再动盘 ——
-  await ensureManifestHealthy(root);
+  const manifestCheck = await ensureManifestHealthy(root);
+  if (!manifestCheck.ok) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: manifestCheck.path,
+      detail: manifestCheck.detail,
+    };
+  }
   const projectFile = projectFilePath(root);
   const prevProject = navigationSlots.length > 0 ? await readOptionalFileUtf8(projectFile) : null;
 
-  const gitignoreChanged = await ensureTrashGitignoreLine(root);
+  let gitignoreChanged: boolean;
+  try {
+    gitignoreChanged = await ensureTrashGitignoreLine(root);
+  } catch (error) {
+    return { ok: false, reason: 'unreadable', path: GITIGNORE_FILE_NAME, ...detail(error) };
+  }
   const changedPaths: string[] = [];
   if (gitignoreChanged) {
     changedPaths.push(GITIGNORE_FILE_NAME);
@@ -747,7 +806,12 @@ export async function movePageToTrash(root: string, input: TrashInput): Promise<
       await restoreOptionalFileUtf8(projectFile, prevProject);
     }
     await renameWithRetry(targetFile, sourceFile).catch(() => undefined);
-    throw error;
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: toPosix(relative(root, trashManifestPath(root))),
+      ...detail(error),
+    };
   }
   return { ok: true, record: outcome.record };
 }
@@ -846,17 +910,21 @@ async function scanPages(root: string): Promise<ScannedPage[]> {
           }
           const blockLink = blockMap['blockLink'];
           if (typeof blockLink === 'object' && blockLink !== null && !Array.isArray(blockLink)) {
-            const linkTarget = (blockLink as Record<string, unknown>)['target'];
-            if (typeof linkTarget === 'object' && linkTarget !== null) {
-              const t = linkTarget as Record<string, unknown>;
-              if (t['type'] === 'work' && typeof t['workId'] === 'string') {
-                fixedWorkIds.push(t['workId']);
-              } else if (
-                (t['type'] === 'page' || t['type'] === 'block-anchor') &&
-                typeof t['pageId'] === 'string'
-              ) {
-                catalogPageTargets.push(t['pageId']);
-              }
+            const linkRecord = blockLink as Record<string, unknown>;
+            const wrappedTarget = linkRecord['target'];
+            const t =
+              typeof wrappedTarget === 'object' &&
+              wrappedTarget !== null &&
+              !Array.isArray(wrappedTarget)
+                ? (wrappedTarget as Record<string, unknown>)
+                : linkRecord;
+            if (t['type'] === 'work' && typeof t['workId'] === 'string') {
+              fixedWorkIds.push(t['workId']);
+            } else if (
+              (t['type'] === 'page' || t['type'] === 'block-anchor') &&
+              typeof t['pageId'] === 'string'
+            ) {
+              catalogPageTargets.push(t['pageId']);
             }
           }
           if (
@@ -982,7 +1050,7 @@ async function findSeriesOwningAsset(root: string, assetId: string): Promise<str
       continue;
     }
     const map = front as Record<string, unknown>;
-    if (map['kind'] !== 'series' || !Array.isArray(map['members'])) {
+    if (map['kind'] !== 'series' || map['withdrawn'] === true || !Array.isArray(map['members'])) {
       continue;
     }
     if (map['members'].includes(assetId)) {

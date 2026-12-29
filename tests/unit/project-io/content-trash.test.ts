@@ -518,10 +518,23 @@ describe('unified content trash primitives (ADR-0121)', () => {
         .ok,
     ).toBe(true);
 
-    // 正常单条清理作品
+    // 正常单条清理作品：应同步从 project.addresses 全语言摘除该作品 ID（W-10）
     const purgedWork = await purgeTrashedContent(root, 'work', WORK_2);
-    expect(purgedWork).toEqual({ ok: true, kind: 'work', id: WORK_2, removedFile: true });
+    expect(purgedWork).toEqual({
+      ok: true,
+      kind: 'work',
+      id: WORK_2,
+      removedFile: true,
+      changedPaths: [PROJECT_FILE_NAME],
+    });
     expect(existsSync(join(trashContentEntityPath(root, 'works'), `${WORK_2}.md`))).toBe(false);
+    const docAfterPurge = await readProjectDocument(root);
+    expect(docAfterPurge.ok).toBe(true);
+    if (docAfterPurge.ok) {
+      expect(docAfterPurge.value.value.addresses['zh-CN']?.[WORK_2]).toBeUndefined();
+      expect(docAfterPurge.value.value.addresses['en']?.[WORK_2]).toBeUndefined();
+      expect(docAfterPurge.value.value.addresses['zh-CN']?.[WORK_1]).toBe('morning-mist');
+    }
     // 活动作品库不受影响
     expect(existsSync(join(worksDirPath(root), `${WORK_1}.md`))).toBe(true);
 
@@ -535,6 +548,7 @@ describe('unified content trash primitives (ADR-0121)', () => {
       kind: 'collection',
       id: COL_CHILD,
       removedFile: false,
+      changedPaths: [],
     });
     expect((await readTrashManifest(root)) ?? []).toHaveLength(0);
 
@@ -663,6 +677,126 @@ describe('unified content trash primitives (ADR-0121)', () => {
       const assigned = afterDoc.value.value.addresses['zh-CN']?.[PAGE_CHILD];
       expect(typeof assigned).toBe('string');
       expect((assigned ?? '').length).toBeLessThanOrEqual(60);
+    }
+  });
+
+  it('W-13 & W-41: validates coverAssetId in members, prunes orphan sceneNotes, respects D-021 locales, marks duplicate manifest entries restored, and deduplicates collection workIds', async () => {
+    const root = await makeTempDir('content-trash-w13-w41', dirs);
+    await seedV2Site(root);
+
+    // 1. W-41 D-021: WORK_2 仅发布在 zh-CN（en 无地址），恢复后不得自动往 en 塞新地址
+    const projPath = join(root, PROJECT_FILE_NAME);
+    const proj = JSON.parse(await readFile(projPath, 'utf8')) as ProjectV2;
+    delete proj.addresses['en']![WORK_2];
+    await writeFile(projPath, canonicalJson(proj), 'utf8');
+    expect(
+      (await moveWorkToTrash(root, { id: WORK_2, deletedAt: '2026-12-22T01:00:00.000Z' })).ok,
+    ).toBe(true);
+    // 人为塞入重复活动条目验证恢复时全部标 restored: true
+    const m1 = (await readTrashManifest(root)) ?? [];
+    await writeFile(
+      trashManifestPath(root),
+      canonicalJson([{ ...m1[0]!, deletedAt: '2026-12-22T00:30:00.000Z' }, ...m1]),
+      'utf8',
+    );
+    const rWork2 = await restoreWorkFromTrash(root, WORK_2, {
+      restoredAt: '2026-12-22T01:05:00.000Z',
+    });
+    expect(rWork2.ok).toBe(true);
+    const afterWork2Doc = await readProjectDocument(root);
+    expect(afterWork2Doc.ok).toBe(true);
+    if (afterWork2Doc.ok) {
+      expect(afterWork2Doc.value.value.addresses['zh-CN']?.[WORK_2]).toBe('dusk-harbor');
+      expect(afterWork2Doc.value.value.addresses['en']?.[WORK_2]).toBeUndefined();
+    }
+    expect((await listTrashedItems(root, { kind: 'work' })).items).toHaveLength(0);
+
+    // 2. W-13: 恢复组照时自动清理已脱离 members / 已消失原片的 sceneNotes 与 sceneNotesLocalized
+    const ghostAsset = '01J9Z6Q8V3XK2M4N5P7R9T1W9Z';
+    await writeFile(
+      join(worksDirPath(root), `${WORK_SERIES}.md`),
+      writeFrontMatter(
+        {
+          id: WORK_SERIES,
+          kind: 'series',
+          title: '雨夜组照',
+          text: {},
+          customFields: [],
+          createdAt: '2026-12-01T00:00:00.000Z',
+          members: [ASSET_1, ASSET_2],
+          coverAssetId: ASSET_1,
+          sceneNotes: { [ASSET_1]: '有效备注', [ghostAsset]: '已清理原片备注' },
+          sceneNotesLocalized: {
+            [ASSET_1]: { en: 'Valid note' },
+            [ASSET_RAW]: { en: 'Not in members' },
+          },
+        },
+        '保留正文',
+      ),
+      'utf8',
+    );
+    expect(
+      (await moveWorkToTrash(root, { id: WORK_SERIES, deletedAt: '2026-12-22T02:00:00.000Z' })).ok,
+    ).toBe(true);
+    const rSeries = await restoreWorkFromTrash(root, WORK_SERIES, {
+      restoredAt: '2026-12-22T02:05:00.000Z',
+    });
+    expect(rSeries.ok).toBe(true);
+    if (rSeries.ok && rSeries.work.kind === 'series') {
+      expect(rSeries.work.sceneNotes).toEqual({ [ASSET_1]: '有效备注' });
+      expect(rSeries.work.sceneNotesLocalized).toEqual({ [ASSET_1]: { en: 'Valid note' } });
+    }
+    const diskSeries = await readFile(join(worksDirPath(root), `${WORK_SERIES}.md`), 'utf8');
+    expect(readFrontMatterBody(diskSeries).trim()).toBe('保留正文');
+    expect(existsSync(join(trashContentEntityPath(root, 'works'), `${WORK_SERIES}.md`))).toBe(
+      false,
+    );
+
+    // 3. W-13: coverAssetId 不在 members 内时拒绝恢复
+    await writeFile(
+      join(worksDirPath(root), `${WORK_SERIES}.md`),
+      writeFrontMatter(
+        {
+          id: WORK_SERIES,
+          kind: 'series',
+          title: '坏封面组照',
+          text: {},
+          customFields: [],
+          createdAt: '2026-12-01T00:00:00.000Z',
+          members: [ASSET_1, ASSET_2],
+          coverAssetId: ASSET_RAW,
+          sceneNotes: {},
+        },
+        '',
+      ),
+      'utf8',
+    );
+    expect(
+      (await moveWorkToTrash(root, { id: WORK_SERIES, deletedAt: '2026-12-22T02:10:00.000Z' })).ok,
+    ).toBe(true);
+    const badCover = await restoreWorkFromTrash(root, WORK_SERIES);
+    expect(badCover.ok).toBe(false);
+    if (!badCover.ok) {
+      expect(badCover.reason).toBe('unreadable');
+    }
+
+    // 4. W-41: 合集恢复去重重复 workIds
+    expect(
+      (await moveCollectionToTrash(root, { id: COL_CHILD, deletedAt: '2026-12-22T03:00:00.000Z' }))
+        .ok,
+    ).toBe(true);
+    const colSnapPath = join(trashContentEntityPath(root, 'collections'), `${COL_CHILD}.json`);
+    const colSnap = JSON.parse(await readFile(colSnapPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(
+      colSnapPath,
+      canonicalJson({ ...colSnap, workIds: [WORK_1, WORK_1, WORK_2, WORK_2] }),
+      'utf8',
+    );
+    const rCol = await restoreCollectionFromTrash(root, COL_CHILD);
+    expect(rCol.ok).toBe(true);
+    if (rCol.ok) {
+      expect(rCol.reattachedWorkIds).toEqual([WORK_1, WORK_2]);
+      expect(rCol.collection.workIds).toEqual([WORK_1, WORK_2]);
     }
   });
 });

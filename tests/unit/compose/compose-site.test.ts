@@ -327,7 +327,7 @@ describe('composeSite', () => {
     expect(movedPage?.path).toBe('photos/index.html');
   });
 
-  it('旧地址页结转：第三次改地址保留最近两次的旧 slug，movedTo 不重算', async () => {
+  it('旧地址页结转：第三次改地址保留最近两次的旧 slug 并指向当前现行产物，第四次封顶丢弃最旧别名（W-42）', async () => {
     const first = finalize(await compose());
     const photosProject = makeProject();
     const zh = photosProject.addresses['zh'];
@@ -350,12 +350,41 @@ describe('composeSite', () => {
 
     const carried = aliases.find((page) => page.address === 'gallery');
     expect(carried?.movedTo).toEqual({
-      address: 'photos',
-      path: 'photos/index.html',
+      address: 'portfolio',
+      path: 'portfolio/index.html',
       title: '展列',
     });
     const fresh = aliases.find((page) => page.address === 'photos');
     expect(fresh?.movedTo?.address).toBe('portfolio');
+
+    // 第四次改地址：每实体封顶保留 2 个 moved-alias（必含最新移走的 portfolio，不无限累积），且全部指向现行 archive
+    const thirdManifest = finalize(third);
+    const archiveProject = makeProject();
+    archiveProject.addresses['zh']![IDS.pageGallery] = 'archive';
+    const fourth = await compose(
+      makeComposeInput({ project: archiveProject, prevManifest: thirdManifest }),
+    );
+    const fourthAliases = fourth.pages.filter((page) => page.kind === 'moved-alias');
+    expect(fourthAliases).toHaveLength(2);
+    expect(fourthAliases.map((page) => page.address)).toContain('portfolio');
+    expect(fourthAliases.every((page) => page.movedTo?.address === 'archive')).toBe(true);
+
+    // 撤下实体不生成也不结转 moved-alias
+    const withdrawnPages = defaultPages().map((page) =>
+      page.id === IDS.pageGallery ? { ...page, withdrawn: true } : page,
+    );
+    const withdrawnRes = await compose(
+      makeComposeInput({
+        project: archiveProject,
+        pages: withdrawnPages,
+        prevManifest: thirdManifest,
+      }),
+    );
+    expect(
+      withdrawnRes.pages.filter(
+        (page) => page.id === IDS.pageGallery && page.kind === 'moved-alias',
+      ),
+    ).toEqual([]);
   });
 
   it('目录目标缺失：warning 进 ComposedSite.warnings，目标地址为 null', async () => {
@@ -533,6 +562,34 @@ describe('composeSite', () => {
       }),
     );
     expect(pageById(mixed, IDS.pageHome)?.moduleData[0]?.entries[0]?.count).toBe(1);
+  });
+
+  it('W-44：目录计数支持 includeDescendants 递归后代、去重并忽略悬空 workId', async () => {
+    const homeCatalog = catalogModule([
+      catalogEntry({
+        title: '全展列',
+        target: { kind: 'page', pageId: IDS.pageGallery },
+        showCount: true,
+      }),
+    ]);
+    const pages = [
+      makePage(IDS.pageHome, 'home', '首页', [homeCatalog]),
+      makePage(IDS.pageGallery, 'gallery', '展列', [galleryModule(IDS.collectionRoot, true)]),
+    ];
+    const site = await compose(
+      makeComposeInput({
+        pages,
+        collections: [
+          makeCollection(IDS.collectionRoot, null, [
+            IDS.workSingle,
+            IDS.workSingle,
+            '01ARZ3NDEKTSV4RRFFQ69G5FZZ',
+          ]),
+          makeCollection(IDS.collectionChild, IDS.collectionRoot, [IDS.workSeries, IDS.workSingle]),
+        ],
+      }),
+    );
+    expect(pageById(site, IDS.pageHome)?.moduleData[0]?.entries[0]?.count).toBe(2);
   });
 
   it('删除页面落点：旧地址产物为 withdrawn 说明页，不进导航，manifest 含该产物（ADR-0041 §2.1）', async () => {
@@ -796,5 +853,34 @@ describe('composeSite', () => {
     );
     expect(pageById(occupied, IDS.workSingle)).toBeUndefined();
     expect(occupied.pages.filter((page) => page.address === 'photo-one')).toHaveLength(1);
+  });
+
+  it('W-42：删除作品落点跳过已撤下的合集', async () => {
+    const project = makeProject();
+    project.addresses['zh']![IDS.pageCollection] = 'col-page';
+    const site = await compose(
+      makeComposeInput({
+        project,
+        pages: [
+          makePage(IDS.pageCollection, 'gallery', '撤下合集页', [
+            galleryModule(IDS.collectionRoot),
+          ]),
+        ],
+        works: [],
+        collections: [makeCollection(IDS.collectionRoot, null, [], '已撤下合集', true)],
+        assets: [],
+        deletedWorks: [
+          {
+            id: IDS.workSingle,
+            title: '单图作品',
+            assetId: null,
+            collectionIds: [IDS.collectionRoot],
+          },
+        ],
+      }),
+    );
+    const landing = pageById(site, IDS.workSingle);
+    expect(landing?.kind).toBe('withdrawn');
+    expect(landing?.movedTo).toBeNull();
   });
 });
