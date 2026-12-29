@@ -8,19 +8,24 @@ import type { ChangeEvent, ReactElement } from 'react';
 import { CheckIcon, PhotoIcon, SearchIcon } from '@psb/ui-kit';
 
 import { interpolate, pickText, useUiLanguage, type Locale } from '../../app/messages.js';
+import { countGraphemes, TITLE_LIMIT } from '../../app/title.js';
 import { useStudioClient } from '../../data/context.js';
 import type {
   AssetSummaryView,
   CollectionSummaryView,
   ErrorKind,
+  Localized,
   WorkSummaryView,
 } from '../../data/types.js';
+import { fileNameOf } from '../library/library-filter.js';
 import { u3Copy } from '../library/u3-copy.js';
 import { explainStudioFailure, useReadOnlyLock } from '../library/use-readonly-lock.js';
 import { useSafeAssetImageUrl } from '../library/use-safe-image.js';
+import { focalPointToObjectPosition } from '../media/media-adjustments-model.js';
 import { CollectionsView } from './CollectionsView.js';
 import type {
   CollectionDeleteStrategy,
+  CollectionWorksUpdateResult,
   CollectionsDeleteState,
   CollectionsOutcome,
 } from './CollectionsView.js';
@@ -40,6 +45,7 @@ export interface CollectionsPageProps {
   readonly assets?: readonly AssetSummaryView[];
   readonly locales?: readonly string[];
   readonly sourceLocale?: string;
+  readonly readOnly?: boolean;
   readonly onSaved?: () => void;
 }
 
@@ -115,10 +121,34 @@ function collectDeletePostOrder(
   return order;
 }
 
+function copyRawLocalizedNames(
+  map: Partial<Readonly<Record<string, string>>> | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (map === undefined) {
+    return out;
+  }
+  for (const [loc, val] of Object.entries(map)) {
+    if (typeof val === 'string') {
+      out[loc] = val;
+    }
+  }
+  return out;
+}
+
+function matchesLocalizedQuery(map: Localized<string> | undefined, needle: string): boolean {
+  if (map === undefined) {
+    return false;
+  }
+  return Object.values(map).some(
+    (val) => typeof val === 'string' && val.toLowerCase().includes(needle),
+  );
+}
+
 export function CollectionsPage(props: CollectionsPageProps): ReactElement {
   const client = useStudioClient();
   const { collections, works, onSaved } = props;
-  const { locked: readOnly } = useReadOnlyLock(client);
+  const { locked: readOnly } = useReadOnlyLock(client, props.readOnly === true);
   const [loadedLocales, setLoadedLocales] = useState<readonly string[]>(['zh-CN']);
   const [loadedSourceLocale, setLoadedSourceLocale] = useState<string>('zh-CN');
 
@@ -226,10 +256,9 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
     if (selected === null) {
       return;
     }
+    const rawLocalized = copyRawLocalizedNames(renameLocalizedDraft);
     const nextLocalized =
-      sourceLocale in renameLocalizedDraft
-        ? { ...cleanLocalizedNames(renameLocalizedDraft), [sourceLocale]: value }
-        : cleanLocalizedNames(renameLocalizedDraft);
+      sourceLocale in rawLocalized ? { ...rawLocalized, [sourceLocale]: value } : rawLocalized;
     setDraftOverride({
       collectionId: selected.id,
       snapshotName: selected.name,
@@ -245,9 +274,7 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
     if (selected === null) {
       return;
     }
-    const nextLocalized: Record<string, string> = {
-      ...cleanLocalizedNames(renameLocalizedDraft),
-    };
+    const nextLocalized = copyRawLocalizedNames(renameLocalizedDraft);
     if (value.length === 0) {
       delete nextLocalized[locale];
     } else {
@@ -264,6 +291,10 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
     });
   };
 
+  const handleResetRenameDraft = (): void => {
+    setDraftOverride(null);
+  };
+
   const setReparentDraftValue = (value: string): void => {
     if (selected === null) {
       return;
@@ -274,7 +305,7 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
       snapshotNameLocalizedKey: selectedNameLocalizedKey,
       snapshotParentId: selected.parentId,
       rename: renameDraft,
-      renameLocalized: cleanLocalizedNames(renameLocalizedDraft),
+      renameLocalized: copyRawLocalizedNames(renameLocalizedDraft),
       reparent: value,
     });
   };
@@ -320,7 +351,7 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
       return;
     }
     const name = createName.trim();
-    if (name.length === 0 || creating) {
+    if (name.length === 0 || countGraphemes(name) > TITLE_LIMIT || creating) {
       return;
     }
     setCreating(true);
@@ -346,11 +377,20 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
     }
     const name = renameDraft.trim();
     const cleanedLocalized = cleanLocalizedNames(renameLocalizedDraft);
+    const overLocalized = Object.values(cleanedLocalized).some(
+      (val) => countGraphemes(val) > TITLE_LIMIT,
+    );
     const prevLocalizedKey = canonicalLocalizedKey(selected.nameLocalized);
     const nextLocalizedKey = canonicalLocalizedKey(cleanedLocalized);
     const nameChanged = name !== selected.name;
     const localizedChanged = nextLocalizedKey !== prevLocalizedKey;
-    if (name.length === 0 || (!nameChanged && !localizedChanged) || opSaving) {
+    if (
+      name.length === 0 ||
+      countGraphemes(name) > TITLE_LIMIT ||
+      overLocalized ||
+      (!nameChanged && !localizedChanged) ||
+      opSaving
+    ) {
       return;
     }
     const patch: Record<string, unknown> = { name };
@@ -414,36 +454,31 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
     if (readOnly || opSaving) {
       return;
     }
-    const pair = swapSiblings(collections, id, direction);
-    const first = pair[0];
-    const second = pair[1];
-    if (first === undefined || second === undefined) {
+    const patches = swapSiblings(collections, id, direction);
+    if (patches.length === 0) {
       return;
     }
     setOpSaving(true);
     setOutcome(null);
     void (async () => {
-      const firstResult = await client.saveCollection(first.id, { order: first.order });
-      if (!firstResult.ok) {
-        setOpSaving(false);
-        setOutcome({
-          kind: 'failed',
-          errorKind: firstResult.errorKind,
-          detail: explainStudioFailure(firstResult),
-        });
-        return;
+      let mutated = false;
+      for (const patch of patches) {
+        const res = await client.saveCollection(patch.id, { order: patch.order });
+        if (!res.ok) {
+          setOpSaving(false);
+          setOutcome({
+            kind: 'failed',
+            errorKind: res.errorKind,
+            detail: explainStudioFailure(res),
+          });
+          if (mutated) {
+            onSaved?.();
+          }
+          return;
+        }
+        mutated = true;
       }
-      const secondResult = await client.saveCollection(second.id, { order: second.order });
       setOpSaving(false);
-      if (!secondResult.ok) {
-        setOutcome({
-          kind: 'failed',
-          errorKind: secondResult.errorKind,
-          detail: explainStudioFailure(secondResult),
-        });
-        onSaved?.();
-        return;
-      }
       setOutcome({ kind: 'saved' });
       onSaved?.();
     })();
@@ -499,13 +534,13 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
   const handleUpdateCollectionWorks = async (
     collectionId: string,
     nextWorkIds: readonly string[],
-  ): Promise<boolean> => {
+  ): Promise<CollectionWorksUpdateResult> => {
     if (readOnly || opSaving) {
-      return false;
+      return { ok: false };
     }
     const target = collections.find((c) => c.id === collectionId);
     if (target === undefined) {
-      return false;
+      return { ok: false };
     }
     const currentSet = new Set(target.workIds);
     const nextSet = new Set(nextWorkIds);
@@ -528,51 +563,33 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
       });
       setOpSaving(false);
       if (!assignRes.ok) {
+        const detail = explainStudioFailure(assignRes);
         setOutcome({
           kind: 'failed',
           errorKind: assignRes.errorKind,
-          detail: explainStudioFailure(assignRes),
+          detail,
         });
-        return false;
+        return { ok: false, error: detail };
       }
       setOutcome({ kind: 'saved' });
       onSaved?.();
-      return true;
-    }
-
-    if (added.length > 0) {
-      const assignRes = await client.assignTopic({
-        collectionId,
-        mode: 'works',
-        ids: added,
-      });
-      if (!assignRes.ok) {
-        setOpSaving(false);
-        setOutcome({
-          kind: 'failed',
-          errorKind: assignRes.errorKind,
-          detail: explainStudioFailure(assignRes),
-        });
-        return false;
-      }
+      return { ok: true };
     }
 
     const saveRes = await client.saveCollection(collectionId, { workIds: nextWorkIds });
     setOpSaving(false);
     if (!saveRes.ok) {
+      const detail = explainStudioFailure(saveRes);
       setOutcome({
         kind: 'failed',
         errorKind: saveRes.errorKind,
-        detail: explainStudioFailure(saveRes),
+        detail,
       });
-      if (added.length > 0) {
-        onSaved?.();
-      }
-      return false;
+      return { ok: false, error: detail };
     }
     setOutcome({ kind: 'saved' });
     onSaved?.();
-    return true;
+    return { ok: true };
   };
 
   const handleQuickAssignWork = async (workId: string, collectionId: string): Promise<boolean> => {
@@ -619,9 +636,22 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
 
     setDeleteState({ collectionId: targetId, value: { phase: 'running' } });
 
-    // 删除前先检查页面引用（BUG-061）：避免先改了子合集父级或删掉部分子合集后，父合集却因被页面引用而失败留下半残状态。
-    const stateRes = await client.state().catch(() => null);
-    if (stateRes !== null && stateRes.ok && (stateRes.value.pages?.length ?? 0) > 0) {
+    // 删除前先检查页面引用（BUG-061）：读取失败时一律 fail-closed，绝不在跳过校验后先改动子合集。
+    let stateRes: Awaited<ReturnType<typeof client.state>>;
+    try {
+      stateRes = await client.state();
+    } catch {
+      setDeleteState({ collectionId: targetId, value: { phase: 'failed', errorKind: 'env' } });
+      return;
+    }
+    if (!stateRes.ok) {
+      setDeleteState({
+        collectionId: targetId,
+        value: { phase: 'failed', errorKind: stateRes.errorKind },
+      });
+      return;
+    }
+    if ((stateRes.value.pages?.length ?? 0) > 0 && typeof client.getPageContent === 'function') {
       const referencedPaths: string[] = [];
       const hasCollectionRef = (value: unknown, ids: ReadonlySet<string>): boolean => {
         if (typeof value !== 'object' || value === null) return false;
@@ -633,12 +663,21 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
         return Object.values(rec).some((child) => hasCollectionRef(child, ids));
       };
       for (const page of stateRes.value.pages ?? []) {
-        const contentRes = await client.getPageContent(page.id).catch(() => null);
-        if (
-          contentRes !== null &&
-          contentRes.ok &&
-          hasCollectionRef(contentRes.value.frontmatter, removedSet)
-        ) {
+        let contentRes: Awaited<ReturnType<typeof client.getPageContent>>;
+        try {
+          contentRes = await client.getPageContent(page.id);
+        } catch {
+          setDeleteState({ collectionId: targetId, value: { phase: 'failed', errorKind: 'env' } });
+          return;
+        }
+        if (!contentRes.ok) {
+          setDeleteState({
+            collectionId: targetId,
+            value: { phase: 'failed', errorKind: contentRes.errorKind },
+          });
+          return;
+        }
+        if (hasCollectionRef(contentRes.value.frontmatter, removedSet)) {
           referencedPaths.push(`content/pages/${page.id}.md`);
         }
       }
@@ -781,13 +820,15 @@ export function CollectionsPage(props: CollectionsPageProps): ReactElement {
       locales={locales}
       sourceLocale={sourceLocale}
       renameDraft={renameDraft}
-      renameLocalizedDraft={cleanLocalizedNames(renameLocalizedDraft)}
+      renameLocalizedDraft={copyRawLocalizedNames(renameLocalizedDraft)}
       onRenameLocalizedDraftChange={setRenameLocalizedDraftValue}
+      onResetRenameDraft={handleResetRenameDraft}
       reparentDraft={reparentDraft}
       reparentOptions={selectedReparentOptions}
       rows={rows}
       selected={selectedView}
       selectedId={effectiveSelectedId}
+      assets={props.assets}
       workSummaries={works}
       works={works.map((work) => ({ id: work.id, title: work.title }))}
     />
@@ -863,10 +904,15 @@ export function TopicAssignmentPanel(props: TopicAssignmentPanelProps): ReactEle
     () =>
       new Set(
         props.works
+          .filter((work) => work.kind === 'single')
           .map((work) => work.coverAssetId)
           .filter((id): id is string => typeof id === 'string'),
       ),
     [props.works],
+  );
+  const assetById = useMemo(
+    () => new Map(props.assets.map((asset) => [asset.id, asset])),
+    [props.assets],
   );
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -876,28 +922,45 @@ export function TopicAssignmentPanel(props: TopicAssignmentPanelProps): ReactEle
       return props.works
         .filter(
           (work) =>
-            normalizedQuery.length === 0 || work.title.toLowerCase().includes(normalizedQuery),
+            normalizedQuery.length === 0 ||
+            work.title.toLowerCase().includes(normalizedQuery) ||
+            matchesLocalizedQuery(work.titleLocalized, normalizedQuery),
         )
-        .map((work) => ({
-          id: work.id,
-          assetId: work.coverAssetId,
-          title: work.title.trim().length > 0 ? work.title : copy.common.untitledWork,
-          kindLabel: work.kind === 'series' ? copy.media.kindSeries : copy.media.kindSingle,
-          assigned: assignedSet.has(work.id),
-        }));
+        .map((work) => {
+          const coverAsset =
+            work.coverAssetId !== null ? assetById.get(work.coverAssetId) : undefined;
+          return {
+            id: work.id,
+            assetId:
+              work.coverAssetId !== null && (assetById.size === 0 || coverAsset !== undefined)
+                ? work.coverAssetId
+                : null,
+            mime: coverAsset?.mime,
+            focalPoint: coverAsset?.focalPoint,
+            title: work.title.trim().length > 0 ? work.title : copy.common.untitledWork,
+            kindLabel: work.kind === 'series' ? copy.media.kindSeries : copy.media.kindSingle,
+            assigned: assignedSet.has(work.id),
+          };
+        });
     }
+    const imageAssets = props.assets.filter((asset) => asset.mime.startsWith('image/'));
     const baseAssets =
-      mode === 'single'
-        ? props.assets.filter((asset) => !usedAssetIds.has(asset.id))
-        : props.assets;
+      mode === 'single' ? imageAssets.filter((asset) => !usedAssetIds.has(asset.id)) : imageAssets;
     return baseAssets
       .filter(
         (asset) =>
-          normalizedQuery.length === 0 || asset.title.toLowerCase().includes(normalizedQuery),
+          normalizedQuery.length === 0 ||
+          asset.title.toLowerCase().includes(normalizedQuery) ||
+          fileNameOf(asset.path).toLowerCase().includes(normalizedQuery) ||
+          matchesLocalizedQuery(asset.titleLocalized, normalizedQuery) ||
+          matchesLocalizedQuery(asset.locationName, normalizedQuery) ||
+          matchesLocalizedQuery(asset.text, normalizedQuery),
       )
       .map((asset) => ({
         id: asset.id,
         assetId: asset.id,
+        mime: asset.mime,
+        focalPoint: asset.focalPoint,
         title: asset.title.trim().length > 0 ? asset.title : copy.common.untitledPhoto,
         kindLabel: `${asset.width}×${asset.height}`,
         assigned: false,
@@ -906,6 +969,7 @@ export function TopicAssignmentPanel(props: TopicAssignmentPanelProps): ReactEle
     mode,
     props.works,
     props.assets,
+    assetById,
     normalizedQuery,
     assignedSet,
     usedAssetIds,
@@ -1016,7 +1080,12 @@ export function TopicAssignmentPanel(props: TopicAssignmentPanelProps): ReactEle
                 type="button"
               >
                 <div className="picker-work-stage">
-                  <TopicCardThumb assetId={card.assetId} title={card.title} />
+                  <TopicCardThumb
+                    assetId={card.assetId}
+                    focalPoint={card.focalPoint}
+                    mime={card.mime}
+                    title={card.title}
+                  />
                   <span aria-hidden="true" className="picker-work-check">
                     {checked ? <CheckIcon size={12} /> : null}
                   </span>
@@ -1070,14 +1139,30 @@ export function TopicAssignmentPanel(props: TopicAssignmentPanelProps): ReactEle
 function TopicCardThumb(props: {
   readonly assetId: string | null;
   readonly title: string;
+  readonly mime?: string | undefined;
+  readonly focalPoint?: AssetSummaryView['focalPoint'];
 }): ReactElement {
-  const url = useSafeAssetImageUrl(props.assetId, 480);
-  if (url === null) {
+  const isVideo = props.mime?.startsWith('video/') ?? false;
+  const url = useSafeAssetImageUrl(isVideo ? null : props.assetId, 480);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (url === null || failedUrl === url) {
     return (
       <span aria-hidden="true" className="col-picker-stage-placeholder">
         <PhotoIcon size={20} />
       </span>
     );
   }
-  return <img alt={props.title} loading="lazy" src={url} />;
+  return (
+    <img
+      alt={props.title}
+      loading="lazy"
+      onError={() => setFailedUrl(url)}
+      src={url}
+      style={
+        props.focalPoint === undefined
+          ? undefined
+          : { objectPosition: focalPointToObjectPosition(props.focalPoint) }
+      }
+    />
+  );
 }

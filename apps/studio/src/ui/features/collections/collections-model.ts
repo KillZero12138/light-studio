@@ -200,15 +200,16 @@ export function swapSiblings(
     return [];
   }
   if (target.order === neighbor.order) {
-    return direction === 'up'
-      ? [
-          { id: target.id, order: index - 1 },
-          { id: neighbor.id, order: index },
-        ]
-      : [
-          { id: target.id, order: index + 1 },
-          { id: neighbor.id, order: index },
-        ];
+    const reordered = [...siblings];
+    reordered[index] = neighbor;
+    reordered[neighborIndex] = target;
+    const patches: OrderPatch[] = [];
+    reordered.forEach((sibling, nextOrder) => {
+      if (sibling.order !== nextOrder) {
+        patches.push({ id: sibling.id, order: nextOrder });
+      }
+    });
+    return patches;
   }
   return [
     { id: target.id, order: neighbor.order },

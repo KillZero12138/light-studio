@@ -24,6 +24,7 @@ import {
 
 import {
   enMessages,
+  formatLocaleList,
   interpolate,
   jaMessages,
   pickText,
@@ -50,6 +51,7 @@ import { u3Copy } from '../library/u3-copy.js';
 import { useSafeAssetImageUrl } from '../library/use-safe-image.js';
 import { localeDisplayName } from '../../components/site-locales-model.js';
 import { FocalPointEditor, PhotoRotationBar } from '../media/MediaAdjustmentControls.js';
+import { focalPointToObjectPosition } from '../media/media-adjustments-model.js';
 
 export interface CustomFieldItem {
   readonly key: string;
@@ -58,7 +60,8 @@ export interface CustomFieldItem {
 }
 
 export type WorkSaveOutcome =
-  Readonly<{ kind: 'saved' }> | Readonly<{ kind: 'failed'; errorKind: ErrorKind; path?: string }>;
+  | Readonly<{ kind: 'saved' }>
+  | Readonly<{ kind: 'failed'; errorKind: ErrorKind; path?: string; detail?: string }>;
 
 export type WorkEditorViewState =
   | Readonly<{ status: 'loading' }>
@@ -101,6 +104,8 @@ export interface WorkEditorStripItem {
   readonly workId: string;
   readonly title: string;
   readonly assetId: string | null;
+  readonly mime?: string | undefined;
+  readonly focalPoint?: AssetFocalPointView | undefined;
   readonly current: boolean;
 }
 
@@ -131,6 +136,7 @@ export interface WorkEditorViewProps {
   readonly onRescanExif?: () => void;
   readonly rescanningExif?: boolean;
   readonly rescanExifMessage?: string | null;
+  readonly assetPatchError?: string | null;
   readonly onTitleChange: (title: string) => void;
   readonly titleLocalized?: Readonly<Record<string, string>>;
   readonly onTitleLocalizedChange?: (locale: string, value: string) => void;
@@ -182,6 +188,7 @@ interface WorkEditorExtraText {
   readonly formatLabel: string;
   readonly stripHeading: string;
   readonly usagesHeading: string;
+  readonly overLimitOtherLocales: string;
 }
 
 const MESSAGES_BY_LOCALE: Readonly<Record<Locale, UiMessages>> = {
@@ -226,6 +233,7 @@ const EXTRA: Readonly<Record<Locale, WorkEditorExtraText>> = {
     formatLabel: '文件格式',
     stripHeading: '相邻作品',
     usagesHeading: '同时属于组照',
+    overLimitOtherLocales: '以下语言的标题超出 {limit} 字上限：{locales}',
   },
   'zh-TW': {
     zoomOpen: '檢視大圖',
@@ -261,6 +269,7 @@ const EXTRA: Readonly<Record<Locale, WorkEditorExtraText>> = {
     formatLabel: '檔案格式',
     stripHeading: '相鄰作品',
     usagesHeading: '同時屬於組照',
+    overLimitOtherLocales: '以下語言的標題超出 {limit} 字上限：{locales}',
   },
   en: {
     zoomOpen: 'Preview large',
@@ -296,6 +305,7 @@ const EXTRA: Readonly<Record<Locale, WorkEditorExtraText>> = {
     formatLabel: 'Format',
     stripHeading: 'Nearby works',
     usagesHeading: 'Also included in series',
+    overLimitOtherLocales: 'Title exceeds {limit} characters in: {locales}',
   },
   ja: {
     zoomOpen: '拡大プレビュー',
@@ -332,6 +342,7 @@ const EXTRA: Readonly<Record<Locale, WorkEditorExtraText>> = {
     formatLabel: 'ファイル形式',
     stripHeading: '前後の作品',
     usagesHeading: '含まれる組写真',
+    overLimitOtherLocales: '次の言語のタイトルが {limit} 文字の上限を超えています：{locales}',
   },
 };
 
@@ -377,8 +388,9 @@ const WORK_COPY_FALLBACK: Readonly<Record<Locale, WorkEditorCopySubset>> = {
       storySection: '作品文字与故事',
       captionLabel: '简短说明',
       captionPlaceholder: '简短的一两句话，适合画廊和图片下方展示…',
-      detailStoryLabel: '完整拍摄故事',
-      detailStoryPlaceholder: '记录当时的光线、灵感或完整创作过程（进入单页详情时显示）…',
+      detailStoryLabel: '工作台备注（仅本地留档，不随页面公开）',
+      detailStoryPlaceholder:
+        '记录拍摄手记、冲扫配方或私人备忘（仅保存在工作台，不会发布到公开网站页面）…',
       customFieldsSection: '展览附注信息',
       customFieldName: '栏位名称（如：媒介、冲扫）',
       customFieldValue: '填写内容',
@@ -403,8 +415,9 @@ const WORK_COPY_FALLBACK: Readonly<Record<Locale, WorkEditorCopySubset>> = {
       storySection: '作品文字與故事',
       captionLabel: '簡短說明',
       captionPlaceholder: '簡短的一兩句話，適合畫廊與圖片下方展示…',
-      detailStoryLabel: '完整拍攝故事',
-      detailStoryPlaceholder: '記錄當時的光線、靈感或完整創作過程（進入單頁詳情時顯示）…',
+      detailStoryLabel: '工作台備註（僅本機留檔，不隨頁面公開）',
+      detailStoryPlaceholder:
+        '記錄拍攝手記、沖掃配方或私人備忘（僅保存在工作台，不會發布到公開網站頁面）…',
       customFieldsSection: '展覽附註資訊',
       customFieldName: '欄位名稱（如：媒材、沖洗掃描）',
       customFieldValue: '填寫內容',
@@ -428,8 +441,9 @@ const WORK_COPY_FALLBACK: Readonly<Record<Locale, WorkEditorCopySubset>> = {
       storySection: 'Story & captions',
       captionLabel: 'Short caption',
       captionPlaceholder: 'Brief caption for galleries…',
-      detailStoryLabel: 'Full story',
-      detailStoryPlaceholder: 'Longer notes shown on the work detail page…',
+      detailStoryLabel: 'Studio notes (local archive only, not published)',
+      detailStoryPlaceholder:
+        'Record shoot notes, film recipes, or private memos (kept in Studio only; not published on site pages)…',
       customFieldsSection: 'Exhibition notes',
       customFieldName: 'Label (e.g. Medium)',
       customFieldValue: 'Value',
@@ -454,8 +468,9 @@ const WORK_COPY_FALLBACK: Readonly<Record<Locale, WorkEditorCopySubset>> = {
       storySection: '作品のテキストとストーリー',
       captionLabel: '短いキャプション',
       captionPlaceholder: 'ギャラリーや写真下部に添える 1〜2 行の解説…',
-      detailStoryLabel: '撮影ストーリー全文',
-      detailStoryPlaceholder: '撮影時の光や背景、制作ノートを記載（作品詳細ページに表示）…',
+      detailStoryLabel: 'スタジオメモ（ローカル保管のみ・公開ページ非表示）',
+      detailStoryPlaceholder:
+        '撮影メモや現像ノートなどの控えを記入（スタジオ内のみに保存され、公開ページには表示されません）…',
       customFieldsSection: '展示メタ項目',
       customFieldName: '項目名（例：技法・現像）',
       customFieldValue: '内容を入力',
@@ -574,12 +589,22 @@ export function WorkEditorView(props: WorkEditorViewProps): ReactElement {
         ? props.state.title
         : (props.titleLocalized?.[activeLocale] ?? '');
   const titleLength = countGraphemes(activeTitleValue);
-  const localizedTitleOverLimit = Object.values(props.titleLocalized ?? {}).some(
-    (val) => val.trim().length > 0 && countGraphemes(val) > TITLE_LIMIT,
-  );
-  const sourceTitleOverLimit =
-    props.state.status === 'ready' && countGraphemes(props.state.title) > TITLE_LIMIT;
-  const overLimit = titleLength > TITLE_LIMIT || sourceTitleOverLimit || localizedTitleOverLimit;
+  const activeTitleOverLimit = titleLength > TITLE_LIMIT;
+  const overLimitLocales: string[] = [];
+  if (props.state.status === 'ready') {
+    const candidateLocales = new Set<string>([
+      sourceLocale,
+      ...locales,
+      ...Object.keys(props.titleLocalized ?? {}),
+    ]);
+    for (const loc of candidateLocales) {
+      const val = loc === sourceLocale ? props.state.title : (props.titleLocalized?.[loc] ?? '');
+      if (val.trim().length > 0 && countGraphemes(val) > TITLE_LIMIT) {
+        overLimitLocales.push(loc);
+      }
+    }
+  }
+  const overLimit = activeTitleOverLimit || overLimitLocales.length > 0;
   const saving = props.state.status === 'ready' ? props.state.saving : false;
   const canSave = props.state.status === 'ready' && !readOnly && isDirty && !overLimit && !saving;
 
@@ -609,7 +634,7 @@ export function WorkEditorView(props: WorkEditorViewProps): ReactElement {
       : props.state.saving
         ? copy.common.saving
         : props.state.outcome?.kind === 'failed'
-          ? weMsg.errorKinds[props.state.outcome.errorKind]
+          ? (props.state.outcome.detail ?? weMsg.errorKinds[props.state.outcome.errorKind])
           : isDirty
             ? extra.dirtyLabel
             : props.state.savedAt !== undefined
@@ -685,9 +710,15 @@ export function WorkEditorView(props: WorkEditorViewProps): ReactElement {
       {props.state.status === 'ready' && props.state.outcome?.kind === 'failed' ? (
         <div className="ed-alert-bar" data-psb="work-save-error" role="alert">
           <span>
-            {`${weMsg.saveFailed}${msg.app.colon}${weMsg.errorKinds[props.state.outcome.errorKind]}`}
+            {`${weMsg.saveFailed}${msg.app.colon}${props.state.outcome.detail ?? weMsg.errorKinds[props.state.outcome.errorKind]}`}
             {props.state.outcome.path !== undefined ? ` (${props.state.outcome.path})` : ''}
           </span>
+        </div>
+      ) : null}
+
+      {props.assetPatchError !== undefined && props.assetPatchError !== null ? (
+        <div className="ed-alert-bar" data-psb="work-asset-error" role="alert">
+          <span>{props.assetPatchError}</span>
         </div>
       ) : null}
 
@@ -731,7 +762,9 @@ export function WorkEditorView(props: WorkEditorViewProps): ReactElement {
           onTitleChange={props.onTitleChange}
           onTitleLocalizedChange={props.onTitleLocalizedChange}
           onWithdrawnChange={props.onWithdrawnChange}
+          activeTitleOverLimit={activeTitleOverLimit}
           overLimit={overLimit}
+          overLimitLocales={overLimitLocales}
           photo={photo}
           readOnly={readOnly}
           rescanningExif={props.rescanningExif ?? false}
@@ -775,6 +808,7 @@ export function WorkEditorView(props: WorkEditorViewProps): ReactElement {
                 props.onReplaceAsset?.(assetId);
                 setReplaceOpen(false);
               }}
+              readOnly={readOnly}
             />,
             document.body,
           )
@@ -809,7 +843,9 @@ function ReadyWorkBody(props: {
   readonly locales: readonly string[];
   readonly readOnly: boolean;
   readonly titleLength: number;
+  readonly activeTitleOverLimit: boolean;
   readonly overLimit: boolean;
+  readonly overLimitLocales: readonly string[];
   readonly availableReplacementAssets: readonly WorkEditorPhoto[];
   readonly rescanningExif: boolean;
   readonly onTitleChange: (val: string) => void;
@@ -829,7 +865,10 @@ function ReadyWorkBody(props: {
 }): ReactElement {
   const { photo, state, copy, extra } = props;
   const weMsg = pickText(workEditorMessages, props.lang);
-  const heroUrl = useSafeAssetImageUrl(photo?.assetId ?? null, 960);
+  const isVideoHero = photo?.mime.startsWith('video/') ?? false;
+  const heroUrl = useSafeAssetImageUrl(photo === null || isVideoHero ? null : photo.assetId, 960);
+  const [heroFailedUrl, setHeroFailedUrl] = useState<string | null>(null);
+  const formDisabled = props.readOnly || state.saving;
   const customFields = state.customFields ?? [];
   const exifRows = buildExifRows(photo?.exif, extra.exifUnknown);
   const exifLabels: Readonly<Record<ExifDisplayFieldKey, string>> = {
@@ -882,7 +921,7 @@ function ReadyWorkBody(props: {
         <div className="ed-hero-box">
           {photo === null ? (
             <p className="media-empty-desc">{extra.noPhotoTitle}</p>
-          ) : heroUrl === null ? (
+          ) : heroUrl === null || heroFailedUrl === heroUrl ? (
             <span className="media-card-placeholder">
               <PhotoIcon size={36} weight="duotone" />
             </span>
@@ -894,7 +933,16 @@ function ReadyWorkBody(props: {
               onClick={props.onOpenLightbox}
               type="button"
             >
-              <img alt={state.title || fileNameOf(photo.path)} src={heroUrl} />
+              <img
+                alt={state.title || fileNameOf(photo.path)}
+                onError={() => setHeroFailedUrl(heroUrl)}
+                src={heroUrl}
+                style={
+                  photo.focalPoint === undefined
+                    ? undefined
+                    : { objectPosition: focalPointToObjectPosition(photo.focalPoint) }
+                }
+              />
             </button>
           )}
         </div>
@@ -916,7 +964,7 @@ function ReadyWorkBody(props: {
               <button
                 className="btn btn-sm"
                 data-psb="work-replace-photo"
-                disabled={props.readOnly}
+                disabled={formDisabled}
                 onClick={props.onOpenReplace}
                 type="button"
               >
@@ -964,9 +1012,9 @@ function ReadyWorkBody(props: {
               focalPoint={photo.focalPoint}
               height={photo.height}
               lang={props.lang}
-              onCommitFocalPoint={(focalPoint) => {
-                void props.onSaveAssetPatch?.(photo.assetId, { focalPoint });
-              }}
+              onCommitFocalPoint={(focalPoint) =>
+                props.onSaveAssetPatch?.(photo.assetId, { focalPoint })
+              }
               size="large"
               testPrefix="work"
               width={photo.width}
@@ -986,7 +1034,12 @@ function ReadyWorkBody(props: {
                     href={workEditorHash(item.workId)}
                     title={item.title || copy.common.untitledWork}
                   >
-                    <StripThumb assetId={item.assetId} title={item.title} />
+                    <StripThumb
+                      assetId={item.assetId}
+                      focalPoint={item.focalPoint}
+                      mime={item.mime}
+                      title={item.title}
+                    />
                   </a>
                 </li>
               ))}
@@ -1022,17 +1075,21 @@ function ReadyWorkBody(props: {
                   : (props.titleLocalized?.[loc] ?? '').trim().length > 0;
                 const filledCaption = (props.textLocalized?.[loc] ?? '').trim().length > 0;
                 const filled = filledTitle || filledCaption;
+                const isTabOver = props.overLimitLocales.includes(loc);
                 return (
                   <button
                     aria-selected={props.activeLocale === loc}
-                    className={`psb-locale-pill${props.activeLocale === loc ? ' is-active' : ''}`}
+                    className={`psb-locale-pill${props.activeLocale === loc ? ' is-active' : ''}${isTabOver ? ' is-over-limit' : ''}`}
+                    data-over-limit={isTabOver ? 'true' : undefined}
                     data-psb={`work-locale-tab-${loc}`}
                     key={loc}
                     onClick={() => props.onLocaleChange?.(loc)}
                     role="tab"
                     type="button"
                   >
-                    <span className={`psb-locale-dot${filled ? ' is-filled' : ''}`} />
+                    <span
+                      className={`psb-locale-dot${isTabOver ? ' is-over-limit' : filled ? ' is-filled' : ''}`}
+                    />
                     <span>{localeDisplayName(loc)}</span>
                   </button>
                 );
@@ -1054,15 +1111,18 @@ function ReadyWorkBody(props: {
           <label className="ed-field">
             <span className="ed-field-label">
               <span>{weMsg.titleLabel}</span>
-              <span className="ed-field-count" data-over={props.overLimit ? 'true' : 'false'}>
+              <span
+                className="ed-field-count"
+                data-over={props.activeTitleOverLimit ? 'true' : 'false'}
+              >
                 {`${props.titleLength} / ${TITLE_LIMIT}`}
               </span>
             </span>
             <input
-              aria-invalid={props.overLimit ? 'true' : undefined}
+              aria-invalid={props.activeTitleOverLimit ? 'true' : undefined}
               className="field-input"
               data-psb="work-title-input"
-              disabled={props.readOnly}
+              disabled={formDisabled}
               onChange={(event: ChangeEvent<HTMLInputElement>) => {
                 if (props.activeLocale === props.sourceLocale) {
                   props.onTitleChange(event.target.value);
@@ -1080,7 +1140,17 @@ function ReadyWorkBody(props: {
           </label>
           {props.overLimit ? (
             <p className="ed-status-text" data-tone="error" role="alert">
-              {interpolate(weMsg.titleLimit, { limit: TITLE_LIMIT })}
+              {props.activeTitleOverLimit
+                ? interpolate(weMsg.titleLimit, { limit: TITLE_LIMIT })
+                : interpolate(extra.overLimitOtherLocales, {
+                    limit: TITLE_LIMIT,
+                    locales: formatLocaleList(
+                      props.overLimitLocales
+                        .filter((loc) => loc !== props.activeLocale)
+                        .map((loc) => localeDisplayName(loc)),
+                      props.lang,
+                    ),
+                  })}
             </p>
           ) : null}
 
@@ -1090,7 +1160,7 @@ function ReadyWorkBody(props: {
               <input
                 checked={!(state.withdrawn ?? false)}
                 data-psb="work-visible-switch"
-                disabled={props.readOnly}
+                disabled={formDisabled}
                 onChange={(event: ChangeEvent<HTMLInputElement>) =>
                   props.onWithdrawnChange?.(!event.target.checked)
                 }
@@ -1120,7 +1190,7 @@ function ReadyWorkBody(props: {
               <textarea
                 className="field-input"
                 data-psb="work-caption-input"
-                disabled={props.readOnly}
+                disabled={formDisabled}
                 onChange={(event: ChangeEvent<HTMLTextAreaElement>) =>
                   props.onTextChange?.(event.target.value)
                 }
@@ -1136,7 +1206,7 @@ function ReadyWorkBody(props: {
             <textarea
               className="field-input"
               data-psb="work-body-input"
-              disabled={props.readOnly}
+              disabled={formDisabled}
               onChange={(event: ChangeEvent<HTMLTextAreaElement>) =>
                 props.onBodyChange(event.target.value)
               }
@@ -1154,7 +1224,7 @@ function ReadyWorkBody(props: {
               <button
                 className="btn btn-sm"
                 data-psb="work-add-custom-field"
-                disabled={props.readOnly}
+                disabled={formDisabled}
                 onClick={addCustomField}
                 type="button"
               >
@@ -1167,7 +1237,7 @@ function ReadyWorkBody(props: {
                 <input
                   aria-label={copy.editors.customFieldName}
                   className="field-input"
-                  disabled={props.readOnly}
+                  disabled={formDisabled}
                   onChange={(event: ChangeEvent<HTMLInputElement>) =>
                     updateCustomField(idx, { label: event.target.value })
                   }
@@ -1177,7 +1247,7 @@ function ReadyWorkBody(props: {
                 <input
                   aria-label={copy.editors.customFieldValue}
                   className="field-input"
-                  disabled={props.readOnly}
+                  disabled={formDisabled}
                   onChange={(event: ChangeEvent<HTMLInputElement>) =>
                     updateCustomField(idx, { value: event.target.value })
                   }
@@ -1187,7 +1257,7 @@ function ReadyWorkBody(props: {
                 <button
                   aria-label={copy.editors.customFieldRemove}
                   className="icon-btn icon-btn-sm"
-                  disabled={props.readOnly}
+                  disabled={formDisabled}
                   onClick={() => removeCustomField(idx)}
                   type="button"
                 >
@@ -1208,16 +1278,22 @@ function ReadyWorkBody(props: {
                   <dd>{row.value}</dd>
                 </div>
               ))}
-              {pickLocalizedText(photo.locationName, props.sourceLocale).length > 0 ? (
+              {pickLocalizedText(photo.locationName, props.activeLocale, props.sourceLocale)
+                .length > 0 ? (
                 <>
                   <dt>{extra.locationLabel}</dt>
-                  <dd>{pickLocalizedText(photo.locationName, props.sourceLocale)}</dd>
+                  <dd>
+                    {pickLocalizedText(photo.locationName, props.activeLocale, props.sourceLocale)}
+                  </dd>
                 </>
               ) : null}
-              {pickLocalizedText(photo.assetText, props.sourceLocale).length > 0 ? (
+              {pickLocalizedText(photo.assetText, props.activeLocale, props.sourceLocale).length >
+              0 ? (
                 <>
                   <dt>{extra.assetCaptionLabel}</dt>
-                  <dd>{pickLocalizedText(photo.assetText, props.sourceLocale)}</dd>
+                  <dd>
+                    {pickLocalizedText(photo.assetText, props.activeLocale, props.sourceLocale)}
+                  </dd>
                 </>
               ) : null}
             </dl>
@@ -1260,16 +1336,32 @@ function ReadyWorkBody(props: {
 function StripThumb(props: {
   readonly assetId: string | null;
   readonly title: string;
+  readonly mime?: string | undefined;
+  readonly focalPoint?: AssetFocalPointView | undefined;
 }): ReactElement {
-  const url = useSafeAssetImageUrl(props.assetId, 480);
-  if (url === null) {
+  const isVideo = props.mime?.startsWith('video/') ?? false;
+  const url = useSafeAssetImageUrl(isVideo ? null : props.assetId, 480);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (url === null || failedUrl === url) {
     return (
       <span className="media-card-placeholder">
         <PhotoIcon size={16} />
       </span>
     );
   }
-  return <img alt={props.title} loading="lazy" src={url} />;
+  return (
+    <img
+      alt={props.title}
+      loading="lazy"
+      onError={() => setFailedUrl(url)}
+      src={url}
+      style={
+        props.focalPoint === undefined
+          ? undefined
+          : { objectPosition: focalPointToObjectPosition(props.focalPoint) }
+      }
+    />
+  );
 }
 
 function WorkNativeLightbox(props: {
@@ -1345,6 +1437,7 @@ function ReplaceAssetModal(props: {
   readonly closeLabel: string;
   readonly cancelLabel: string;
   readonly extra: WorkEditorExtraText;
+  readonly readOnly?: boolean;
   readonly onClose: () => void;
   readonly onPick: (assetId: string) => void;
 }): ReactElement {
@@ -1392,11 +1485,17 @@ function ReplaceAssetModal(props: {
                 <button
                   className="media-picker-tile"
                   data-picked={props.currentAssetId === asset.assetId ? 'true' : 'false'}
+                  disabled={props.readOnly === true}
                   onClick={() => props.onPick(asset.assetId)}
                   title={fileNameOf(asset.path)}
                   type="button"
                 >
-                  <StripThumb assetId={asset.assetId} title={fileNameOf(asset.path)} />
+                  <StripThumb
+                    assetId={asset.assetId}
+                    focalPoint={asset.focalPoint}
+                    mime={asset.mime}
+                    title={fileNameOf(asset.path)}
+                  />
                 </button>
               </li>
             ))}

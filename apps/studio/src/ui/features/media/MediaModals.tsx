@@ -11,6 +11,7 @@ import {
   useUiLanguage,
   type Locale,
 } from '../../app/messages.js';
+import { countGraphemes, TITLE_LIMIT } from '../../app/title.js';
 import type { AssetImageWidth } from '../../data/client.js';
 import { ImageStoreContext } from '../../data/image-context.js';
 import type { AssetSummaryView, SaveAssetPatch } from '../../data/types.js';
@@ -35,6 +36,7 @@ interface MediaModalsExtraCopy {
   readonly demoteConfirm: string;
   readonly blockedByPages: string;
   readonly countParens: (count: number) => string;
+  readonly titleTooLong: string;
 }
 
 const MODAL_EXTRA_TABLES: Readonly<Record<Locale, MediaModalsExtraCopy>> = {
@@ -52,6 +54,7 @@ const MODAL_EXTRA_TABLES: Readonly<Record<Locale, MediaModalsExtraCopy>> = {
     demoteConfirm: '确认退回',
     blockedByPages: '无法移出：该作品仍被以下页面引用：',
     countParens: (count) => `（${count}）`,
+    titleTooLong: '标题不能超过 {limit} 个字。',
   },
   'zh-TW': {
     imagePreview: '大圖預覽',
@@ -67,6 +70,7 @@ const MODAL_EXTRA_TABLES: Readonly<Record<Locale, MediaModalsExtraCopy>> = {
     demoteConfirm: '確認退回',
     blockedByPages: '無法移出：該作品仍被以下頁面引用：',
     countParens: (count) => `（${count}）`,
+    titleTooLong: '標題不能超過 {limit} 個字。',
   },
   en: {
     imagePreview: 'Image preview',
@@ -83,6 +87,7 @@ const MODAL_EXTRA_TABLES: Readonly<Record<Locale, MediaModalsExtraCopy>> = {
     demoteConfirm: 'Demote to raw',
     blockedByPages: 'Referenced by pages: ',
     countParens: (count) => ` (${count})`,
+    titleTooLong: 'Title must be {limit} characters or fewer.',
   },
   ja: {
     imagePreview: '拡大プレビュー',
@@ -99,18 +104,21 @@ const MODAL_EXTRA_TABLES: Readonly<Record<Locale, MediaModalsExtraCopy>> = {
     demoteConfirm: '原版に戻す',
     blockedByPages: '外せません：次のページから参照されています：',
     countParens: (count) => `（${count}）`,
+    titleTooLong: 'タイトルは {limit} 文字以内にしてください。',
   },
 };
 
 export function MediaThumbImage(props: {
   readonly assetId: string | null | undefined;
   readonly alt: string;
+  readonly mime?: string | undefined;
   readonly width?: AssetImageWidth;
   readonly iconSize?: number;
   readonly objectPosition?: string | undefined;
 }): ReactElement {
   const store = useContext(ImageStoreContext);
-  const url = useSafeAssetImageUrl(props.assetId ?? null, props.width ?? 480);
+  const isVideo = props.mime?.startsWith('video/') ?? false;
+  const url = useSafeAssetImageUrl(isVideo ? null : (props.assetId ?? null), props.width ?? 480);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const retriedAssetKeyRef = useRef<string | null>(null);
 
@@ -349,6 +357,7 @@ export function CreateSeriesModal(props: {
   readonly titleDraft: string;
   readonly keepSingles: boolean;
   readonly busy: boolean;
+  readonly readOnly?: boolean;
   readonly onTitleChange: (next: string) => void;
   readonly onKeepSinglesChange: (next: boolean) => void;
   readonly onToggleAsset: (assetId: string) => void;
@@ -359,6 +368,9 @@ export function CreateSeriesModal(props: {
   const copy = u3Copy(lang);
   const extra = pickText(MODAL_EXTRA_TABLES, lang);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const readOnly = props.readOnly === true;
+  const titleGraphemes = countGraphemes(props.titleDraft);
+  const titleOverLimit = titleGraphemes > TITLE_LIMIT;
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -411,7 +423,7 @@ export function CreateSeriesModal(props: {
               const name = asset ? asset.title || fileNameOf(asset.path) : aid;
               return (
                 <div className="cs-thumb-item" key={aid} title={name}>
-                  <MediaThumbImage alt={name} assetId={aid} width={480} />
+                  <MediaThumbImage alt={name} assetId={aid} mime={asset?.mime} width={480} />
                   {idx === 0 ? <span className="cs-thumb-cover">{extra.coverBadge}</span> : null}
                 </div>
               );
@@ -420,17 +432,31 @@ export function CreateSeriesModal(props: {
         </div>
 
         <label className="media-modal-field">
-          <span>{copy.media.createSeriesNameLabel}</span>
+          <span className="insp-label-bar">
+            <span>{copy.media.createSeriesNameLabel}</span>
+            <span
+              className="insp-count num"
+              data-over={titleOverLimit ? 'true' : 'false'}
+              style={titleOverLimit ? { color: 'var(--psb-danger, var(--danger))' } : undefined}
+            >
+              {`${titleGraphemes} / ${TITLE_LIMIT}`}
+            </span>
+          </span>
           <input
+            aria-invalid={titleOverLimit ? 'true' : undefined}
             className="field-input"
-            disabled={props.busy}
-            maxLength={20}
+            disabled={readOnly || props.busy}
             onChange={(event) => props.onTitleChange(event.target.value)}
             placeholder={copy.media.createSeriesNamePlaceholder}
             type="text"
             value={props.titleDraft}
           />
         </label>
+        {titleOverLimit ? (
+          <p className="ed-status-text" data-tone="error" role="alert">
+            {interpolate(extra.titleTooLong, { limit: TITLE_LIMIT })}
+          </p>
+        ) : null}
 
         <div className="media-modal-field">
           <span>
@@ -448,12 +474,12 @@ export function CreateSeriesModal(props: {
                     aria-pressed={picked}
                     className="media-picker-tile"
                     data-picked={picked ? 'true' : 'false'}
-                    disabled={props.busy}
+                    disabled={readOnly || props.busy}
                     onClick={() => props.onToggleAsset(asset.id)}
                     title={label}
                     type="button"
                   >
-                    <MediaThumbImage alt={label} assetId={asset.id} />
+                    <MediaThumbImage alt={label} assetId={asset.id} mime={asset.mime} />
                   </button>
                 </li>
               );
@@ -465,7 +491,7 @@ export function CreateSeriesModal(props: {
           <label className="media-modal-check">
             <input
               checked={props.keepSingles}
-              disabled={props.busy}
+              disabled={readOnly || props.busy}
               onChange={(event) => props.onKeepSinglesChange(event.target.checked)}
               type="checkbox"
             />
@@ -482,7 +508,7 @@ export function CreateSeriesModal(props: {
         <button
           className="btn btn-primary btn-sm"
           data-psb="create-series-confirm"
-          disabled={props.busy || props.selectedIds.length === 0}
+          disabled={readOnly || props.busy || props.selectedIds.length === 0 || titleOverLimit}
           onClick={props.onSubmit}
           type="button"
         >
@@ -500,6 +526,7 @@ export function SwapSinglePhotoModal(props: {
   readonly assets: readonly AssetSummaryView[];
   readonly currentAssetId: string | null;
   readonly busy: boolean;
+  readonly readOnly?: boolean;
   readonly onClose: () => void;
   readonly onPick: (assetId: string) => void;
 }): ReactElement {
@@ -507,6 +534,7 @@ export function SwapSinglePhotoModal(props: {
   const copy = u3Copy(lang);
   const extra = pickText(MODAL_EXTRA_TABLES, lang);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const readOnly = props.readOnly === true;
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -561,12 +589,12 @@ export function SwapSinglePhotoModal(props: {
                   aria-pressed={picked}
                   className="media-picker-tile"
                   data-picked={picked ? 'true' : 'false'}
-                  disabled={props.busy}
+                  disabled={readOnly || props.busy}
                   onClick={() => props.onPick(asset.id)}
                   title={label}
                   type="button"
                 >
-                  <MediaThumbImage alt={label} assetId={asset.id} />
+                  <MediaThumbImage alt={label} assetId={asset.id} mime={asset.mime} />
                 </button>
               </li>
             );
@@ -589,6 +617,7 @@ export function DeleteWorkConfirmModal(props: {
   readonly workTitle: string;
   readonly blockedPaths: readonly string[];
   readonly busy: boolean;
+  readonly readOnly?: boolean;
   readonly onClose: () => void;
   readonly onConfirm: () => void;
 }): ReactElement {
@@ -596,6 +625,7 @@ export function DeleteWorkConfirmModal(props: {
   const copy = u3Copy(lang);
   const extra = pickText(MODAL_EXTRA_TABLES, lang);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const readOnly = props.readOnly === true;
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -665,7 +695,7 @@ export function DeleteWorkConfirmModal(props: {
         <button
           className="btn btn-danger btn-sm"
           data-psb="delete-work-confirm"
-          disabled={props.busy}
+          disabled={readOnly || props.busy}
           onClick={props.onConfirm}
           type="button"
         >

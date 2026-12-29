@@ -95,7 +95,10 @@ export interface RestoreTrashedContentPayload {
 
 export type RestoreTrashedContentResult =
   | { readonly ok: true; readonly value: RestoreTrashedContentPayload }
-  | (ApiFailure & { readonly missingAssetIds?: readonly string[] });
+  | (ApiFailure & {
+      readonly missingAssetIds?: readonly string[];
+      readonly conflictingWorkId?: string;
+    });
 
 export interface PurgeTrashedContentPayload {
   readonly kind: ContentTrashKindView;

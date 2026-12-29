@@ -18,7 +18,7 @@ import {
 import { BEFORE_ROUTE_CHANGE } from '../../app/router.js';
 import { useStudioClient } from '../../data/context.js';
 import { ImageStoreContext } from '../../data/image-context.js';
-import { useReadOnlyLock } from '../library/use-readonly-lock.js';
+import { explainStudioFailure, useReadOnlyLock } from '../library/use-readonly-lock.js';
 import type {
   AssetSummaryView,
   AssetUsageView,
@@ -47,11 +47,13 @@ export interface WorkEditorPageProps {
   /** 界面语言；缺省取启动时定的界面语言（`?lang=en` 时为 en，见 ADR-0024）。 */
   readonly lang?: StudioLang;
   /** 站点主语言（可选；传入时首帧即可确定，无需等 /api/state）。 */
-  readonly sourceLocale?: string;
+  readonly sourceLocale?: string | undefined;
   /** 站点启用语言列表（可选）。 */
-  readonly locales?: readonly string[];
+  readonly locales?: readonly string[] | undefined;
+  /** 外部只读保护标志（如 StudioApp 的 AI 接管 / 锁状态）。 */
+  readonly readOnly?: boolean | undefined;
   /** 保存成功后通知外层（StudioApp 重拉 /api/state，列表标题跟着变）。 */
-  readonly onSaved?: () => void;
+  readonly onSaved?: (() => void) | undefined;
 }
 
 function readTitle(frontMatter: Readonly<Record<string, unknown>>): string {
@@ -131,7 +133,7 @@ function readCustomFields(frontMatter: Readonly<Record<string, unknown>>): Custo
 }
 
 function pickSourceText(map: Readonly<Record<string, string>>, locale: string): string {
-  return pickLocalizedText(map, locale, { allowEmpty: true });
+  return pickLocalizedText(map, locale, { allowEmpty: true, fallbackToFirst: false });
 }
 
 function customFieldsEqual(a: readonly CustomFieldItem[], b: readonly CustomFieldItem[]): boolean {
@@ -186,22 +188,27 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
   const lang = props.lang ?? activeUiLang;
   const client = useStudioClient();
   const imageStore = useContext(ImageStoreContext);
-  const { locked: readOnly } = useReadOnlyLock(client);
+  const { locked: readOnly } = useReadOnlyLock(client, props.readOnly === true);
   const [state, setState] = useState<WorkEditorViewState>({ status: 'loading' });
   const [assetId, setAssetId] = useState<string | null>(null);
-  const initialSourceLocale =
+  const [fetchedSourceLocale, setFetchedSourceLocale] = useState<string | null>(null);
+  const [fetchedLocales, setFetchedLocales] = useState<readonly string[] | null>(null);
+  const [selectedLocale, setSelectedLocale] = useState<string | null>(null);
+  const sourceLocale =
     props.sourceLocale !== undefined && props.sourceLocale.trim().length > 0
       ? props.sourceLocale
-      : 'zh-CN';
-  const initialLocales =
-    props.locales !== undefined && props.locales.length > 0 ? props.locales : [initialSourceLocale];
-  const [sourceLocale, setSourceLocale] = useState(initialSourceLocale);
-  const [locales, setLocales] = useState<readonly string[]>(initialLocales);
-  const [activeLocale, setActiveLocale] = useState(initialSourceLocale);
+      : (fetchedSourceLocale ?? 'zh-CN');
+  const locales =
+    props.locales !== undefined && props.locales.length > 0
+      ? props.locales
+      : (fetchedLocales ?? [sourceLocale]);
+  const activeLocale =
+    selectedLocale !== null && locales.includes(selectedLocale) ? selectedLocale : sourceLocale;
   const [rescanningExif, setRescanningExif] = useState(false);
   const [rescanExifStatus, setRescanExifStatus] = useState<
     { readonly ok: true; readonly updated: number } | { readonly ok: false } | null
   >(null);
+  const [assetPatchError, setAssetPatchError] = useState<string | null>(null);
   const [pendingAssetId, setPendingAssetId] = useState<string | null>(null);
   const [titleLocalizedMap, setTitleLocalizedMap] = useState<Readonly<Record<string, string>>>({});
   const [draftTitleLocalizedMap, setDraftTitleLocalizedMap] = useState<Record<string, string>>({});
@@ -214,12 +221,42 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
   const leaveTargetRef = useRef<string | null>(null);
   const skipRouteGuardRef = useRef(false);
   const activeLocaleInitializedRef = useRef(props.sourceLocale !== undefined);
-  const sourceLocaleRef = useRef(initialSourceLocale);
+  const sourceLocaleRef = useRef(sourceLocale);
+  const activeLocaleRef = useRef(activeLocale);
   const userEditedTextRef = useRef(false);
+  const aliveRef = useRef(true);
+  const propSourceLocaleRef = useRef(props.sourceLocale);
+
+  const [prevWorkId, setPrevWorkId] = useState(props.workId);
+  if (prevWorkId !== props.workId) {
+    setPrevWorkId(props.workId);
+    setState({ status: 'loading' });
+    setPendingAssetId(null);
+    setPendingHash(null);
+    setAssetPatchError(null);
+  }
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    sourceLocaleRef.current = sourceLocale;
+    activeLocaleRef.current = activeLocale;
+    propSourceLocaleRef.current = props.sourceLocale;
+    if (props.sourceLocale !== undefined && props.sourceLocale.trim().length > 0) {
+      activeLocaleInitializedRef.current = true;
+    }
+  }, [activeLocale, props.sourceLocale, sourceLocale]);
 
   useEffect(() => {
     let alive = true;
-    const waitStateFirst = props.sourceLocale === undefined;
+    leaveTargetRef.current = null;
+    userEditedTextRef.current = false;
+    const waitStateFirst = propSourceLocaleRef.current === undefined;
     const workPromise = client.getWorkContent(props.workId);
     const statePromise = waitStateFirst ? client.state().catch(() => null) : Promise.resolve(null);
     void Promise.all([workPromise, statePromise]).then(([result, stateResult]) => {
@@ -231,9 +268,8 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
         const nextLocales = stateResult.value.project.site.locales ?? [locale];
         activeLocaleInitializedRef.current = true;
         sourceLocaleRef.current = locale;
-        setLocales(nextLocales);
-        setActiveLocale(locale);
-        setSourceLocale(locale);
+        setFetchedLocales(nextLocales);
+        setFetchedSourceLocale(locale);
         setStateAssets(stateResult.value.assets ?? []);
       }
       if (!result.ok) {
@@ -275,7 +311,7 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
     return () => {
       alive = false;
     };
-  }, [client, props.sourceLocale, props.workId]);
+  }, [client, props.workId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -302,11 +338,8 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
       const isInitialSourceSync = !activeLocaleInitializedRef.current;
       activeLocaleInitializedRef.current = true;
       sourceLocaleRef.current = locale;
-      setLocales(nextLocales);
-      setActiveLocale((prev) =>
-        isInitialSourceSync || !nextLocales.includes(prev) ? locale : prev,
-      );
-      setSourceLocale(locale);
+      setFetchedLocales(nextLocales);
+      setFetchedSourceLocale(locale);
       setStateAssets(result.value.assets ?? []);
       setState((current) => {
         if (current.status !== 'ready' || !isInitialSourceSync || userEditedTextRef.current) {
@@ -364,7 +397,7 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
   );
   const onLocaleChange = useCallback(
     (nextLocale: string): void => {
-      setActiveLocale(nextLocale);
+      setSelectedLocale(nextLocale);
       patchReady((current) => ({
         ...current,
         textValue: draftTextMap[nextLocale] ?? textMap[nextLocale] ?? '',
@@ -416,22 +449,33 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
     }
     const nextText: Record<string, string> = {};
     for (const [key, value] of Object.entries(textMap)) {
-      if (typeof value === 'string') {
+      if (typeof value === 'string' && value.trim().length > 0) {
         nextText[key] = value;
       }
     }
     for (const [key, value] of Object.entries(draftTextMap)) {
       if (typeof value === 'string') {
-        nextText[key] = value;
+        if (value.trim().length > 0) {
+          nextText[key] = value;
+        } else {
+          delete nextText[key];
+        }
       }
     }
-    nextText[activeLocale] = textValue;
+    if (textValue.trim().length > 0) {
+      nextText[activeLocale] = textValue;
+    } else {
+      delete nextText[activeLocale];
+    }
     const nextCustomFields = customFields.map((field) => ({
       key: field.key,
       label: field.label,
       value: field.value,
     }));
-    const hasPhotoSwap = pendingAssetId !== null && pendingAssetId !== assetId;
+    const snapDraftTitleLocalized = draftTitleLocalizedMap;
+    const snapDraftText = draftTextMap;
+    const snapPendingAssetId = pendingAssetId;
+    const hasPhotoSwap = snapPendingAssetId !== null && snapPendingAssetId !== assetId;
     const patch: Record<string, unknown> = {
       title,
       body,
@@ -439,45 +483,72 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
       customFields: nextCustomFields,
       withdrawn,
       ...(titleLocalizedPatch === undefined ? {} : { titleLocalized: titleLocalizedPatch }),
-      ...(hasPhotoSwap ? { assetId: pendingAssetId } : {}),
+      ...(hasPhotoSwap ? { assetId: snapPendingAssetId } : {}),
     };
     patchReady((current) => ({ ...current, saving: true }));
-    void client.saveWork(props.workId, patch).then((result) => {
-      if (result.ok) {
-        const nextSavedTitleLocalized =
-          titleLocalizedPatch === undefined || titleLocalizedPatch === null
-            ? {}
-            : titleLocalizedPatch;
-        setTitleLocalizedMap(nextSavedTitleLocalized);
-        setDraftTitleLocalizedMap(nextSavedTitleLocalized);
-        const updatedMap = nextText;
-        textMapRef.current = updatedMap;
-        setTextMap(updatedMap);
-        setDraftTextMap(updatedMap);
-        if (hasPhotoSwap && pendingAssetId !== null) {
-          setAssetId(pendingAssetId);
-          setPendingAssetId(null);
+    void client
+      .saveWork(props.workId, patch)
+      .then((result) => {
+        if (!aliveRef.current) {
+          return;
         }
-        patchReady((current) => ({
-          ...current,
-          saving: false,
-          savedTitle: title,
-          savedBody: body,
-          savedTextValue: textValue,
-          savedCustomFields: nextCustomFields,
-          savedWithdrawn: withdrawn,
-          outcome: { kind: 'saved' },
-          savedAt: clockTime(),
-        }));
-        props.onSaved?.();
-        const target = leaveTargetRef.current;
-        if (target !== null) {
+        if (result.ok) {
+          const nextSavedTitleLocalized =
+            titleLocalizedPatch === undefined || titleLocalizedPatch === null
+              ? {}
+              : titleLocalizedPatch;
+          setTitleLocalizedMap(nextSavedTitleLocalized);
+          setDraftTitleLocalizedMap((prev) =>
+            prev === snapDraftTitleLocalized ? nextSavedTitleLocalized : prev,
+          );
+          const updatedMap = nextText;
+          textMapRef.current = updatedMap;
+          setTextMap(updatedMap);
+          setDraftTextMap((prev) => (prev === snapDraftText ? updatedMap : prev));
+          if (hasPhotoSwap && snapPendingAssetId !== null) {
+            setAssetId(snapPendingAssetId);
+            setPendingAssetId((prev) => (prev === snapPendingAssetId ? null : prev));
+          }
+          patchReady((current) => ({
+            ...current,
+            saving: false,
+            savedTitle: title,
+            savedBody: body,
+            savedTextValue: updatedMap[activeLocaleRef.current] ?? '',
+            savedCustomFields: nextCustomFields,
+            savedWithdrawn: withdrawn,
+            outcome: { kind: 'saved' },
+            savedAt: clockTime(),
+          }));
+          props.onSaved?.();
+          const target = leaveTargetRef.current;
+          if (target !== null) {
+            leaveTargetRef.current = null;
+            setPendingHash(null);
+            skipRouteGuardRef.current = true;
+            window.location.hash = target;
+          }
+        } else {
           leaveTargetRef.current = null;
           setPendingHash(null);
-          skipRouteGuardRef.current = true;
-          window.location.hash = target;
+          patchReady((current) => ({
+            ...current,
+            saving: false,
+            outcome: {
+              kind: 'failed',
+              errorKind: result.errorKind,
+              detail: explainStudioFailure(result),
+              ...(result.precondition?.path === undefined
+                ? {}
+                : { path: result.precondition.path }),
+            },
+          }));
         }
-      } else {
+      })
+      .catch(() => {
+        if (!aliveRef.current) {
+          return;
+        }
         leaveTargetRef.current = null;
         setPendingHash(null);
         patchReady((current) => ({
@@ -485,12 +556,11 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
           saving: false,
           outcome: {
             kind: 'failed',
-            errorKind: result.errorKind,
-            ...(result.precondition?.path === undefined ? {} : { path: result.precondition.path }),
+            errorKind: 'env',
+            detail: explainStudioFailure({ ok: false, errorKind: 'env' }),
           },
         }));
-      }
-    });
+      });
   }, [
     activeLocale,
     assetId,
@@ -538,6 +608,15 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
         skipRouteGuardRef.current = false;
         return;
       }
+      const detail =
+        event instanceof CustomEvent
+          ? (event.detail as Readonly<{ targetHash?: unknown }> | null)
+          : null;
+      if (typeof detail?.targetHash === 'string' && detail.targetHash.startsWith('#/')) {
+        event.preventDefault();
+        setPendingHash(detail.targetHash);
+        return;
+      }
       if (!window.confirm(pickText(LEAVE_CONFIRM_TEXT, lang))) {
         event.preventDefault();
       }
@@ -571,11 +650,11 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
       if (!(target instanceof Element)) {
         return;
       }
-      const anchor = target.closest('a[href^="#/"]');
-      if (!(anchor instanceof HTMLAnchorElement)) {
+      const navTrigger = target.closest('a[href^="#/"], button[data-href^="#/"]');
+      if (navTrigger === null) {
         return;
       }
-      const href = anchor.getAttribute('href');
+      const href = navTrigger.getAttribute('href') ?? navTrigger.getAttribute('data-href');
       if (href === null || href === window.location.hash) {
         return;
       }
@@ -626,7 +705,18 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
       return propAssets;
     }
     const byId = new Map(stateAssets.map((asset) => [asset.id, asset]));
-    return propAssets.map((asset) => ({ ...asset, ...(byId.get(asset.id) ?? {}) }));
+    const seen = new Set<string>();
+    const merged: AssetSummaryView[] = propAssets.map((asset) => {
+      seen.add(asset.id);
+      const fresh = byId.get(asset.id);
+      return fresh === undefined ? asset : { ...asset, ...fresh };
+    });
+    for (const asset of stateAssets) {
+      if (!seen.has(asset.id)) {
+        merged.push(asset);
+      }
+    }
+    return merged;
   }, [props.assets, stateAssets]);
 
   const availableReplacementAssets = useMemo((): readonly WorkEditorPhoto[] => {
@@ -664,19 +754,31 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
       if (readOnly) {
         return false;
       }
-      const res = await client.saveAsset(targetAssetId, patch);
-      if (!res.ok) {
+      setAssetPatchError(null);
+      try {
+        const res = await client.saveAsset(targetAssetId, patch);
+        if (!aliveRef.current) {
+          return false;
+        }
+        if (!res.ok) {
+          setAssetPatchError(explainStudioFailure(res));
+          return false;
+        }
+        if ('rotation' in patch) {
+          imageStore?.invalidateAsset?.(targetAssetId);
+        }
+        const stateRes = await client.state();
+        if (aliveRef.current && stateRes.ok) {
+          setStateAssets(stateRes.value.assets ?? []);
+        }
+        props.onSaved?.();
+        return true;
+      } catch {
+        if (aliveRef.current) {
+          setAssetPatchError(explainStudioFailure({ ok: false, errorKind: 'env' }));
+        }
         return false;
       }
-      if ('rotation' in patch) {
-        imageStore?.invalidateAsset?.(targetAssetId);
-      }
-      const stateRes = await client.state();
-      if (stateRes.ok) {
-        setStateAssets(stateRes.value.assets ?? []);
-      }
-      props.onSaved?.();
-      return true;
     },
     [client, imageStore, props, readOnly],
   );
@@ -724,6 +826,7 @@ export function WorkEditorPage(props: WorkEditorPageProps): ReactElement {
       dirty={dirty}
       onRescanExif={handleRescanExif}
       onSaveAssetPatch={handleSaveAssetPatch}
+      assetPatchError={assetPatchError}
       rescanningExif={rescanningExif}
       rescanExifMessage={rescanExifMessage}
       state={state}
@@ -773,17 +876,25 @@ function buildMedia(
 
   const strip: WorkEditorStripItem[] = works
     .filter((work) => work.kind === 'single')
-    .map((work) => ({
-      workId: work.id,
-      title: work.title,
-      assetId: index.assetBySingleWorkId[work.id] ?? null,
-      current: work.id === currentWorkId,
-    }));
+    .map((work) => {
+      const stripAssetId = index.assetBySingleWorkId[work.id] ?? work.coverAssetId ?? null;
+      const stripAsset = stripAssetId === null ? undefined : assetById.get(stripAssetId);
+      return {
+        workId: work.id,
+        title: work.title,
+        assetId: stripAsset === undefined && assetById.size > 0 ? null : stripAssetId,
+        ...(stripAsset?.mime === undefined ? {} : { mime: stripAsset.mime }),
+        ...(stripAsset?.focalPoint === undefined ? {} : { focalPoint: stripAsset.focalPoint }),
+        current: work.id === currentWorkId,
+      };
+    });
   if (!strip.some((item) => item.current)) {
     strip.unshift({
       workId: currentWorkId,
       title: state.status === 'ready' ? state.title : '',
       assetId: currentAsset?.id ?? null,
+      ...(currentAsset?.mime === undefined ? {} : { mime: currentAsset.mime }),
+      ...(currentAsset?.focalPoint === undefined ? {} : { focalPoint: currentAsset.focalPoint }),
       current: true,
     });
   }

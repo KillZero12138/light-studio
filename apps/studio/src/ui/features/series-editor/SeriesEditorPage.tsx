@@ -11,7 +11,7 @@ import { BEFORE_ROUTE_CHANGE } from '../../app/router.js';
 import { countGraphemes, TITLE_LIMIT } from '../../app/title.js';
 import { useStudioClient } from '../../data/context.js';
 import { ImageStoreContext } from '../../data/image-context.js';
-import { useReadOnlyLock } from '../library/use-readonly-lock.js';
+import { explainStudioFailure, useReadOnlyLock } from '../library/use-readonly-lock.js';
 import type { AssetSummaryView, SaveAssetPatch } from '../../data/types.js';
 import { SeriesEditorView } from './SeriesEditorView.js';
 import type {
@@ -43,10 +43,16 @@ export interface SeriesEditorPageProps {
   readonly workId: string;
   /** 素材列表（`/api/state` 的 assets 投影），成员 id 翻标题与 EXIF 用。 */
   readonly assets: readonly SeriesAssetInfo[];
+  /** 站点主语言（可选；传入时首帧即可确定，无需等 /api/state）。 */
+  readonly sourceLocale?: string | undefined;
+  /** 站点启用语言列表（可选）。 */
+  readonly locales?: readonly string[] | undefined;
+  /** 外部只读保护标志（如 StudioApp 的 AI 接管 / 锁状态）。 */
+  readonly readOnly?: boolean | undefined;
   /** 保存成功后通知外层（StudioApp 重拉 /api/state，列表标题与计数跟着变）。 */
-  readonly onSaved?: () => void;
+  readonly onSaved?: (() => void) | undefined;
   /** 解散成功后通知外层（StudioApp 回作品列表并落焦相邻作品）。 */
-  readonly onDissolved?: (workId: string) => void;
+  readonly onDissolved?: ((workId: string) => void) | undefined;
 }
 
 type ReadyState = Extract<SeriesEditorViewState, { status: 'ready' }>;
@@ -62,20 +68,48 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
   const uiLang = useUiLanguage();
   const client = useStudioClient();
   const imageStore = useContext(ImageStoreContext);
-  const { locked: readOnly } = useReadOnlyLock(client);
+  const { locked: readOnly } = useReadOnlyLock(client, props.readOnly === true);
   const [state, setState] = useState<SeriesEditorViewState>({ status: 'loading' });
   const [stateAssets, setStateAssets] = useState<readonly AssetSummaryView[]>([]);
-  const [sourceLocale, setSourceLocale] = useState('zh-CN');
-  const [locales, setLocales] = useState<readonly string[]>(['zh-CN']);
-  const [activeLocale, setActiveLocale] = useState('zh-CN');
+  const [fetchedSourceLocale, setFetchedSourceLocale] = useState<string | null>(null);
+  const [fetchedLocales, setFetchedLocales] = useState<readonly string[] | null>(null);
+  const [selectedLocale, setSelectedLocale] = useState<string | null>(null);
+  const sourceLocale =
+    props.sourceLocale !== undefined && props.sourceLocale.trim().length > 0
+      ? props.sourceLocale
+      : (fetchedSourceLocale ?? 'zh-CN');
+  const locales =
+    props.locales !== undefined && props.locales.length > 0
+      ? props.locales
+      : (fetchedLocales ?? [sourceLocale]);
+  const activeLocale =
+    selectedLocale !== null && locales.includes(selectedLocale) ? selectedLocale : sourceLocale;
   const [rescanningExif, setRescanningExif] = useState(false);
   const [rescanExifMessage, setRescanExifMessage] = useState<string | null>(null);
+  const [assetPatchError, setAssetPatchError] = useState<string | null>(null);
   const [pendingHash, setPendingHash] = useState<string | null>(null);
   const leaveTargetRef = useRef<string | null>(null);
   const skipRouteGuardRef = useRef(false);
+  const aliveRef = useRef(true);
+
+  const [prevWorkId, setPrevWorkId] = useState(props.workId);
+  if (prevWorkId !== props.workId) {
+    setPrevWorkId(props.workId);
+    setState({ status: 'loading' });
+    setPendingHash(null);
+    setAssetPatchError(null);
+  }
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
+    leaveTargetRef.current = null;
     void client.getWorkContent(props.workId).then((result) => {
       if (!alive) {
         return;
@@ -106,12 +140,10 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
       if (!alive || !result.ok) {
         return;
       }
-      setSourceLocale(result.value.project.site.sourceLocale);
-      const nextLocales = result.value.project.site.locales ?? [
-        result.value.project.site.sourceLocale,
-      ];
-      setLocales(nextLocales);
-      setActiveLocale(result.value.project.site.sourceLocale);
+      const locale = result.value.project.site.sourceLocale;
+      const nextLocales = result.value.project.site.locales ?? [locale];
+      setFetchedSourceLocale(locale);
+      setFetchedLocales(nextLocales);
       setStateAssets(result.value.assets ?? []);
     });
     return () => {
@@ -170,19 +202,31 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
       if (readOnly) {
         return false;
       }
-      const res = await client.saveAsset(targetAssetId, patch);
-      if (!res.ok) {
+      setAssetPatchError(null);
+      try {
+        const res = await client.saveAsset(targetAssetId, patch);
+        if (!aliveRef.current) {
+          return false;
+        }
+        if (!res.ok) {
+          setAssetPatchError(explainStudioFailure(res));
+          return false;
+        }
+        if ('rotation' in patch) {
+          imageStore?.invalidateAsset?.(targetAssetId);
+        }
+        const stateRes = await client.state();
+        if (aliveRef.current && stateRes.ok) {
+          setStateAssets(stateRes.value.assets ?? []);
+        }
+        props.onSaved?.();
+        return true;
+      } catch {
+        if (aliveRef.current) {
+          setAssetPatchError(explainStudioFailure({ ok: false, errorKind: 'env' }));
+        }
         return false;
       }
-      if ('rotation' in patch) {
-        imageStore?.invalidateAsset?.(targetAssetId);
-      }
-      const stateRes = await client.state();
-      if (stateRes.ok) {
-        setStateAssets(stateRes.value.assets ?? []);
-      }
-      props.onSaved?.();
-      return true;
     },
     [client, imageStore, props, readOnly],
   );
@@ -272,24 +316,49 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
     }
     const { draft, saved } = state;
     patchReady((current) => ({ ...current, saving: true }));
-    void client.saveWork(props.workId, buildPatch(draft, saved, sourceLocale)).then((result) => {
-      if (result.ok) {
-        patchReady((current) => ({
-          ...current,
-          saving: false,
-          saved: draft,
-          outcome: { kind: 'saved' } satisfies SeriesSaveOutcome,
-          savedAt: clockTime(),
-        }));
-        props.onSaved?.();
-        const target = leaveTargetRef.current;
-        if (target !== null) {
+    void client
+      .saveWork(props.workId, buildPatch(draft, saved, sourceLocale))
+      .then((result) => {
+        if (!aliveRef.current) {
+          return;
+        }
+        if (result.ok) {
+          patchReady((current) => ({
+            ...current,
+            saving: false,
+            saved: draft,
+            outcome: { kind: 'saved' } satisfies SeriesSaveOutcome,
+            savedAt: clockTime(),
+          }));
+          props.onSaved?.();
+          const target = leaveTargetRef.current;
+          if (target !== null) {
+            leaveTargetRef.current = null;
+            setPendingHash(null);
+            skipRouteGuardRef.current = true;
+            window.location.hash = target;
+          }
+        } else {
           leaveTargetRef.current = null;
           setPendingHash(null);
-          skipRouteGuardRef.current = true;
-          window.location.hash = target;
+          patchReady((current) => ({
+            ...current,
+            saving: false,
+            outcome: {
+              kind: 'failed',
+              errorKind: result.errorKind,
+              detail: explainStudioFailure(result),
+              ...(result.precondition?.path === undefined
+                ? {}
+                : { path: result.precondition.path }),
+            } satisfies SeriesSaveOutcome,
+          }));
         }
-      } else {
+      })
+      .catch(() => {
+        if (!aliveRef.current) {
+          return;
+        }
         leaveTargetRef.current = null;
         setPendingHash(null);
         patchReady((current) => ({
@@ -297,12 +366,11 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
           saving: false,
           outcome: {
             kind: 'failed',
-            errorKind: result.errorKind,
-            ...(result.precondition?.path === undefined ? {} : { path: result.precondition.path }),
+            errorKind: 'env',
+            detail: explainStudioFailure({ ok: false, errorKind: 'env' }),
           } satisfies SeriesSaveOutcome,
         }));
-      }
-    });
+      });
   }, [client, patchReady, props, readOnly, sourceLocale, state]);
 
   const dirty = state.status === 'ready' && isDirty(state.draft, state.saved);
@@ -318,6 +386,15 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
     const onBeforeRouteChange = (event: Event): void => {
       if (skipRouteGuardRef.current) {
         skipRouteGuardRef.current = false;
+        return;
+      }
+      const detail =
+        event instanceof CustomEvent
+          ? (event.detail as Readonly<{ targetHash?: unknown }> | null)
+          : null;
+      if (typeof detail?.targetHash === 'string' && detail.targetHash.startsWith('#/')) {
+        event.preventDefault();
+        setPendingHash(detail.targetHash);
         return;
       }
       if (!window.confirm(pickText(SERIES_LEAVE_CONFIRM_TEXT, uiLang))) {
@@ -353,11 +430,11 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
       if (!(target instanceof Element)) {
         return;
       }
-      const anchor = target.closest('a[href^="#/"]');
-      if (!(anchor instanceof HTMLAnchorElement)) {
+      const navTrigger = target.closest('a[href^="#/"], button[data-href^="#/"]');
+      if (navTrigger === null) {
         return;
       }
-      const href = anchor.getAttribute('href');
+      const href = navTrigger.getAttribute('href') ?? navTrigger.getAttribute('data-href');
       if (href === null || href === window.location.hash) {
         return;
       }
@@ -434,7 +511,11 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
     void client
       .deleteWork(props.workId)
       .then((result) => {
+        if (!aliveRef.current) {
+          return;
+        }
         if (result.ok) {
+          skipRouteGuardRef.current = true;
           props.onDissolved?.(props.workId);
           return;
         }
@@ -443,16 +524,21 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
           dissolve: {
             phase: 'failed',
             errorKind: result.errorKind,
+            detail: explainStudioFailure(result),
             ...(result.paths === undefined ? {} : { paths: result.paths }),
           } satisfies DissolveState,
         }));
       })
       .catch(() => {
+        if (!aliveRef.current) {
+          return;
+        }
         patchReady((current) => ({
           ...current,
           dissolve: {
             phase: 'failed',
             errorKind: 'env',
+            detail: explainStudioFailure({ ok: false, errorKind: 'env' }),
           } satisfies DissolveState,
         }));
       });
@@ -463,7 +549,18 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
       return props.assets;
     }
     const byId = new Map(stateAssets.map((asset) => [asset.id, asset]));
-    return props.assets.map((asset) => ({ ...asset, ...(byId.get(asset.id) ?? {}) }));
+    const seen = new Set<string>();
+    const merged: SeriesAssetInfo[] = props.assets.map((asset) => {
+      seen.add(asset.id);
+      const fresh = byId.get(asset.id);
+      return fresh === undefined ? asset : { ...asset, ...fresh };
+    });
+    for (const asset of stateAssets) {
+      if (!seen.has(asset.id)) {
+        merged.push(asset);
+      }
+    }
+    return merged;
   }, [props.assets, stateAssets]);
 
   return (
@@ -473,7 +570,7 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
       sourceLocale={sourceLocale}
       locales={locales}
       activeLocale={activeLocale}
-      onLocaleChange={setActiveLocale}
+      onLocaleChange={setSelectedLocale}
       onRescanExif={() => {
         if (readOnly || rescanningExif) {
           return;
@@ -498,6 +595,7 @@ export function SeriesEditorPage(props: SeriesEditorPageProps): ReactElement {
       }}
       rescanningExif={rescanningExif}
       rescanExifMessage={rescanExifMessage}
+      assetPatchError={assetPatchError}
       leaveOpen={pendingHash !== null}
       readOnly={readOnly}
       onAddMembers={onAddMembers}

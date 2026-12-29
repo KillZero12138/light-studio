@@ -107,8 +107,7 @@ import { PrototypeLabPage } from '../features/prototype-lab/PrototypeLabPage.js'
 import { getPrototypeLabCopy } from '../features/prototype-lab/prototype-lab-copy.js';
 import { TemplateLibraryPage } from '../features/template-library/TemplateLibraryPage.js';
 import { TopbarPortal } from '../features/page-editor/TopbarPortal.js';
-import { SeriesEditorPage } from '../features/series-editor/SeriesEditorPage.js';
-import { WorkEditorPage } from '../features/work-editor/WorkEditorPage.js';
+import { WorkRouteDispatcher } from '../features/work-editor/WorkRouteDispatcher.js';
 import { createProposalsClient } from '../data/proposals-client.js';
 import { MediaHostPage } from '../routes/MediaHostPage.js';
 import { NavigationPage } from '../routes/NavigationPage.js';
@@ -641,7 +640,14 @@ export function StudioApp(props: StudioAppProps): ReactElement {
 
   useEffect(() => {
     const onHashChange = (event: HashChangeEvent): void => {
-      if (!window.dispatchEvent(new Event(BEFORE_ROUTE_CHANGE, { cancelable: true }))) {
+      if (
+        !window.dispatchEvent(
+          new CustomEvent(BEFORE_ROUTE_CHANGE, {
+            cancelable: true,
+            detail: { targetHash: window.location.hash },
+          }),
+        )
+      ) {
         window.history.replaceState(window.history.state, '', event.oldURL);
         return;
       }
@@ -1978,6 +1984,7 @@ export function StudioApp(props: StudioAppProps): ReactElement {
                           <div className="psb-topbar-context" data-psb="topbar-context">
                             <button
                               className="psb-topbar-back"
+                              data-href={secondaryContext.backHash}
                               data-psb="topbar-back"
                               onClick={() => {
                                 navigateHash(secondaryContext.backHash);
@@ -2522,23 +2529,18 @@ function MainArea(props: {
               totalWorks={data.counts.works}
               works={data.works ?? []}
             />
-          ) : workSummary?.kind === 'series' ? (
-            <SeriesEditorPage
-              key={props.route.workId}
-              workId={props.route.workId}
-              assets={data.assets ?? []}
-              onSaved={props.onWorkSaved}
-              onDissolved={props.onDissolved}
-            />
           ) : (
-            <WorkEditorPage
+            <WorkRouteDispatcher
               key={props.route.workId}
+              knownKind={workSummary?.kind}
               workId={props.route.workId}
               assets={data.assets ?? []}
               works={data.works ?? []}
               sourceLocale={data.project.site.sourceLocale}
               locales={data.project.site.locales}
+              readOnly={isAiTakeoverLocked}
               onSaved={props.onWorkSaved}
+              onDissolved={props.onDissolved}
             />
           )}
         </>
@@ -2567,6 +2569,7 @@ function MainArea(props: {
             assets={data.assets ?? []}
             locales={data.project.site.locales}
             sourceLocale={data.project.site.sourceLocale}
+            readOnly={isAiTakeoverLocked}
             onSaved={props.onWorkSaved}
           />
         </>

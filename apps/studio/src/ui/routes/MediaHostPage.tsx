@@ -72,6 +72,7 @@ import type { LightboxPhotoEntry } from '../features/media/MediaModals.js';
 import {
   buildUnifiedMediaItems,
   collectPageReferencedWorks,
+  countGraphemes,
   filterUnifiedMediaItems,
   parseWorkContentToMeta,
   readLocalizedMap,
@@ -179,6 +180,10 @@ interface MediaHostText {
   readonly batchAssignColPlaceholder: string;
   readonly batchPublishSelected: string;
   readonly batchHideSelected: string;
+  readonly batchWithdrawnDone: string;
+  readonly batchPublishedDone: string;
+  readonly batchWithdrawnPartial: string;
+  readonly unsavedSwitchConfirm: string;
   readonly setFocus: string;
   readonly focusUpdated: string;
   readonly trashRawBtn: string;
@@ -257,6 +262,10 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
     batchAssignColPlaceholder: '加入合集…',
     batchPublishSelected: '恢复公开',
     batchHideSelected: '设为暂不公开',
+    batchWithdrawnDone: '已将 {count} 件作品设为暂不公开。',
+    batchPublishedDone: '已将 {count} 件作品恢复公开。',
+    batchWithdrawnPartial: '已完成 {succeeded} 件，{failed} 件失败：{reason}',
+    unsavedSwitchConfirm: '右侧面板还有未保存的更改，确定切换到其他条目？',
     setFocus: '设为焦点',
     focusUpdated: '已设为 AI 关注焦点',
     trashRawBtn: '移入回收站',
@@ -341,6 +350,10 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
     batchAssignColPlaceholder: '加入合集…',
     batchPublishSelected: '恢復公開',
     batchHideSelected: '設為暫不公開',
+    batchWithdrawnDone: '已將 {count} 件作品設為暫不公開。',
+    batchPublishedDone: '已將 {count} 件作品恢復公開。',
+    batchWithdrawnPartial: '已完成 {succeeded} 件，{failed} 件失敗：{reason}',
+    unsavedSwitchConfirm: '右側面板還有未儲存的變更，確定切換到其他項目？',
     setFocus: '設為焦點',
     focusUpdated: '已設為 AI 關注焦點',
     trashRawBtn: '移入回收筒',
@@ -425,6 +438,10 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
     batchAssignColPlaceholder: 'Add to collection…',
     batchPublishSelected: 'Publish selected',
     batchHideSelected: 'Hide selected',
+    batchWithdrawnDone: 'Hidden {count} work(s) from published site.',
+    batchPublishedDone: 'Published {count} work(s).',
+    batchWithdrawnPartial: 'Updated {succeeded}, failed {failed}: {reason}',
+    unsavedSwitchConfirm: 'You have unsaved edits in the inspector. Switch item anyway?',
     setFocus: 'Focus',
     focusUpdated: 'AI focus updated',
     trashRawBtn: 'Move to trash',
@@ -509,6 +526,10 @@ const MEDIA_HOST_TEXT: Readonly<Record<Locale, MediaHostText>> = {
     batchAssignColPlaceholder: 'コレクションに追加…',
     batchPublishSelected: '公開に戻す',
     batchHideSelected: '非公開にする',
+    batchWithdrawnDone: '{count} 件の作品を非公開にしました。',
+    batchPublishedDone: '{count} 件の作品を公開に戻しました。',
+    batchWithdrawnPartial: '{succeeded} 件更新、{failed} 件失敗：{reason}',
+    unsavedSwitchConfirm: '右パネルに未保存の変更があります。別の項目へ切り替えますか？',
     setFocus: '焦点設定',
     focusUpdated: 'AI 焦点を設定しました',
     trashRawBtn: 'ゴミ箱へ移動',
@@ -551,6 +572,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
   const effectiveKind = normalizeActiveKind(props.activeTab);
 
   // 聚合状态（来自 /api/library, /api/state, 页面引用与作品元数据）
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [libraryAssetsById, setLibraryAssetsById] = useState<
     Readonly<Record<string, AssetSummaryView>>
   >({});
@@ -573,6 +595,9 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
   >({});
   const aliveRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  const workMetaByIdRef = useRef(workMetaById);
+  const selectedKeyRef = useRef<string | null>(null);
+  const inspectorDirtyRef = useRef(false);
   const cullingFieldSeqRef = useRef<
     Map<string, Partial<Record<'rating' | 'pickFlag' | 'rotation' | 'focalPoint', number>>>
   >(new Map());
@@ -581,6 +606,9 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
   useEffect(() => {
     worksRef.current = props.works;
   }, [props.works]);
+  useEffect(() => {
+    workMetaByIdRef.current = workMetaById;
+  }, [workMetaById]);
   useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -717,92 +745,133 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     typeof window !== 'undefined' &&
     window.psbDesktop?.revealInFolder !== undefined;
 
-  const refreshData = useCallback(async () => {
-    const seq = ++refreshSeqRef.current;
-    const [libRes, stateRes] = await Promise.all([client.library(), client.state()]);
-    if (!aliveRef.current || seq !== refreshSeqRef.current) {
-      return;
-    }
-    if (libRes.ok) {
-      const nextAssets: Record<string, AssetSummaryView> = {};
-      const nextUsage: Record<string, AssetUsageView> = {};
-      for (const item of libRes.value.assets) {
-        nextAssets[item.id] = item;
-        nextUsage[item.id] = item.usage;
+  const refreshData = useCallback(
+    async (options?: { readonly skipPages?: boolean; readonly skipWorkMeta?: boolean }) => {
+      const seq = ++refreshSeqRef.current;
+      setFailedWorkIds({});
+      const [libRes, stateRes] = await Promise.all([client.library(), client.state()]);
+      if (!aliveRef.current || seq !== refreshSeqRef.current) {
+        return;
       }
-      const nextSeries: Record<string, number> = {};
-      for (const s of libRes.value.series) {
-        nextSeries[s.id] = s.memberCount;
+      if (libRes.ok) {
+        const nextAssets: Record<string, AssetSummaryView> = {};
+        const nextUsage: Record<string, AssetUsageView> = {};
+        for (const item of libRes.value.assets) {
+          nextAssets[item.id] = item;
+          nextUsage[item.id] = item.usage;
+        }
+        const nextSeries: Record<string, number> = {};
+        for (const s of libRes.value.series) {
+          nextSeries[s.id] = s.memberCount;
+        }
+        setLibraryAssetsById(nextAssets);
+        setUsageByAssetId(nextUsage);
+        setSeriesCounts(nextSeries);
+        setLibraryLoaded(true);
       }
-      setLibraryAssetsById(nextAssets);
-      setUsageByAssetId(nextUsage);
-      setSeriesCounts(nextSeries);
-    }
 
-    let nextCols: readonly CollectionSummaryView[] = [];
-    let nextPages: readonly PageSummaryView[] = [];
-    let nextWorks: readonly WorkSummaryView[] = worksRef.current;
-    if (stateRes.ok) {
-      nextCols = stateRes.value.collections ?? [];
-      nextPages = stateRes.value.pages ?? [];
-      nextWorks = stateRes.value.works ?? worksRef.current;
-      setCollections(nextCols);
-      const nextSource = stateRes.value.project.site.sourceLocale;
-      setSourceLocale(nextSource);
-      setLoadedLocales(stateRes.value.project.site.locales ?? [nextSource]);
-    }
+      let nextCols: readonly CollectionSummaryView[] = [];
+      let nextPages: readonly PageSummaryView[] = [];
+      let nextWorks: readonly WorkSummaryView[] = worksRef.current;
+      if (stateRes.ok) {
+        nextCols = stateRes.value.collections ?? [];
+        nextPages = stateRes.value.pages ?? [];
+        nextWorks = stateRes.value.works ?? worksRef.current;
+        setCollections(nextCols);
+        const nextSource = stateRes.value.project.site.sourceLocale;
+        setSourceLocale(nextSource);
+        setLoadedLocales(stateRes.value.project.site.locales ?? [nextSource]);
+      }
 
-    const pageTask =
-      typeof client.getPageContent === 'function' && nextPages.length > 0
-        ? Promise.all(nextPages.map((p) => client.getPageContent(p.id))).then((pageContents) => {
-            if (!aliveRef.current || seq !== refreshSeqRef.current) {
-              return;
-            }
-            const colMap = new Map<string, readonly string[]>(
-              nextCols.map((c) => [c.id, c.workIds]),
-            );
-            const titleMap: Record<string, string[]> = {};
-            pageContents.forEach((res, idx) => {
-              const page = nextPages[idx];
-              if (!res.ok || page === undefined) {
+      const liveWorkIds = new Set(nextWorks.map((w) => w.id));
+      setWorkMetaById((prev) => {
+        let pruned = false;
+        const next: Record<string, WorkMetaCacheEntry> = {};
+        for (const [id, entry] of Object.entries(prev)) {
+          if (liveWorkIds.has(id)) {
+            next[id] = entry;
+          } else {
+            pruned = true;
+          }
+        }
+        return pruned ? next : prev;
+      });
+
+      const pageTask =
+        options?.skipPages !== true &&
+        typeof client.getPageContent === 'function' &&
+        nextPages.length > 0
+          ? Promise.all(nextPages.map((p) => client.getPageContent(p.id))).then((pageContents) => {
+              if (!aliveRef.current || seq !== refreshSeqRef.current) {
                 return;
               }
-              for (const workId of collectPageReferencedWorks(res.value.frontmatter, colMap)) {
-                const list = titleMap[workId] ?? [];
-                if (!list.includes(page.title)) {
-                  list.push(page.title);
-                }
-                titleMap[workId] = list;
-              }
-            });
-            setPageTitleListByWork(titleMap);
-          })
-        : Promise.resolve();
-
-    const workTask =
-      typeof client.getWorkContent === 'function' && nextWorks.length > 0
-        ? Promise.all(nextWorks.map((w) => client.getWorkContent(w.id))).then((workContents) => {
-            if (!aliveRef.current || seq !== refreshSeqRef.current) {
-              return;
-            }
-            const metaMap: Record<string, WorkMetaCacheEntry> = {};
-            workContents.forEach((res, idx) => {
-              const work = nextWorks[idx];
-              if (!res.ok || work === undefined) {
-                return;
-              }
-              metaMap[work.id] = parseWorkContentToMeta(
-                work.id,
-                res.value.frontmatter,
-                res.value.body,
+              const colMap = new Map<string, readonly string[]>(
+                nextCols.map((c) => [c.id, c.workIds]),
               );
-            });
-            setWorkMetaById((prev) => ({ ...prev, ...metaMap }));
-          })
-        : Promise.resolve();
+              const titleMap: Record<string, string[]> = {};
+              pageContents.forEach((res, idx) => {
+                const page = nextPages[idx];
+                if (!res.ok || page === undefined) {
+                  return;
+                }
+                for (const workId of collectPageReferencedWorks(res.value.frontmatter, colMap)) {
+                  const list = titleMap[workId] ?? [];
+                  if (!list.includes(page.title)) {
+                    list.push(page.title);
+                  }
+                  titleMap[workId] = list;
+                }
+              });
+              setPageTitleListByWork(titleMap);
+            })
+          : Promise.resolve();
 
-    await Promise.all([pageTask, workTask]);
-  }, [client]);
+      const activeSelectedWorkId =
+        selectedKeyRef.current !== null && selectedKeyRef.current.startsWith('work:')
+          ? selectedKeyRef.current.slice('work:'.length)
+          : null;
+      const workIdsToFetch: string[] = [];
+      if (options?.skipWorkMeta !== true && typeof client.getWorkContent === 'function') {
+        if (activeSelectedWorkId !== null && liveWorkIds.has(activeSelectedWorkId)) {
+          workIdsToFetch.push(activeSelectedWorkId);
+        }
+        for (const w of nextWorks) {
+          if (
+            w.withdrawn === undefined &&
+            workMetaByIdRef.current[w.id] === undefined &&
+            !workIdsToFetch.includes(w.id)
+          ) {
+            workIdsToFetch.push(w.id);
+          }
+        }
+      }
+
+      const workTask =
+        workIdsToFetch.length > 0
+          ? Promise.all(workIdsToFetch.map((wid) => client.getWorkContent(wid))).then(
+              (workContents) => {
+                if (!aliveRef.current || seq !== refreshSeqRef.current) {
+                  return;
+                }
+                const metaMap: Record<string, WorkMetaCacheEntry> = {};
+                workContents.forEach((res, idx) => {
+                  const wid = workIdsToFetch[idx];
+                  if (!res.ok || wid === undefined) {
+                    return;
+                  }
+                  metaMap[wid] = parseWorkContentToMeta(wid, res.value.frontmatter, res.value.body);
+                });
+                if (Object.keys(metaMap).length > 0) {
+                  setWorkMetaById((prev) => ({ ...prev, ...metaMap }));
+                }
+              },
+            )
+          : Promise.resolve();
+
+      await Promise.all([pageTask, workTask]);
+    },
+    [client],
+  );
 
   const handleOpenRawTrash = async (assetId: string, title: string): Promise<void> => {
     if (readOnly) {
@@ -864,7 +933,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
         return;
       }
       setTrashTarget((prev) =>
-        prev === null ? null : { ...prev, deleting: false, error: text.trashErrorNotice },
+        prev === null ? null : { ...prev, deleting: false, error: explainStudioFailure(result) },
       );
       return;
     }
@@ -1064,6 +1133,35 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     }
     return visibleItems[0] ?? null;
   }, [selectedKey, visibleItems]);
+
+  useEffect(() => {
+    selectedKeyRef.current = activeItem?.key ?? selectedKey;
+  }, [activeItem?.key, selectedKey]);
+
+  const selectTile = useCallback(
+    (nextKey: string): void => {
+      if (nextKey === (activeItem?.key ?? selectedKey)) {
+        return;
+      }
+      if (
+        inspectorDirtyRef.current &&
+        typeof window !== 'undefined' &&
+        !window.confirm(text.unsavedSwitchConfirm)
+      ) {
+        return;
+      }
+      setSelectedKey(nextKey);
+    },
+    [activeItem?.key, selectedKey, text.unsavedSwitchConfirm],
+  );
+
+  const visiblePhotoAssets = useMemo(
+    () =>
+      visibleItems
+        .filter((entry) => entry.itemType !== 'series' && entry.asset !== null)
+        .map((entry) => entry.asset!),
+    [visibleItems],
+  );
 
   // 选中项未加载明细时，按需补齐 Work / Asset 详情
   useEffect(() => {
@@ -1284,7 +1382,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
       imageStore?.invalidateAsset?.(assetId);
     }
     invalidateAssetDetails([assetId]);
-    await refreshData();
+    await refreshData({ skipPages: true, skipWorkMeta: true });
     clearMatchingOverrides();
     void props.onImported();
     return true;
@@ -1339,27 +1437,37 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
   };
 
   const handleCreateSingle = async (assetId: string): Promise<void> => {
-    if (readOnly || busyAction) {
+    if (readOnly || busyAction || !libraryLoaded) {
+      return;
+    }
+    if (usageByAssetId[assetId]?.singleWorkId != null) {
       return;
     }
     setBusyAction(true);
     setNotice(null);
-    const res = await client.createWork({ kind: 'single', assetId });
-    setBusyAction(false);
-    if (!res.ok) {
-      setNotice({ tone: 'error', text: explainStudioFailure(res) });
-      return;
+    try {
+      const res = await client.createWork({ kind: 'single', assetId });
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: explainStudioFailure(res) });
+        return;
+      }
+      if (effectiveKind === 'raw') {
+        props.onTabChange('all');
+      }
+      setNotice({
+        tone: 'ok',
+        text: text.createdSingleNotice,
+      });
+      await refreshData();
+      await props.onImported();
+      if (aliveRef.current) {
+        setSelectedKey(`work:${res.value.id}`);
+      }
+    } finally {
+      if (aliveRef.current) {
+        setBusyAction(false);
+      }
     }
-    if (effectiveKind === 'raw') {
-      props.onTabChange('all');
-    }
-    setSelectedKey(`work:${res.value.id}`);
-    setNotice({
-      tone: 'ok',
-      text: text.createdSingleNotice,
-    });
-    await refreshData();
-    void props.onImported();
   };
 
   const handleSaveAssetMeta = async (
@@ -1447,6 +1555,52 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     void props.onImported();
   };
 
+  const resolveCheckedPhotoIds = async (): Promise<readonly string[]> => {
+    const missingSeriesIds = checkedItems
+      .filter(
+        (it) =>
+          it.itemType === 'series' && it.work !== null && workMetaById[it.work.id] === undefined,
+      )
+      .map((it) => it.work!.id);
+    let extraMeta: Record<string, WorkMetaCacheEntry> = {};
+    if (missingSeriesIds.length > 0 && typeof client.getWorkContent === 'function') {
+      const fetched = await Promise.all(missingSeriesIds.map((wid) => client.getWorkContent(wid)));
+      const next: Record<string, WorkMetaCacheEntry> = {};
+      fetched.forEach((res, idx) => {
+        const wid = missingSeriesIds[idx];
+        if (res.ok && wid !== undefined) {
+          next[wid] = parseWorkContentToMeta(wid, res.value.frontmatter, res.value.body);
+        }
+      });
+      if (Object.keys(next).length > 0) {
+        extraMeta = next;
+        if (aliveRef.current) {
+          setWorkMetaById((prev) => ({ ...prev, ...next }));
+        }
+      }
+    }
+    const ids: string[] = [];
+    for (const it of checkedItems) {
+      if (it.itemType === 'series' && it.work !== null) {
+        const meta = workMetaById[it.work.id] ?? extraMeta[it.work.id];
+        const members =
+          meta !== undefined && meta.members.length > 0
+            ? meta.members
+            : it.coverAssetId !== null
+              ? [it.coverAssetId]
+              : [];
+        for (const mid of members) {
+          if (!ids.includes(mid)) {
+            ids.push(mid);
+          }
+        }
+      } else if (it.coverAssetId !== null && !ids.includes(it.coverAssetId)) {
+        ids.push(it.coverAssetId);
+      }
+    }
+    return ids;
+  };
+
   const openCreateSeriesModal = (initialIds?: readonly string[]): void => {
     if (readOnly || effectiveAssets.length === 0) {
       return;
@@ -1455,6 +1609,17 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     setKeepSinglesDraft(true);
     setSeriesMemberDraft(initialIds !== undefined ? [...initialIds] : []);
     setCreateSeriesOpen(true);
+  };
+
+  const openCreateSeriesFromChecked = async (): Promise<void> => {
+    if (readOnly || effectiveAssets.length === 0) {
+      return;
+    }
+    const resolved = await resolveCheckedPhotoIds();
+    if (!aliveRef.current) {
+      return;
+    }
+    openCreateSeriesModal(resolved);
   };
 
   const singleWorkIdsInSeriesDraft = useMemo(() => {
@@ -1472,6 +1637,10 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     if (readOnly || createSeriesBusy || seriesMemberDraft.length === 0) {
       return;
     }
+    const title = seriesTitleDraft.trim();
+    if (countGraphemes(title) > 20) {
+      return;
+    }
     setCreateSeriesBusy(true);
     setNotice(null);
     const created = await client.createWork({
@@ -1485,44 +1654,47 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
       return;
     }
     const newSeriesId = created.value.id;
-    const title = seriesTitleDraft.trim();
+    let titleError: string | null = null;
     if (title.length > 0) {
       const titleRes = await client.saveWork(newSeriesId, { title });
       if (!titleRes.ok) {
-        setNotice({ tone: 'error', text: explainStudioFailure(titleRes) });
+        titleError = explainStudioFailure(titleRes);
       }
     }
 
     let blocked = 0;
+    let collectionError: string | null = null;
     if (!keepSinglesDraft && singleWorkIdsInSeriesDraft.length > 0) {
       const removableIds = singleWorkIdsInSeriesDraft.filter(
         (singleId) => (pageTitleListByWork[singleId]?.length ?? 0) === 0,
       );
       blocked += singleWorkIdsInSeriesDraft.length - removableIds.length;
-      const replaced = new Set(removableIds);
-      if (replaced.size > 0) {
+      const deletedIds = new Set<string>();
+      for (const singleId of removableIds) {
+        const delRes = await client.deleteWork(singleId);
+        if (delRes.ok) {
+          deletedIds.add(singleId);
+        } else {
+          blocked += 1;
+        }
+      }
+      if (deletedIds.size > 0) {
         for (const col of collections) {
-          if (!col.workIds.some((id) => replaced.has(id))) {
+          if (!col.workIds.some((id) => deletedIds.has(id))) {
             continue;
           }
           const nextIds: string[] = [];
           const seen = new Set<string>();
           for (const id of col.workIds) {
-            const next = replaced.has(id) ? newSeriesId : id;
+            const next = deletedIds.has(id) ? newSeriesId : id;
             if (!seen.has(next)) {
               seen.add(next);
               nextIds.push(next);
             }
           }
           const colRes = await client.saveCollection(col.id, { workIds: nextIds });
-          if (!colRes.ok) {
-            setNotice({ tone: 'error', text: explainStudioFailure(colRes) });
-          }
-        }
-        for (const singleId of removableIds) {
-          const delRes = await client.deleteWork(singleId);
-          if (!delRes.ok) {
-            blocked += 1;
+          if (!colRes.ok && collectionError === null) {
+            collectionError = explainStudioFailure(colRes);
           }
         }
       }
@@ -1539,6 +1711,10 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
         tone: 'error',
         text: copy.media.createSeriesPartialRemoveWarn.replace('{count}', String(blocked)),
       });
+    } else if (titleError !== null) {
+      setNotice({ tone: 'error', text: titleError });
+    } else if (collectionError !== null) {
+      setNotice({ tone: 'error', text: collectionError });
     } else {
       props.onOpenWork(newSeriesId);
     }
@@ -1592,8 +1768,9 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     }
     setBusyAction(true);
     setNotice(null);
+    const resolvedIds = await resolveCheckedPhotoIds();
     const res = await client.batchUpdateAssets({
-      ids: checkedPhotoIdsForSeries,
+      ids: resolvedIds,
       ...patch,
     });
     setBusyAction(false);
@@ -1608,10 +1785,8 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
         String(res.value.updatedIds.length),
       ),
     });
-    invalidateAssetDetails(
-      res.value.updatedIds.length > 0 ? res.value.updatedIds : checkedPhotoIdsForSeries,
-    );
-    await refreshData();
+    invalidateAssetDetails(res.value.updatedIds.length > 0 ? res.value.updatedIds : resolvedIds);
+    await refreshData({ skipPages: true, skipWorkMeta: true });
     void props.onImported();
     return true;
   };
@@ -1647,25 +1822,30 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     const assetIds = checkedRawItems
       .map((it) => it.asset?.id)
       .filter((id): id is string => id !== undefined);
-    if (readOnly || assetIds.length === 0 || busyAction) {
+    if (readOnly || !libraryLoaded || assetIds.length === 0 || busyAction) {
       return;
     }
     setBusyAction(true);
-    const res = await client.batchCreateWorks({ mode: 'single', assetIds });
-    setBusyAction(false);
-    if (!res.ok) {
-      setNotice({ tone: 'error', text: explainStudioFailure(res) });
-      return;
+    try {
+      const res = await client.batchCreateWorks({ mode: 'single', assetIds });
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: explainStudioFailure(res) });
+        return;
+      }
+      setCheckedKeys([]);
+      setNotice({
+        tone: 'ok',
+        text: messages.culling.batchWorksSummary
+          .replace('{created}', String(res.value.createdIds.length))
+          .replace('{skipped}', String(res.value.skippedAssetIds.length)),
+      });
+      await refreshData();
+      await props.onImported();
+    } finally {
+      if (aliveRef.current) {
+        setBusyAction(false);
+      }
     }
-    setCheckedKeys([]);
-    setNotice({
-      tone: 'ok',
-      text: messages.culling.batchWorksSummary
-        .replace('{created}', String(res.value.createdIds.length))
-        .replace('{skipped}', String(res.value.skippedAssetIds.length)),
-    });
-    await refreshData();
-    void props.onImported();
   };
 
   const handleBatchRemoveCollection = async (collectionId: string): Promise<void> => {
@@ -1746,8 +1926,24 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     }
     setBusyAction(false);
     setCheckedKeys(failedKeys);
-    if (firstFailure !== null) {
+    if (firstFailure !== null && succeededCount > 0) {
+      setNotice({
+        tone: 'error',
+        text: interpolate(text.batchWithdrawnPartial, {
+          succeeded: succeededCount,
+          failed: failedKeys.length,
+          reason: explainStudioFailure(firstFailure),
+        }),
+      });
+    } else if (firstFailure !== null) {
       setNotice({ tone: 'error', text: explainStudioFailure(firstFailure) });
+    } else if (succeededCount > 0) {
+      setNotice({
+        tone: 'ok',
+        text: interpolate(nextWithdrawn ? text.batchWithdrawnDone : text.batchPublishedDone, {
+          count: succeededCount,
+        }),
+      });
     }
     if (succeededCount > 0) {
       await refreshData();
@@ -1891,7 +2087,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
             className="btn btn-with-icon"
             data-psb="new-series-btn"
             disabled={readOnly || effectiveAssets.length === 0}
-            onClick={() => openCreateSeriesModal(checkedPhotoIdsForSeries)}
+            onClick={() => void openCreateSeriesFromChecked()}
             type="button"
           >
             <SeriesIcon size={16} />
@@ -2126,9 +2322,6 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                 {visibleItems.map((item) => {
                   const isActive = activeItem?.key === item.key;
                   const isChecked = validCheckedKeys.includes(item.key);
-                  const visiblePhotoAssets = visibleItems
-                    .filter((entry) => entry.itemType !== 'series' && entry.asset !== null)
-                    .map((entry) => entry.asset!);
                   const openItemDetail = (): void => {
                     if (item.itemType === 'series' && item.work !== null) {
                       props.onOpenWork(item.work.id);
@@ -2146,7 +2339,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                       openItemDetail();
                     } else if (event.key === ' ') {
                       event.preventDefault();
-                      setSelectedKey(item.key);
+                      selectTile(item.key);
                     }
                   };
                   return (
@@ -2164,7 +2357,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                         if (event.shiftKey) {
                           toggleCheckedKey(item.key, true);
                         }
-                        setSelectedKey(item.key);
+                        selectTile(item.key);
                       }}
                       onDoubleClick={openItemDetail}
                       onKeyDown={handleKeyDown}
@@ -2174,6 +2367,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                         <MediaThumbImage
                           alt={item.title}
                           assetId={item.coverAssetId}
+                          mime={item.asset?.mime}
                           objectPosition={focalPointToObjectPosition(item.asset?.focalPoint)}
                           width={480}
                         />
@@ -2272,7 +2466,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                         data-key={item.key}
                         data-psb="media-list-row"
                         key={item.key}
-                        onClick={() => setSelectedKey(item.key)}
+                        onClick={() => selectTile(item.key)}
                         onDoubleClick={openAction}
                       >
                         <input
@@ -2287,6 +2481,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                           <MediaThumbImage
                             alt={item.title}
                             assetId={item.coverAssetId}
+                            mime={item.asset?.mime}
                             objectPosition={focalPointToObjectPosition(item.asset?.focalPoint)}
                             width={480}
                           />
@@ -2340,7 +2535,11 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
           canRevealInFolder={canRevealInFolder}
           collections={collections}
           item={activeItem}
+          libraryLoaded={libraryLoaded}
           onCreateSingle={handleCreateSingle}
+          onDirtyChange={(dirty) => {
+            inspectorDirtyRef.current = dirty;
+          }}
           onOpenLightbox={handleOpenLightbox}
           onOpenSwapPhoto={(workId, currentAssetId) =>
             setSwapPhotoTarget({ workId, currentAssetId })
@@ -2474,7 +2673,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
             className="btn btn-primary btn-sm"
             data-psb="batch-create-series"
             disabled={readOnly || checkedPhotoIdsForSeries.length < 2 || busyAction}
-            onClick={() => openCreateSeriesModal(checkedPhotoIdsForSeries)}
+            onClick={() => void openCreateSeriesFromChecked()}
             type="button"
           >
             {text.batchCreateSeries}
@@ -2484,7 +2683,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
             <button
               className="btn btn-sm"
               data-psb="batch-create-singles"
-              disabled={readOnly || busyAction}
+              disabled={readOnly || !libraryLoaded || busyAction}
               onClick={() => void handleBatchSingles()}
               type="button"
             >
@@ -2610,7 +2809,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                   <input
                     className="field-input"
                     data-psb="batch-meta-location"
-                    disabled={batchClearLocation || busyAction}
+                    disabled={readOnly || batchClearLocation || busyAction}
                     id="batch-meta-location"
                     onChange={(event) => setBatchLocationDraft(event.target.value)}
                     placeholder={messages.culling.batchLocationPlaceholder}
@@ -2620,6 +2819,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                   <label className="psb-cull-toggle">
                     <input
                       checked={batchClearLocation}
+                      disabled={readOnly || busyAction}
                       onChange={(event) => setBatchClearLocation(event.target.checked)}
                       type="checkbox"
                     />
@@ -2631,7 +2831,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
                   <textarea
                     className="field-textarea"
                     data-psb="batch-meta-caption"
-                    disabled={busyAction}
+                    disabled={readOnly || busyAction}
                     id="batch-meta-caption"
                     onChange={(event) => setBatchCaptionDraft(event.target.value)}
                     placeholder={messages.culling.batchCaptionPlaceholder}
@@ -2676,6 +2876,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
               prev.includes(aid) ? prev.filter((id) => id !== aid) : [...prev, aid],
             )
           }
+          readOnly={readOnly}
           selectedIds={seriesMemberDraft}
           singleWorkCount={singleWorkIdsInSeriesDraft.length}
           titleDraft={seriesTitleDraft}
@@ -2703,6 +2904,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
               },
             );
           }}
+          readOnly={readOnly}
         />
       ) : null}
 
@@ -2716,6 +2918,7 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
             setDeleteBlockedPaths([]);
           }}
           onConfirm={() => void handleConfirmDeleteWork()}
+          readOnly={readOnly}
           workTitle={deleteTarget.workTitle}
         />
       ) : null}

@@ -6,7 +6,7 @@
  * - 严格遵守 `.lock` 只读保护（`disabled` 时禁写且不可拖拽准星）。
  */
 import '../../styles/media-adjustments.css';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, PointerEvent, ReactElement } from 'react';
 import { FocusTargetIcon, PhotoIcon, ResetIcon, RotateCcwIcon, RotateCwIcon } from '@psb/ui-kit';
 
@@ -212,7 +212,9 @@ export interface FocalPointEditorProps {
   readonly size?: 'compact' | 'large' | undefined;
   readonly lang?: Locale | undefined;
   readonly testPrefix?: string | undefined;
-  readonly onCommitFocalPoint: (focalPoint: AssetFocalPointView | null) => void;
+  readonly onCommitFocalPoint: (
+    focalPoint: AssetFocalPointView | null,
+  ) => void | boolean | Promise<boolean | void>;
 }
 
 export function FocalPointEditor(props: FocalPointEditorProps): ReactElement {
@@ -225,6 +227,14 @@ export function FocalPointEditor(props: FocalPointEditorProps): ReactElement {
   const canvasRef = useRef<HTMLDivElement>(null);
   const draggingPointerIdRef = useRef<number | null>(null);
   const suppressClickRef = useRef(false);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const propFocal = resolveAssetFocalPoint(props.focalPoint);
   const propKey = `${props.assetId}:${String(propFocal.x)}:${String(propFocal.y)}`;
@@ -240,8 +250,24 @@ export function FocalPointEditor(props: FocalPointEditorProps): ReactElement {
   const objectPosition = focalPointToObjectPosition(activeFocal);
 
   const commitFocal = (next: AssetFocalPointView): void => {
-    setOptimistic({ forKey: propKey, value: next });
-    props.onCommitFocalPoint(isCenterFocalPoint(next) ? null : next);
+    const entry = { forKey: propKey, value: next };
+    setOptimistic(entry);
+    const result = props.onCommitFocalPoint(isCenterFocalPoint(next) ? null : next);
+    if (result === false) {
+      setOptimistic((prev) => (prev === entry ? null : prev));
+    } else if (result !== undefined && typeof (result as Promise<unknown>).then === 'function') {
+      void (result as Promise<boolean | void>)
+        .then((ok) => {
+          if (aliveRef.current && ok === false) {
+            setOptimistic((prev) => (prev === entry ? null : prev));
+          }
+        })
+        .catch(() => {
+          if (aliveRef.current) {
+            setOptimistic((prev) => (prev === entry ? null : prev));
+          }
+        });
+    }
   };
 
   const resolveFromClientPoint = (clientX: number, clientY: number): AssetFocalPointView | null => {
@@ -333,8 +359,7 @@ export function FocalPointEditor(props: FocalPointEditorProps): ReactElement {
     if (disabled || isCenter) {
       return;
     }
-    setOptimistic({ forKey: propKey, value: { x: 0.5, y: 0.5 } });
-    props.onCommitFocalPoint(null);
+    commitFocal({ x: 0.5, y: 0.5 });
   };
 
   const placeholderRatio =

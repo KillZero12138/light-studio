@@ -42,6 +42,7 @@ export interface WorkMetaCacheEntry {
   readonly id: string;
   readonly kind: 'single' | 'series';
   readonly title: string;
+  readonly titleLocalized?: Readonly<Record<string, string>>;
   readonly body: string;
   readonly text: Localized<string>;
   readonly customFields: readonly WorkCustomFieldItem[];
@@ -50,6 +51,7 @@ export interface WorkMetaCacheEntry {
   readonly members: readonly string[];
   readonly coverAssetId: string | null;
   readonly sceneNotes: Readonly<Record<string, string>>;
+  readonly sceneNotesLocalized?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly createdAt: string;
 }
 
@@ -128,6 +130,35 @@ export function readCustomFieldList(raw: unknown): WorkCustomFieldItem[] {
   return out;
 }
 
+export function readNestedLocalizedMap(raw: unknown): Record<string, Record<string, string>> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, Record<string, string>> = {};
+  for (const [assetId, locMap] of Object.entries(raw as Record<string, unknown>)) {
+    const cleaned: Record<string, string> = {};
+    for (const [loc, val] of Object.entries(readLocalizedMap(locMap))) {
+      const trimmed = val.trim();
+      if (trimmed.length > 0) {
+        cleaned[loc] = trimmed;
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      out[assetId] = cleaned;
+    }
+  }
+  return out;
+}
+
+function joinLocalizedValues(map: Localized<string> | undefined): string {
+  if (map === undefined) {
+    return '';
+  }
+  return Object.values(map)
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join(' ');
+}
+
 export function parseWorkContentToMeta(
   workId: string,
   frontmatter: Readonly<Record<string, unknown>>,
@@ -151,10 +182,18 @@ export function parseWorkContentToMeta(
       }
     }
   }
+  const titleLocalized: Record<string, string> = {};
+  for (const [loc, val] of Object.entries(readLocalizedMap(frontmatter['titleLocalized']))) {
+    const trimmed = val.trim();
+    if (trimmed.length > 0) {
+      titleLocalized[loc] = trimmed;
+    }
+  }
   return {
     id: workId,
     kind,
     title: typeof frontmatter['title'] === 'string' ? frontmatter['title'] : '',
+    titleLocalized,
     body,
     text: readLocalizedMap(frontmatter['text']),
     customFields: readCustomFieldList(frontmatter['customFields']),
@@ -164,52 +203,134 @@ export function parseWorkContentToMeta(
     coverAssetId:
       typeof frontmatter['coverAssetId'] === 'string' ? frontmatter['coverAssetId'] : null,
     sceneNotes,
+    sceneNotesLocalized: readNestedLocalizedMap(frontmatter['sceneNotesLocalized']),
     createdAt: typeof frontmatter['createdAt'] === 'string' ? frontmatter['createdAt'] : '',
   };
 }
 
-/** 扫描某页面 frontmatter.layout.blocks 中显式引用到的作品 id（含合集间接展开）。 */
+/** 扫描某页面 frontmatter（v2 blocks + bindings/links/blockLink/legacy + v1 modules）中引用到的作品 id（含合集间接展开）。 */
 export function collectPageReferencedWorks(
   frontmatter: Readonly<Record<string, unknown>>,
   collectionsById: ReadonlyMap<string, readonly string[]>,
 ): Set<string> {
   const referenced = new Set<string>();
+  const addCollectionWorks = (collectionId: unknown): void => {
+    if (typeof collectionId !== 'string') {
+      return;
+    }
+    const workIds = collectionsById.get(collectionId);
+    if (workIds !== undefined) {
+      for (const wid of workIds) {
+        referenced.add(wid);
+      }
+    }
+  };
+  const visitLinkTarget = (target: unknown): void => {
+    if (typeof target !== 'object' || target === null || Array.isArray(target)) {
+      return;
+    }
+    const rec = target as Record<string, unknown>;
+    if (rec['type'] === 'work' && typeof rec['workId'] === 'string') {
+      referenced.add(rec['workId']);
+      return;
+    }
+    if (typeof rec['target'] === 'object' && rec['target'] !== null) {
+      visitLinkTarget(rec['target']);
+    }
+  };
+  const visitLegacyPayload = (payload: unknown): void => {
+    if (typeof payload !== 'object' || payload === null) {
+      return;
+    }
+    if (Array.isArray(payload)) {
+      for (const item of payload) {
+        visitLegacyPayload(item);
+      }
+      return;
+    }
+    const rec = payload as Record<string, unknown>;
+    if (typeof rec['workId'] === 'string') {
+      referenced.add(rec['workId']);
+    }
+    if (Array.isArray(rec['workIds'])) {
+      for (const wid of rec['workIds']) {
+        if (typeof wid === 'string') {
+          referenced.add(wid);
+        }
+      }
+    }
+    if (typeof rec['collectionId'] === 'string') {
+      addCollectionWorks(rec['collectionId']);
+    }
+    if (typeof rec['target'] === 'object' && rec['target'] !== null) {
+      visitLinkTarget(rec['target']);
+    }
+    if (Array.isArray(rec['items'])) {
+      visitLegacyPayload(rec['items']);
+    }
+    if (Array.isArray(rec['entries'])) {
+      visitLegacyPayload(rec['entries']);
+    }
+    if (Array.isArray(rec['links'])) {
+      visitLegacyPayload(rec['links']);
+    }
+    if (typeof rec['source'] === 'object' && rec['source'] !== null) {
+      visitLegacyPayload(rec['source']);
+    }
+  };
+
   const layout = frontmatter['layout'];
-  if (typeof layout !== 'object' || layout === null || Array.isArray(layout)) {
-    return referenced;
-  }
-  const blocks = (layout as Record<string, unknown>)['blocks'];
-  if (!Array.isArray(blocks)) {
-    return referenced;
-  }
-  for (const blk of blocks) {
-    if (typeof blk !== 'object' || blk === null || Array.isArray(blk)) {
-      continue;
-    }
-    const bindings = (blk as Record<string, unknown>)['bindings'];
-    if (typeof bindings !== 'object' || bindings === null || Array.isArray(bindings)) {
-      continue;
-    }
-    for (const binding of Object.values(bindings as Record<string, unknown>)) {
-      if (typeof binding !== 'object' || binding === null || Array.isArray(binding)) {
-        continue;
-      }
-      const b = binding as Record<string, unknown>;
-      if (b['type'] === 'works' && Array.isArray(b['workIds'])) {
-        for (const wid of b['workIds']) {
-          if (typeof wid === 'string') {
-            referenced.add(wid);
+  if (typeof layout === 'object' && layout !== null && !Array.isArray(layout)) {
+    const blocks = (layout as Record<string, unknown>)['blocks'];
+    if (Array.isArray(blocks)) {
+      for (const blk of blocks) {
+        if (typeof blk !== 'object' || blk === null || Array.isArray(blk)) {
+          continue;
+        }
+        const blkRec = blk as Record<string, unknown>;
+        if ('blockLink' in blkRec) {
+          visitLinkTarget(blkRec['blockLink']);
+        }
+        if (blkRec['source'] === 'system' && 'legacyPayload' in blkRec) {
+          visitLegacyPayload(blkRec['legacyPayload']);
+        }
+        const bindings = blkRec['bindings'];
+        if (typeof bindings !== 'object' || bindings === null || Array.isArray(bindings)) {
+          continue;
+        }
+        for (const binding of Object.values(bindings as Record<string, unknown>)) {
+          if (typeof binding !== 'object' || binding === null || Array.isArray(binding)) {
+            continue;
+          }
+          const b = binding as Record<string, unknown>;
+          if (b['type'] === 'works' && Array.isArray(b['workIds'])) {
+            for (const wid of b['workIds']) {
+              if (typeof wid === 'string') {
+                referenced.add(wid);
+              }
+            }
+          } else if (b['type'] === 'collection') {
+            addCollectionWorks(b['collectionId']);
+          } else if (b['type'] === 'links') {
+            const linkList = Array.isArray(b['entries'])
+              ? b['entries']
+              : Array.isArray(b['items'])
+                ? b['items']
+                : [];
+            for (const entry of linkList) {
+              if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+                visitLinkTarget((entry as Record<string, unknown>)['target']);
+              }
+            }
           }
         }
-      } else if (b['type'] === 'collection' && typeof b['collectionId'] === 'string') {
-        const workIds = collectionsById.get(b['collectionId']);
-        if (workIds !== undefined) {
-          for (const wid of workIds) {
-            referenced.add(wid);
-          }
-        }
       }
     }
+  }
+
+  const modules = frontmatter['modules'];
+  if (Array.isArray(modules)) {
+    visitLegacyPayload(modules);
   }
   return referenced;
 }
@@ -259,7 +380,14 @@ export function buildUnifiedMediaItems(params: {
   for (const w of works) {
     workIdsSeen.add(w.id);
     const meta = workMetaById[w.id];
-    const effectiveCoverId = meta?.coverAssetId ?? w.coverAssetId ?? meta?.members[0] ?? null;
+    const hasAssetCatalog = assetById.size > 0;
+    const assetExists = (aid: string | null | undefined): aid is string =>
+      aid !== null && aid !== undefined && (!hasAssetCatalog || assetById.has(aid));
+    const preferredCover = meta?.coverAssetId ?? w.coverAssetId ?? null;
+    const effectiveCoverId = assetExists(preferredCover)
+      ? preferredCover
+      : (meta?.members.find((mid) => assetExists(mid)) ??
+        (w.kind === 'single' && assetExists(meta?.assetId) ? meta.assetId : null));
     if (w.coverAssetId !== null) {
       exhibitedAssetIds.add(w.coverAssetId);
     }
@@ -276,6 +404,7 @@ export function buildUnifiedMediaItems(params: {
     const cols = collectionsByWork.get(w.id) ?? [];
     const colLabel =
       cols.length > 0 ? cols.map((c) => c.name).join(' · ') : pickText(UNCATEGORIZED_LABELS, lang);
+    const colLocalizedText = cols.map((c) => joinLocalizedValues(c.nameLocalized)).join(' ');
     const title = w.title.length > 0 ? w.title : (meta?.title ?? '');
     const story = meta !== undefined ? pickLocalizedText(meta.text, sourceLocale) : '';
     const dimFallback =
@@ -288,15 +417,24 @@ export function buildUnifiedMediaItems(params: {
     const memberNames = (meta?.members ?? [])
       .map((mid) => {
         const a = assetById.get(mid);
-        return a === undefined ? '' : `${a.title} ${fileNameOf(a.path)}`;
+        return a === undefined
+          ? ''
+          : `${a.title} ${joinLocalizedValues(a.titleLocalized)} ${fileNameOf(a.path)}`;
       })
       .join(' ');
     const searchText = [
       title,
+      joinLocalizedValues(w.titleLocalized),
+      joinLocalizedValues(meta?.titleLocalized),
       story,
+      joinLocalizedValues(meta?.text),
       meta?.body ?? '',
       colLabel,
+      colLocalizedText,
       coverAsset?.title ?? '',
+      joinLocalizedValues(coverAsset?.titleLocalized),
+      joinLocalizedValues(coverAsset?.locationName),
+      joinLocalizedValues(coverAsset?.text),
       coverAsset !== null ? fileNameOf(coverAsset.path) : '',
       memberNames,
     ]
@@ -332,7 +470,7 @@ export function buildUnifiedMediaItems(params: {
       subtitleRight: dateRight,
       searchText,
       aspect: computeAssetAspect(coverAsset?.width, coverAsset?.height),
-      withdrawn: meta?.withdrawn ?? false,
+      withdrawn: meta?.withdrawn ?? w.withdrawn ?? false,
       seriesCount: memberCount,
       usageCount: pageRefCounts[w.id] ?? 0,
       pageRefCount: pageRefCounts[w.id] ?? 0,
@@ -362,7 +500,16 @@ export function buildUnifiedMediaItems(params: {
       title: fileLabel,
       subtitleLeft: '',
       subtitleRight: dimText,
-      searchText: [a.title, fileNameOf(a.path), a.exif?.camera ?? '', locText, captionText]
+      searchText: [
+        a.title,
+        joinLocalizedValues(a.titleLocalized),
+        fileNameOf(a.path),
+        a.exif?.camera ?? '',
+        locText,
+        joinLocalizedValues(a.locationName),
+        captionText,
+        joinLocalizedValues(a.text),
+      ]
         .join(' ')
         .toLowerCase(),
       aspect: computeAssetAspect(a.width, a.height),

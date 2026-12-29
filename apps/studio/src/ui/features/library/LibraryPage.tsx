@@ -341,6 +341,7 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
   const [exifFilter, setExifFilter] = useState<LibraryExifFilter>('all');
   const [usageFilter, setUsageFilter] = useState<LibraryUsageFilter>('all');
   const [usageById, setUsageById] = useState<Readonly<Record<string, AssetUsageView>>>({});
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [libraryAssetsById, setLibraryAssetsById] = useState<
     Readonly<Record<string, AssetSummaryView>>
   >({});
@@ -362,6 +363,17 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
   const [assigning, setAssigning] = useState(false);
   const [assignMessage, setAssignMessage] = useState<string | null>(null);
   const [assignError, setAssignError] = useState<ErrorKind | null>(null);
+  const aliveRef = useRef(true);
+  const detailSeqRef = useRef(0);
+  const cullingSeqRef = useRef<Map<string, number>>(new Map());
+  const nextCullingSeqRef = useRef(0);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const collections = props.collections ?? fetchedCollections;
 
@@ -381,6 +393,7 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
       }
       setUsageById(nextUsage);
       setLibraryAssetsById(nextAssets);
+      setLibraryLoaded(true);
     }
     if (stateRes.ok) {
       const nextStateAssets: Record<string, AssetSummaryView> = {};
@@ -439,13 +452,14 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
 
   const openDetail = useCallback(
     (id: string): void => {
+      const seq = ++detailSeqRef.current;
       setDetail({ phase: 'loading', assetId: id });
       void client.assetDetail(id).then((result) => {
+        if (!aliveRef.current || seq !== detailSeqRef.current) {
+          return;
+        }
         setDetail((current) => {
           if (current.phase === 'idle') {
-            return current;
-          }
-          if (current.phase === 'loading' && current.assetId !== id) {
             return current;
           }
           return result.ok
@@ -519,12 +533,13 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
   ]);
 
   const createSingleForIds = useCallback(
-    async (assetIds: readonly string[]): Promise<void> => {
-      if (readOnly || assetIds.length === 0 || creatingSingle) {
-        return;
+    async (assetIds: readonly string[]): Promise<boolean> => {
+      if (readOnly || !libraryLoaded || assetIds.length === 0 || creatingSingle) {
+        return false;
       }
       setCreatingSingle(true);
       setCreateError(null);
+      let createdAny = false;
       try {
         let lastCreatedId: string | null = null;
         for (const assetId of assetIds) {
@@ -536,8 +551,13 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
           const created = await client.createWork({ kind: 'single', assetId });
           if (!created.ok) {
             setCreateError(created.errorKind);
-            return;
+            if (createdAny) {
+              notifyParentChanged();
+              await refreshProjections();
+            }
+            return false;
           }
+          createdAny = true;
           lastCreatedId = created.value.id;
         }
         notifyParentChanged();
@@ -545,19 +565,37 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
         if (assetIds.length === 1 && lastCreatedId !== null) {
           props.onOpenWork?.(lastCreatedId);
         }
+        return true;
       } finally {
-        setCreatingSingle(false);
+        if (aliveRef.current) {
+          setCreatingSingle(false);
+        }
       }
     },
-    [client, creatingSingle, notifyParentChanged, props, readOnly, refreshProjections, usageById],
+    [
+      client,
+      creatingSingle,
+      libraryLoaded,
+      notifyParentChanged,
+      props,
+      readOnly,
+      refreshProjections,
+      usageById,
+    ],
   );
 
-  const createSingle = useCallback((): void => {
-    void createSingleForIds(selectedIds).then(() => {
-      setSelectedIds([]);
-      setCoverAssetId(null);
-    });
-  }, [createSingleForIds, selectedIds]);
+  const createSingle = useCallback(
+    (targetAssetId?: string): void => {
+      const ids = targetAssetId !== undefined ? [targetAssetId] : selectedIds;
+      void createSingleForIds(ids).then((ok) => {
+        if (ok && targetAssetId === undefined) {
+          setSelectedIds([]);
+          setCoverAssetId(null);
+        }
+      });
+    },
+    [createSingleForIds, selectedIds],
+  );
 
   const createSingleAsset = useCallback(
     (assetId: string): void => {
@@ -584,7 +622,7 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
 
   const assignToCollection = useCallback(
     async (collectionId: string): Promise<void> => {
-      if (readOnly || selectedIds.length === 0 || assigning) {
+      if (readOnly || !libraryLoaded || selectedIds.length === 0 || assigning) {
         return;
       }
       const target = collections.find((item) => item.id === collectionId);
@@ -594,6 +632,7 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
       setAssigning(true);
       setAssignError(null);
       setAssignMessage(null);
+      let createdAny = false;
       try {
         const workIds: string[] = [];
         for (const assetId of selectedIds) {
@@ -605,8 +644,13 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
           const created = await client.createWork({ kind: 'single', assetId });
           if (!created.ok) {
             setAssignError(created.errorKind);
+            if (createdAny) {
+              notifyParentChanged();
+              await refreshProjections();
+            }
             return;
           }
+          createdAny = true;
           workIds.push(created.value.id);
         }
         const merged = [...target.workIds];
@@ -618,6 +662,10 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
         const saved = await client.saveCollection(target.id, { workIds: merged });
         if (!saved.ok) {
           setAssignError(saved.errorKind);
+          if (createdAny) {
+            notifyParentChanged();
+            await refreshProjections();
+          }
           return;
         }
         setPickerOpen(false);
@@ -632,13 +680,16 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
         notifyParentChanged();
         await refreshProjections();
       } finally {
-        setAssigning(false);
+        if (aliveRef.current) {
+          setAssigning(false);
+        }
       }
     },
     [
       assigning,
       client,
       collections,
+      libraryLoaded,
       notifyParentChanged,
       readOnly,
       refreshProjections,
@@ -704,21 +755,58 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
       if (readOnly) {
         return;
       }
-      setLibraryAssetsById((prev) => {
-        const current = prev[assetId] ?? mergedAssets.find((a) => a.id === assetId);
-        if (current === undefined) {
-          return prev;
-        }
-        return { ...prev, [assetId]: { ...current, ...patch } };
-      });
-      void client.saveAsset(assetId, patch).then(async (result) => {
-        if (result.ok) {
-          notifyParentChanged();
-          await refreshProjections();
-        }
-      });
+      const seq = ++nextCullingSeqRef.current;
+      cullingSeqRef.current.set(assetId, seq);
+      const prevEntry = libraryAssetsById[assetId];
+      const current = prevEntry ?? mergedAssets.find((a) => a.id === assetId);
+      if (current === undefined) {
+        return;
+      }
+      setLibraryAssetsById((prev) => ({ ...prev, [assetId]: { ...current, ...patch } }));
+      void client
+        .saveAsset(assetId, patch)
+        .then(async (result) => {
+          if (!aliveRef.current) {
+            return;
+          }
+          if (result.ok) {
+            notifyParentChanged();
+            await refreshProjections();
+          } else {
+            if (cullingSeqRef.current.get(assetId) === seq) {
+              setLibraryAssetsById((prev) => {
+                const next = { ...prev };
+                if (prevEntry === undefined) {
+                  delete next[assetId];
+                } else {
+                  next[assetId] = prevEntry;
+                }
+                return next;
+              });
+            }
+            setCreateError(result.errorKind);
+            await refreshProjections();
+          }
+        })
+        .catch(() => {
+          if (!aliveRef.current) {
+            return;
+          }
+          if (cullingSeqRef.current.get(assetId) === seq) {
+            setLibraryAssetsById((prev) => {
+              const next = { ...prev };
+              if (prevEntry === undefined) {
+                delete next[assetId];
+              } else {
+                next[assetId] = prevEntry;
+              }
+              return next;
+            });
+          }
+          setCreateError('env');
+        });
     },
-    [client, mergedAssets, notifyParentChanged, readOnly, refreshProjections],
+    [client, libraryAssetsById, mergedAssets, notifyParentChanged, readOnly, refreshProjections],
   );
 
   return (
@@ -749,11 +837,15 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
       }}
       onClearSelection={clearSelection}
       onCloseCollectionPicker={() => setPickerOpen(false)}
-      onCloseDetail={() => setDetail({ phase: 'idle' })}
+      onCloseDetail={() => {
+        detailSeqRef.current += 1;
+        setDetail({ phase: 'idle' });
+      }}
       onCoverChange={setCoverAssetId}
       onCreateSeries={createSeries}
       onCreateSingle={createSingle}
       onCreateSingleAsset={createSingleAsset}
+      libraryLoaded={libraryLoaded}
       onExifFilterChange={setExifFilter}
       onKindChange={setKind}
       onOpen={openDetail}
@@ -808,8 +900,9 @@ export interface LibraryViewProps {
   readonly coverAssetId: string | null;
   readonly onCoverChange: (id: string | null) => void;
   readonly onCreateSeries: () => void;
-  readonly onCreateSingle?: () => void;
+  readonly onCreateSingle?: (assetId?: string) => void;
   readonly onCreateSingleAsset?: (assetId: string) => void;
+  readonly libraryLoaded?: boolean;
   readonly onDeleteAsset?: (assetId: string) => void;
   readonly creating: boolean;
   readonly creatingSingle?: boolean;
@@ -894,16 +987,14 @@ export function LibraryView(props: LibraryViewProps): ReactElement {
             assets={props.filtered}
             creatingSingle={props.creatingSingle ?? false}
             index={activeLightboxIndex}
+            libraryLoaded={props.libraryLoaded !== false}
             onClose={() => setLightboxIndex(null)}
             onCreateSingle={
               props.onCreateSingleAsset !== undefined
                 ? props.onCreateSingleAsset
                 : props.onCreateSingle !== undefined
                   ? (assetId) => {
-                      if (!props.selectedIds.includes(assetId)) {
-                        props.onToggleSelect(assetId, true);
-                      }
-                      props.onCreateSingle?.();
+                      props.onCreateSingle?.(assetId);
                     }
                   : undefined
             }
@@ -943,6 +1034,7 @@ export function LibraryView(props: LibraryViewProps): ReactElement {
                 props.onAssignToCollection?.(chosenCollectionId);
               }
             }}
+            readOnly={readOnly}
           />,
           document.body,
         )
@@ -1305,8 +1397,10 @@ export function LibraryView(props: LibraryViewProps): ReactElement {
                 <button
                   className="btn btn-sm"
                   data-psb="library-batch-create-single"
-                  disabled={readOnly || (props.creatingSingle ?? false)}
-                  onClick={props.onCreateSingle}
+                  disabled={
+                    readOnly || (props.creatingSingle ?? false) || props.libraryLoaded === false
+                  }
+                  onClick={() => props.onCreateSingle?.()}
                   type="button"
                 >
                   <span>{props.creatingSingle ? extra.creatingSingle : extra.createSingle}</span>
@@ -1316,7 +1410,7 @@ export function LibraryView(props: LibraryViewProps): ReactElement {
                 <button
                   className="btn btn-sm"
                   data-psb="library-batch-assign-collection"
-                  disabled={readOnly}
+                  disabled={readOnly || props.libraryLoaded === false}
                   onClick={props.onOpenCollectionPicker}
                   type="button"
                 >
@@ -1454,7 +1548,8 @@ function LibraryInspectorPane(props: {
       ) => Promise<ApiResult<SavePayload>>)
     | undefined;
 }): ReactElement {
-  const copy = u3Copy();
+  const lang = useUiLanguage();
+  const copy = u3Copy(lang);
   const readyDetail = props.detail.phase === 'ready' ? props.detail.detail : null;
   const serverLocation =
     pickLocalizedText(props.asset?.locationName, props.sourceLocale) ||
@@ -1746,6 +1841,7 @@ function LibraryNativeLightbox(props: {
   readonly usageById: Readonly<Record<string, AssetUsageView>>;
   readonly selectedIds: ReadonlySet<string>;
   readonly readOnly: boolean;
+  readonly libraryLoaded?: boolean;
   readonly rescanRunning: boolean;
   readonly creatingSingle: boolean;
   readonly onClose: () => void;
@@ -1965,7 +2061,7 @@ function LibraryNativeLightbox(props: {
             <button
               className="btn btn-primary btn-sm"
               data-psb="lightbox-create-single"
-              disabled={props.readOnly || props.creatingSingle}
+              disabled={props.readOnly || props.creatingSingle || props.libraryLoaded === false}
               onClick={() => props.onCreateSingle?.(current.id)}
               type="button"
             >
@@ -1995,13 +2091,16 @@ function CollectionPickerDialog(props: {
   readonly chosenCollectionId: string;
   readonly count: number;
   readonly assigning: boolean;
+  readonly readOnly?: boolean;
   readonly errorKind: ErrorKind | null;
   readonly extra: LibraryExtraText;
   readonly onChoose: (id: string) => void;
   readonly onClose: () => void;
   readonly onConfirm: () => void;
 }): ReactElement {
-  const copy = u3Copy();
+  const lang = useUiLanguage();
+  const copy = u3Copy(lang);
+  const readOnly = props.readOnly === true;
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -2063,6 +2162,7 @@ function CollectionPickerDialog(props: {
                   <button
                     className="media-collection-option"
                     data-selected={selected ? 'true' : 'false'}
+                    disabled={readOnly || props.assigning}
                     onClick={() => props.onChoose(collection.id)}
                     type="button"
                   >
@@ -2090,7 +2190,7 @@ function CollectionPickerDialog(props: {
         </button>
         <button
           className="btn btn-primary btn-sm"
-          disabled={props.assigning || props.chosenCollectionId.length === 0}
+          disabled={readOnly || props.assigning || props.chosenCollectionId.length === 0}
           onClick={props.onConfirm}
           type="button"
         >

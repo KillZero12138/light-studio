@@ -486,6 +486,7 @@ export interface WorkSummaryView {
    * 缩略图字节走 `/api/asset/:id/image`，这里只给 id。
    */
   readonly coverAssetId: string | null;
+  readonly withdrawn?: boolean;
 }
 
 /** 页面列表行（界面视图），同上：B 树未提供时为 undefined。 */
@@ -698,6 +699,7 @@ export interface CollectionSummaryView {
   readonly order: number;
   readonly memberCount: number;
   readonly workIds: readonly string[];
+  readonly withdrawn?: boolean;
 }
 
 /** GET /api/state。 */

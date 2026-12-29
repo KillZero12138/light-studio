@@ -119,6 +119,7 @@ interface FailureMessages {
   readonly preconditionCycle: string;
   readonly preconditionNotFound: string;
   readonly preconditionCover: string;
+  readonly preconditionSingleAssetConflict: string;
   readonly preconditionInvalidState: string;
   readonly preconditionOther: string;
   readonly usage: string;
@@ -138,6 +139,8 @@ const FAILURE_TABLES: Readonly<Record<Locale, FailureMessages>> = {
     preconditionCycle: '不能把合集放进自己或自己的下级合集里。',
     preconditionNotFound: '找不到对应的照片或条目，可能已被移走或删除，请刷新后重试。',
     preconditionCover: '选中的封面照片必须是这组照片里的成员之一。',
+    preconditionSingleAssetConflict:
+      '这张照片已经关联了另一件单图作品，不能重复绑定为多件单图作品。',
     preconditionInvalidState: '当前站点暂不支持直接保存这项改动，请检查站点状态或刷新后再试。',
     preconditionOther: '暂时无法完成这项操作，请核对当前内容状态后再试。',
     usage: '填写的内容不完整或超出了限制范围，请检查后再试。',
@@ -155,6 +158,8 @@ const FAILURE_TABLES: Readonly<Record<Locale, FailureMessages>> = {
     preconditionCycle: '不能把合集放進自己或自己的下級合集裡。',
     preconditionNotFound: '找不到對應的照片或條目，可能已被移走或刪除，請重新整理後重試。',
     preconditionCover: '選中的封面照片必須是這組照片裡的成員之一。',
+    preconditionSingleAssetConflict:
+      '這張照片已經關聯了另一件單圖作品，不能重複綁定為多件單圖作品。',
     preconditionInvalidState: '目前網站暫不支援直接儲存這項改動，請檢查網站狀態或重新整理後再試。',
     preconditionOther: '暫時無法完成這項操作，請核對目前內容狀態後再試。',
     usage: '填寫的內容不完整或超出了限制範圍，請檢查後再試。',
@@ -173,6 +178,8 @@ const FAILURE_TABLES: Readonly<Record<Locale, FailureMessages>> = {
     preconditionCycle: 'Cannot move a collection inside itself or its own sub-collection.',
     preconditionNotFound: 'The target photo or item could not be found. Try refreshing the page.',
     preconditionCover: 'The chosen cover photo must be one of the photos in this series.',
+    preconditionSingleAssetConflict:
+      'This photo is already linked to another single work and cannot be assigned twice.',
     preconditionInvalidState: 'This site folder needs to be upgraded or reopened before saving.',
     preconditionOther:
       'Could not complete this action right now. Please check the current state and try again.',
@@ -196,6 +203,8 @@ const FAILURE_TABLES: Readonly<Record<Locale, FailureMessages>> = {
     preconditionNotFound:
       '対象の写真または項目が見つかりません。移動または削除された可能性があるため再読み込みしてください。',
     preconditionCover: '選択したカバー写真はこの組写真のメンバーである必要があります。',
+    preconditionSingleAssetConflict:
+      'この写真はすでに別の単写真作品に関連付けられているため、重複して設定できません。',
     preconditionInvalidState:
       '現在のサイト状態ではこの変更を直接保存できません。サイト状態を確認するか再読み込みしてください。',
     preconditionOther: '現在この操作を完了できません。内容の状態を確認して再試行してください。',
@@ -233,6 +242,9 @@ export function explainStudioFailure(failure: ApiFailure): string {
       }
       if (reason === 'cover-not-in-members') {
         return copy.preconditionCover;
+      }
+      if (reason === 'single-asset-conflict') {
+        return copy.preconditionSingleAssetConflict;
       }
       if (reason === 'invalid-state') {
         return copy.preconditionInvalidState;

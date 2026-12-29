@@ -72,9 +72,17 @@ export function filterAssets(
     if (needle.length === 0) {
       return true;
     }
+    const matchesLocalized = (map: Localized<string> | undefined): boolean =>
+      map !== undefined &&
+      Object.values(map).some(
+        (val) => typeof val === 'string' && val.toLowerCase().includes(needle),
+      );
     return (
       asset.title.toLowerCase().includes(needle) ||
-      fileNameOf(asset.path).toLowerCase().includes(needle)
+      fileNameOf(asset.path).toLowerCase().includes(needle) ||
+      matchesLocalized(asset.titleLocalized) ||
+      matchesLocalized(asset.locationName) ||
+      matchesLocalized(asset.text)
     );
   });
 }

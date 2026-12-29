@@ -1486,7 +1486,7 @@ export const jaWorkEditorMessages = {
   titleLabel: 'タイトル',
   titleHint: '最大 20 文字',
   titleLimit: 'タイトルは {limit} 文字以内にしてください',
-  bodyLabel: '解説とストーリー',
+  bodyLabel: 'スタジオメモ（ローカル保管のみ・公開ページ非表示）',
   save: '保存',
   saving: '保存中…',
   saved: '保存しました',

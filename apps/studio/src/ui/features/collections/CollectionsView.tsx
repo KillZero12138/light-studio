@@ -38,9 +38,16 @@ import {
 } from '../../app/messages.js';
 import { workEditorHash } from '../../app/router.js';
 import { localeDisplayName } from '../../components/site-locales-model.js';
-import type { ErrorKind, WorkSummaryView } from '../../data/types.js';
+import type {
+  AssetSummaryView,
+  CollectionSummaryView,
+  ErrorKind,
+  Localized,
+  WorkSummaryView,
+} from '../../data/types.js';
 import { u3Copy } from '../library/u3-copy.js';
 import { useSafeAssetImageUrl } from '../library/use-safe-image.js';
+import { focalPointToObjectPosition } from '../media/media-adjustments-model.js';
 import { descendantIds, filterVisibleTreeRows, workLabel } from './collections-model.js';
 import type { CollectionTreeRow } from './collections-model.js';
 
@@ -68,10 +75,14 @@ export type CollectionDeleteStrategy =
   | Readonly<{ kind: 'reparent'; targetParentId: string }>
   | Readonly<{ kind: 'recursive' }>;
 
+export type CollectionWorksUpdateResult =
+  boolean | Readonly<{ ok: true }> | Readonly<{ ok: false; error?: string }>;
+
 export interface CollectionsViewProps {
   readonly rows: readonly CollectionTreeRow[];
   readonly works: readonly { readonly id: string; readonly title: string }[];
   readonly workSummaries?: readonly WorkSummaryView[];
+  readonly assets?: readonly AssetSummaryView[] | undefined;
   readonly assignment?: ReactElement | undefined;
   readonly selectedId: string | null;
   readonly onSelect: (id: string) => void;
@@ -99,6 +110,7 @@ export interface CollectionsViewProps {
   readonly onRenameDraftChange: (value: string) => void;
   readonly renameLocalizedDraft?: Readonly<Record<string, string>>;
   readonly onRenameLocalizedDraftChange?: (locale: string, value: string) => void;
+  readonly onResetRenameDraft?: (() => void) | undefined;
   readonly onRename: () => void;
 
   readonly reparentDraft: string;
@@ -120,7 +132,11 @@ export interface CollectionsViewProps {
   readonly onRemoveWork?: ((workId: string) => void) | undefined;
   readonly onMoveWork?: ((workId: string, direction: 'left' | 'right') => void) | undefined;
   readonly onUpdateCollectionWorks?:
-    ((collectionId: string, nextWorkIds: readonly string[]) => Promise<boolean>) | undefined;
+    | ((
+        collectionId: string,
+        nextWorkIds: readonly string[],
+      ) => Promise<CollectionWorksUpdateResult>)
+    | undefined;
   readonly onQuickAssignWork?:
     ((workId: string, collectionId: string) => Promise<boolean>) | undefined;
   readonly readOnly?: boolean;
@@ -210,6 +226,9 @@ interface CollectionsExtraText {
   readonly deleteRecursiveOption: string;
   readonly expandSidebarAria: string;
   readonly collapseSidebarAria: string;
+  readonly nameTooLong: string;
+  readonly nameTooLongOtherLocales: string;
+  readonly withdrawnTag: string;
 }
 
 const COLLECTIONS_EXTRA_TEXT: Readonly<Record<Locale, CollectionsExtraText>> = {
@@ -274,6 +293,9 @@ const COLLECTIONS_EXTRA_TEXT: Readonly<Record<Locale, CollectionsExtraText>> = {
     deleteRecursiveOption: '一并删除全部下级子合集（仅解除归属，作品与照片保留）',
     expandSidebarAria: '展开合集目录',
     collapseSidebarAria: '折叠合集目录',
+    nameTooLong: '合集名称不能超过 20 个字。',
+    nameTooLongOtherLocales: '以下语言的名称超出 20 字上限：{locales}',
+    withdrawnTag: '已撤下',
   },
   'zh-TW': {
     emptyColWithName: '「{name}」暫無作品',
@@ -336,6 +358,9 @@ const COLLECTIONS_EXTRA_TEXT: Readonly<Record<Locale, CollectionsExtraText>> = {
     deleteRecursiveOption: '一併刪除全部下級子合集（僅解除歸屬，作品與照片保留）',
     expandSidebarAria: '展開合集目錄',
     collapseSidebarAria: '摺疊合集目錄',
+    nameTooLong: '合集名稱不能超過 20 個字。',
+    nameTooLongOtherLocales: '以下語言的名稱超出 20 字上限：{locales}',
+    withdrawnTag: '已撤下',
   },
   en: {
     emptyColWithName: 'No works in "{name}" yet.',
@@ -399,6 +424,9 @@ const COLLECTIONS_EXTRA_TEXT: Readonly<Record<Locale, CollectionsExtraText>> = {
     deleteRecursiveOption: 'Also remove all sub-collections recursively (works remain untouched)',
     expandSidebarAria: 'Expand collections list',
     collapseSidebarAria: 'Collapse collections list',
+    nameTooLong: 'Collection name must be 20 characters or fewer.',
+    nameTooLongOtherLocales: 'Name exceeds 20 characters in: {locales}',
+    withdrawnTag: 'Hidden',
   },
   ja: {
     emptyColWithName: '「{name}」にはまだ作品がありません。',
@@ -464,6 +492,9 @@ const COLLECTIONS_EXTRA_TEXT: Readonly<Record<Locale, CollectionsExtraText>> = {
     deleteRecursiveOption: '配下の子コレクションもすべて削除する（所属解除のみで作品と写真は保持）',
     expandSidebarAria: 'コレクション一覧を展開',
     collapseSidebarAria: 'コレクション一覧を折りたたむ',
+    nameTooLong: 'コレクション名は 20 文字以内にしてください。',
+    nameTooLongOtherLocales: '次の言語の名前が 20 文字を超えています：{locales}',
+    withdrawnTag: '非公開',
   },
 };
 
@@ -608,6 +639,22 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
     () => new Map((props.workSummaries ?? []).map((work) => [work.id, work])),
     [props.workSummaries],
   );
+  const assetById = useMemo(
+    () => new Map((props.assets ?? []).map((asset) => [asset.id, asset])),
+    [props.assets],
+  );
+  const resolveThumbAsset = (
+    assetId: string | null | undefined,
+  ): { readonly id: string | null; readonly asset: AssetSummaryView | undefined } => {
+    if (assetId === null || assetId === undefined) {
+      return { id: null, asset: undefined };
+    }
+    const found = assetById.get(assetId);
+    if (assetById.size > 0 && found === undefined) {
+      return { id: null, asset: undefined };
+    }
+    return { id: assetId, asset: found };
+  };
 
   const normalizedWorks: readonly WorkSummaryView[] = useMemo(() => {
     if (props.workSummaries !== undefined) {
@@ -623,12 +670,19 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
   }, [props.workSummaries, props.works]);
 
   const collectionsOfWorkMap = useMemo(() => {
-    const map = new Map<string, { readonly id: string; readonly name: string }[]>();
+    const map = new Map<
+      string,
+      { readonly id: string; readonly name: string; readonly nameLocalized?: Localized<string> }[]
+    >();
     for (const row of props.rows) {
       const col = row.collection;
       for (const workId of col.workIds) {
         const list = map.get(workId);
-        const item = { id: col.id, name: col.name };
+        const item = {
+          id: col.id,
+          name: col.name,
+          ...(col.nameLocalized === undefined ? {} : { nameLocalized: col.nameLocalized }),
+        };
         if (list === undefined) {
           map.set(workId, [item]);
         } else {
@@ -716,15 +770,32 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
     };
     return clean(props.renameLocalizedDraft) !== clean(selected.nameLocalized);
   })();
-  const localizedRenameOverLimit = Object.values(props.renameLocalizedDraft ?? {}).some(
-    (val) => val.trim().length > 0 && countGraphemes(val) > 20,
-  );
+  const createNameCount = countGraphemes(props.createName);
+  const createNameOverLimit = createNameCount > 20;
+  const renameActiveValue =
+    renameLocale === sourceLocale
+      ? props.renameDraft
+      : (props.renameLocalizedDraft?.[renameLocale] ?? '');
+  const renameActiveCount = countGraphemes(renameActiveValue);
+  const renameActiveOverLimit = renameActiveCount > 20;
+  const renameOverLimitLocales: string[] = [];
+  for (const loc of new Set<string>([
+    sourceLocale,
+    ...siteLocales,
+    ...Object.keys(props.renameLocalizedDraft ?? {}),
+  ])) {
+    const val =
+      loc === sourceLocale ? props.renameDraft : (props.renameLocalizedDraft?.[loc] ?? '');
+    if (val.trim().length > 0 && countGraphemes(val) > 20) {
+      renameOverLimitLocales.push(loc);
+    }
+  }
+  const renameAnyOverLimit = renameActiveOverLimit || renameOverLimitLocales.length > 0;
   const canRename =
     !readOnly &&
     selected !== null &&
     props.renameDraft.trim().length > 0 &&
-    countGraphemes(props.renameDraft) <= 20 &&
-    !localizedRenameOverLimit &&
+    !renameAnyOverLimit &&
     (props.renameDraft.trim() !== selected.name || localizedRenameChanged);
   const canReparent =
     !readOnly &&
@@ -747,7 +818,11 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
     }
     props.onClearOutcome?.();
     setRenameLocale(sourceLocale);
-    props.onRenameDraftChange(selected.name);
+    if (props.onResetRenameDraft !== undefined) {
+      props.onResetRenameDraft();
+    } else {
+      props.onRenameDraftChange(selected.name);
+    }
     setRenameModalOpen(true);
   };
 
@@ -944,8 +1019,11 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                 setDragWorkId(null);
                 setDropHint(null);
               }}
-              onDragLeave={() => {
-                if (dropHint?.workId === workId) {
+              onDragLeave={(event) => {
+                if (
+                  !event.currentTarget.contains(event.relatedTarget as Node | null) &&
+                  dropHint?.workId === workId
+                ) {
                   setDropHint(null);
                 }
               }}
@@ -989,7 +1067,17 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                   className="col-work-stage-link"
                   href={workEditorHash(workId)}
                 >
-                  <WorkThumb assetId={summary?.coverAssetId ?? null} title={title} />
+                  {(() => {
+                    const resolved = resolveThumbAsset(summary?.coverAssetId ?? null);
+                    return (
+                      <WorkThumb
+                        assetId={resolved.id}
+                        focalPoint={resolved.asset?.focalPoint}
+                        mime={resolved.asset?.mime}
+                        title={title}
+                      />
+                    );
+                  })()}
                 </a>
                 <div
                   aria-label={interpolate(extra.workActionsAria, { title })}
@@ -1051,6 +1139,11 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                   <div className="col-work-name">
                     <span className="col-order-num num">{String(idx + 1).padStart(2, '0')}</span>
                     <span>{title}</span>
+                    {summary?.withdrawn === true ? (
+                      <span className="col-mini-tag" data-psb="collection-work-withdrawn">
+                        {extra.withdrawnTag}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="col-work-sub">{subMeta}</div>
                 </div>
@@ -1141,7 +1234,17 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                         className="col-work-stage-link"
                         href={workEditorHash(workId)}
                       >
-                        <WorkThumb assetId={summary?.coverAssetId ?? null} title={title} />
+                        {(() => {
+                          const resolved = resolveThumbAsset(summary?.coverAssetId ?? null);
+                          return (
+                            <WorkThumb
+                              assetId={resolved.id}
+                              focalPoint={resolved.asset?.focalPoint}
+                              mime={resolved.asset?.mime}
+                              title={title}
+                            />
+                          );
+                        })()}
                       </a>
                       <div className="col-card-actions">
                         <a
@@ -1160,7 +1263,14 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                         href={workEditorHash(workId)}
                         style={{ minWidth: 0, flex: 1 }}
                       >
-                        <div className="col-work-name">{title}</div>
+                        <div className="col-work-name">
+                          <span>{title}</span>
+                          {summary?.withdrawn === true ? (
+                            <span className="col-mini-tag" data-psb="collection-work-withdrawn">
+                              {extra.withdrawnTag}
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="col-work-sub">{kindLabel}</div>
                       </a>
                       <div className="col-work-badges">
@@ -1315,7 +1425,10 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
               {text.deleteCancel}
             </button>
           </div>
-        ) : props.outcome?.kind === 'failed' && !renameModalOpen && !reparentModalOpen ? (
+        ) : props.outcome?.kind === 'failed' &&
+          !renameModalOpen &&
+          !reparentModalOpen &&
+          pickerTargetCollection === null ? (
           <div className="col-error-bar" role="alert">
             <span>
               {text.saveFailed}
@@ -1378,7 +1491,17 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                             className="col-work-stage-link"
                             href={workEditorHash(work.id)}
                           >
-                            <WorkThumb assetId={work.coverAssetId} title={title} />
+                            {(() => {
+                              const resolved = resolveThumbAsset(work.coverAssetId);
+                              return (
+                                <WorkThumb
+                                  assetId={resolved.id}
+                                  focalPoint={resolved.asset?.focalPoint}
+                                  mime={resolved.asset?.mime}
+                                  title={title}
+                                />
+                              );
+                            })()}
                           </a>
                           <div className="col-card-actions">
                             <a
@@ -1399,6 +1522,11 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                             >
                               {title}
                             </a>
+                            {work.withdrawn === true ? (
+                              <span className="col-mini-tag" data-psb="collection-work-withdrawn">
+                                {extra.withdrawnTag}
+                              </span>
+                            ) : null}
                             <span className="col-work-kind">{kindLabel}</span>
                           </div>
                           {props.rows.length > 0 ? (
@@ -1498,6 +1626,11 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                     </button>
                   ) : null}
                   <h1 className="col-title">{selected.name}</h1>
+                  {rowById.get(selected.id)?.collection.withdrawn === true ? (
+                    <span className="col-mini-tag" data-psb="collection-withdrawn-badge">
+                      {extra.withdrawnTag}
+                    </span>
+                  ) : null}
                   <span className="col-count-badge num">
                     {interpolate(extra.countBadge, { count: uniqueCountFor(selected.id, true) })}
                   </span>
@@ -1718,16 +1851,23 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
               <label className="insp-label" htmlFor="nc-name">
                 {copy.collections.nameLabel}
               </label>
-              <span className="insp-count num" id="nc-name-cnt">
-                {countGraphemes(props.createName)}/20
+              <span
+                className="insp-count num"
+                data-over={createNameOverLimit ? 'true' : 'false'}
+                id="nc-name-cnt"
+                style={
+                  createNameOverLimit ? { color: 'var(--psb-danger, var(--danger))' } : undefined
+                }
+              >
+                {createNameCount}/20
               </span>
             </div>
             <input
+              aria-invalid={createNameOverLimit ? 'true' : undefined}
               className="field-input"
               data-psb="collection-create-name"
               disabled={readOnly || props.creating}
               id="nc-name"
-              maxLength={20}
               onChange={(event: ChangeEvent<HTMLInputElement>) =>
                 props.onCreateNameChange(event.target.value)
               }
@@ -1736,6 +1876,7 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                   event.key === 'Enter' &&
                   !readOnly &&
                   !props.creating &&
+                  !createNameOverLimit &&
                   props.createName.trim().length > 0
                 ) {
                   event.preventDefault();
@@ -1746,6 +1887,11 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
               type="text"
               value={props.createName}
             />
+            {createNameOverLimit ? (
+              <p className="col-modal-error" role="alert">
+                {extra.nameTooLong}
+              </p>
+            ) : null}
           </div>
           <div className="insp-row">
             <label className="insp-label" htmlFor="nc-parent">
@@ -1787,7 +1933,12 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
           <button
             className="btn btn-primary"
             data-psb="collection-create"
-            disabled={readOnly || props.creating || props.createName.trim().length === 0}
+            disabled={
+              readOnly ||
+              props.creating ||
+              createNameOverLimit ||
+              props.createName.trim().length === 0
+            }
             id="new-col-confirm"
             onClick={props.onCreate}
             type="button"
@@ -1836,17 +1987,21 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
                     ? props.renameDraft
                     : (props.renameLocalizedDraft?.[loc] ?? '');
                   const filled = val.trim().length > 0;
+                  const isTabOver = renameOverLimitLocales.includes(loc);
                   return (
                     <button
                       aria-selected={renameLocale === loc}
-                      className={`psb-locale-pill${renameLocale === loc ? ' is-active' : ''}`}
+                      className={`psb-locale-pill${renameLocale === loc ? ' is-active' : ''}${isTabOver ? ' is-over-limit' : ''}`}
+                      data-over-limit={isTabOver ? 'true' : undefined}
                       data-psb={`collection-rename-locale-${loc}`}
                       key={loc}
                       onClick={() => setRenameLocale(loc)}
                       role="tab"
                       type="button"
                     >
-                      <span className={`psb-locale-dot${filled ? ' is-filled' : ''}`} />
+                      <span
+                        className={`psb-locale-dot${isTabOver ? ' is-over-limit' : filled ? ' is-filled' : ''}`}
+                      />
                       <span>{localeDisplayName(loc)}</span>
                     </button>
                   );
@@ -1871,21 +2026,22 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
               <label className="insp-label" htmlFor="rc-name">
                 {copy.collections.nameLabel}
               </label>
-              <span className="insp-count num">
-                {countGraphemes(
-                  renameLocale === sourceLocale
-                    ? props.renameDraft
-                    : (props.renameLocalizedDraft?.[renameLocale] ?? ''),
-                )}
-                /20
+              <span
+                className="insp-count num"
+                data-over={renameActiveOverLimit ? 'true' : 'false'}
+                style={
+                  renameActiveOverLimit ? { color: 'var(--psb-danger, var(--danger))' } : undefined
+                }
+              >
+                {renameActiveCount}/20
               </span>
             </div>
             <input
+              aria-invalid={renameActiveOverLimit ? 'true' : undefined}
               className="field-input"
               data-psb="collection-rename-input"
               disabled={readOnly || props.opSaving}
               id="rc-name"
-              maxLength={20}
               onChange={(event: ChangeEvent<HTMLInputElement>) => {
                 if (renameLocale === sourceLocale) {
                   props.onRenameDraftChange(event.target.value);
@@ -1901,12 +2057,22 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
               }}
               placeholder={renameLocale !== sourceLocale ? props.renameDraft : undefined}
               type="text"
-              value={
-                renameLocale === sourceLocale
-                  ? props.renameDraft
-                  : (props.renameLocalizedDraft?.[renameLocale] ?? '')
-              }
+              value={renameActiveValue}
             />
+            {renameAnyOverLimit ? (
+              <p className="col-modal-error" role="alert">
+                {renameActiveOverLimit
+                  ? extra.nameTooLong
+                  : interpolate(extra.nameTooLongOtherLocales, {
+                      locales: formatLocaleList(
+                        renameOverLimitLocales
+                          .filter((loc) => loc !== renameLocale)
+                          .map((loc) => localeDisplayName(loc)),
+                        lang,
+                      ),
+                    })}
+              </p>
+            ) : null}
           </div>
           {props.outcome?.kind === 'failed' ? (
             <p className="col-modal-error" role="alert">
@@ -2021,11 +2187,12 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
       {/* 添加作品多选弹窗 */}
       {pickerTargetCollection !== null ? (
         <WorkMultiPickerDialog
+          assetById={assetById}
           collectionsOfWorkMap={collectionsOfWorkMap}
           onClose={() => setPickerTargetColId(null)}
           onConfirm={async (nextWorkIds) => {
             if (readOnly || props.onUpdateCollectionWorks === undefined) {
-              return false;
+              return { ok: false };
             }
             return props.onUpdateCollectionWorks(pickerTargetCollection.id, nextWorkIds);
           }}
@@ -2121,6 +2288,11 @@ function CollectionTreeItems(props: {
         >
           <span className="col-tree-label">
             <span>{col.name}</span>
+            {col.withdrawn === true ? (
+              <span className="col-mini-tag" data-psb="collection-withdrawn-badge">
+                {extra.withdrawnTag}
+              </span>
+            ) : null}
           </span>
           <span className="col-count-pill col-count-badge num">{count}</span>
         </button>
@@ -2190,6 +2362,11 @@ function CollectionTreeItems(props: {
                 >
                   <span className="col-tree-label">
                     <span>{sub.name}</span>
+                    {sub.withdrawn === true ? (
+                      <span className="col-mini-tag" data-psb="collection-withdrawn-badge">
+                        {extra.withdrawnTag}
+                      </span>
+                    ) : null}
                   </span>
                   <span className="col-count-pill col-count-badge num">{subCount}</span>
                 </button>
@@ -2212,13 +2389,18 @@ function WorkMultiPickerDialog(props: {
     readonly workIds: readonly string[];
   };
   readonly works: readonly WorkSummaryView[];
+  readonly assetById: ReadonlyMap<string, AssetSummaryView>;
   readonly collectionsOfWorkMap: ReadonlyMap<
     string,
-    readonly { readonly id: string; readonly name: string }[]
+    readonly {
+      readonly id: string;
+      readonly name: string;
+      readonly nameLocalized?: Localized<string>;
+    }[]
   >;
   readonly readOnly: boolean;
   readonly onClose: () => void;
-  readonly onConfirm: (nextWorkIds: readonly string[]) => Promise<boolean>;
+  readonly onConfirm: (nextWorkIds: readonly string[]) => Promise<CollectionWorksUpdateResult>;
 }): ReactElement {
   const lang = useUiLanguage();
   const copy = u3Copy(lang);
@@ -2235,10 +2417,14 @@ function WorkMultiPickerDialog(props: {
     const q = query.trim().toLowerCase();
     return props.works.filter((work) => {
       const cols = props.collectionsOfWorkMap.get(work.id) ?? [];
-      const colNames = cols.map((c) => c.name).join(' ');
+      const colNames = cols
+        .map((c) => `${c.name} ${Object.values(c.nameLocalized ?? {}).join(' ')}`)
+        .join(' ');
+      const titleLocText = Object.values(work.titleLocalized ?? {}).join(' ');
       const matchQuery =
         q.length === 0 ||
         work.title.toLowerCase().includes(q) ||
+        titleLocText.toLowerCase().includes(q) ||
         colNames.toLowerCase().includes(q);
       const matchKind =
         filterKind === 'all' ||
@@ -2311,13 +2497,25 @@ function WorkMultiPickerDialog(props: {
 
     setSaving(true);
     setErrorText(null);
-    const ok = await props.onConfirm(nextWorkIds);
+    const outcome = await props.onConfirm(nextWorkIds);
     setSaving(false);
-    if (ok) {
+    if (typeof outcome === 'boolean') {
+      if (outcome) {
+        props.onClose();
+        return;
+      }
+      setErrorText(extra.pickerUpdateFailed);
+      return;
+    }
+    if (outcome.ok) {
       props.onClose();
       return;
     }
-    setErrorText(extra.pickerUpdateFailed);
+    setErrorText(
+      outcome.error !== undefined && outcome.error.length > 0
+        ? outcome.error
+        : extra.pickerUpdateFailed,
+    );
   };
 
   return (
@@ -2420,7 +2618,25 @@ function WorkMultiPickerDialog(props: {
                 type="button"
               >
                 <div className="picker-work-stage">
-                  <WorkThumb assetId={work.coverAssetId} title={title} />
+                  {(() => {
+                    const found =
+                      work.coverAssetId !== null
+                        ? props.assetById.get(work.coverAssetId)
+                        : undefined;
+                    const resolvedId =
+                      work.coverAssetId !== null &&
+                      (props.assetById.size === 0 || found !== undefined)
+                        ? work.coverAssetId
+                        : null;
+                    return (
+                      <WorkThumb
+                        assetId={resolvedId}
+                        focalPoint={found?.focalPoint}
+                        mime={found?.mime}
+                        title={title}
+                      />
+                    );
+                  })()}
                   <span aria-hidden="true" className="picker-work-check">
                     {checked ? <CheckIcon size={12} /> : null}
                   </span>
@@ -2429,7 +2645,14 @@ function WorkMultiPickerDialog(props: {
                   </span>
                 </div>
                 <div className="picker-work-foot">
-                  <span className="picker-work-name">{title}</span>
+                  <span className="picker-work-name">
+                    {title}
+                    {work.withdrawn === true ? (
+                      <span className="col-mini-tag" data-psb="picker-work-withdrawn">
+                        {extra.withdrawnTag}
+                      </span>
+                    ) : null}
+                  </span>
                   {cols.length > 0 ? (
                     <span
                       className="picker-work-cols"
@@ -2489,7 +2712,7 @@ function DeleteCollectionDialog(props: {
     readonly name: string;
     readonly workIds: readonly string[];
   };
-  readonly allCollections: readonly { readonly id: string; readonly name: string }[];
+  readonly allCollections: readonly CollectionSummaryView[];
   readonly childCollections: readonly { readonly id: string; readonly name: string }[];
   readonly reparentTargets: readonly { readonly id: string; readonly name: string }[];
   readonly collectionsOfWorkMap: ReadonlyMap<
@@ -2517,9 +2740,40 @@ function DeleteCollectionDialog(props: {
     ? targetParentId
     : (otherTargets[0]?.id ?? '');
 
-  const orphanCount = props.selected.workIds.filter(
-    (wid) => (props.collectionsOfWorkMap.get(wid)?.length ?? 0) <= 1,
-  ).length;
+  const removedCollectionIds = useMemo(() => {
+    if (canChooseStrategy && strategyKind === 'recursive') {
+      return new Set<string>([
+        props.selected.id,
+        ...descendantIds(props.allCollections, props.selected.id),
+      ]);
+    }
+    return new Set<string>([props.selected.id]);
+  }, [canChooseStrategy, props.allCollections, props.selected.id, strategyKind]);
+
+  const affectedWorkIds = useMemo(() => {
+    const ids = new Set<string>(props.selected.workIds);
+    if (canChooseStrategy && strategyKind === 'recursive') {
+      for (const col of props.allCollections) {
+        if (removedCollectionIds.has(col.id)) {
+          for (const wid of col.workIds) {
+            ids.add(wid);
+          }
+        }
+      }
+    }
+    return [...ids];
+  }, [
+    canChooseStrategy,
+    props.allCollections,
+    props.selected.workIds,
+    removedCollectionIds,
+    strategyKind,
+  ]);
+
+  const orphanCount = affectedWorkIds.filter((wid) => {
+    const cols = props.collectionsOfWorkMap.get(wid) ?? [];
+    return cols.every((c) => removedCollectionIds.has(c.id));
+  }).length;
   const running = props.deleteState.phase === 'running';
 
   const handleConfirm = (): void => {
@@ -2785,14 +3039,30 @@ function SidebarFoldButton(props: {
 function WorkThumb(props: {
   readonly assetId: string | null;
   readonly title: string;
+  readonly mime?: string | undefined;
+  readonly focalPoint?: AssetSummaryView['focalPoint'];
 }): ReactElement {
-  const thumbUrl = useSafeAssetImageUrl(props.assetId, 480);
-  if (thumbUrl === null) {
+  const isVideo = props.mime?.startsWith('video/') ?? false;
+  const thumbUrl = useSafeAssetImageUrl(isVideo ? null : props.assetId, 480);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (thumbUrl === null || failedUrl === thumbUrl) {
     return (
       <span aria-hidden="true" className="col-card-placeholder">
         <PhotoIcon size={24} />
       </span>
     );
   }
-  return <img alt={props.title} loading="lazy" src={thumbUrl} />;
+  return (
+    <img
+      alt={props.title}
+      loading="lazy"
+      onError={() => setFailedUrl(thumbUrl)}
+      src={thumbUrl}
+      style={
+        props.focalPoint === undefined
+          ? undefined
+          : { objectPosition: focalPointToObjectPosition(props.focalPoint) }
+      }
+    />
+  );
 }

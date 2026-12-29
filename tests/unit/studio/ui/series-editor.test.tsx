@@ -164,7 +164,7 @@ describe('编辑面骨架（1:1 原型顶部工具条 + 成员卡片网格 + 信
     expect(html).toContain(interpolate(TEXT.memberCountBadge, { count: 3 }));
   });
 
-  it('首张前移、末张后移禁用；封面跟随首张、干净保存与当前封面按钮禁用（恰 5 处）', () => {
+  it('首张前移、末张后移禁用；跟随首张时仍可显式钉选首张为封面，钉选后该张禁用（W-54）', () => {
     const html = renderView(baseProps());
     const ups = buttonsByAria(html, '前移');
     const downs = buttonsByAria(html, '后移');
@@ -177,10 +177,20 @@ describe('编辑面骨架（1:1 原型顶部工具条 + 成员卡片网格 + 信
     expect(ups.filter((tag) => tag.includes('disabled'))).toHaveLength(1);
     expect(downs.filter((tag) => tag.includes('disabled'))).toHaveLength(1);
     expect(removes.filter((tag) => tag.includes('disabled'))).toHaveLength(0);
-    expect(covers.filter((tag) => tag.includes('disabled'))).toHaveLength(1);
+    // coverAssetId === null 时首张尚未显式钉死，3 张都可点击「设为封面」以显式锁定封面
+    expect(covers.filter((tag) => tag.includes('disabled'))).toHaveLength(0);
     expect(buttonTags(html, 'series-cover-follows-first')[0]).toContain('disabled');
     expect(buttonTags(html, 'series-save')[0]).toContain('disabled');
-    expect(html.split('disabled').length - 1).toBe(5);
+    expect(html.split('disabled').length - 1).toBe(4);
+
+    // 显式把首张钉为封面后，首张「设为封面」禁用、「跟随首张」启用
+    const pinnedFirst = renderView(
+      baseProps(readyState({ draft: { ...DRAFT, coverAssetId: ASSET_A } })),
+    );
+    expect(
+      buttonsByText(pinnedFirst, '设为封面').filter((tag) => tag.includes('disabled')),
+    ).toHaveLength(1);
+    expect(buttonTags(pinnedFirst, 'series-cover-follows-first')[0]).not.toContain('disabled');
   });
 
   it('读取中 / 读取失败两种局面各有状态，不渲染输入框', () => {

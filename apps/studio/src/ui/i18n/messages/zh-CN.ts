@@ -1608,7 +1608,7 @@ export const zhWorkEditorMessages = {
   titleLabel: '标题',
   titleHint: '最多 20 个字',
   titleLimit: '标题最多 {limit} 个字符',
-  bodyLabel: '作品说明与故事',
+  bodyLabel: '工作台备注（仅本地留档，不随页面公开）',
   save: '保存',
   saving: '保存中…',
   saved: '已保存',

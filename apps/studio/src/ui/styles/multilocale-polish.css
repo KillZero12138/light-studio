@@ -183,6 +183,14 @@
   background: var(--psb-success);
 }
 
+.psb-locale-dot.is-over-limit {
+  background: var(--psb-danger);
+}
+
+.psb-locale-pill.is-over-limit {
+  color: var(--psb-danger);
+}
+
 .psb-locale-progress {
   flex-shrink: 0;
   padding-right: 2px;

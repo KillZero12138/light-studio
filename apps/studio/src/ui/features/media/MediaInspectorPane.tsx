@@ -46,7 +46,7 @@ import {
   type DropInsertPosition,
 } from './media-adjustments-model.js';
 import { MediaThumbImage } from './MediaModals.js';
-import { countGraphemes, readLocalizedMap } from './media-unified-model.js';
+import { countGraphemes, readLocalizedMap, readNestedLocalizedMap } from './media-unified-model.js';
 import type {
   UnifiedMediaItem,
   WorkCustomFieldItem,
@@ -66,6 +66,8 @@ export interface MediaInspectorPaneProps {
   readonly readOnly: boolean;
   readonly canRevealInFolder: boolean;
   readonly busyAction: boolean;
+  readonly libraryLoaded?: boolean;
+  readonly onDirtyChange?: (dirty: boolean) => void;
   readonly onOpenLightbox: (entries: readonly AssetSummaryView[], startIndex: number) => void;
   readonly onRevealAsset: (relativePath: string) => void;
   readonly onCreateSingle: (assetId: string) => Promise<void>;
@@ -175,6 +177,7 @@ interface InspectorText {
   readonly rawTitleLabel: string;
   readonly rawTitlePlaceholder: string;
   readonly leaveConfirm: string;
+  readonly overLimitOtherLocales: string;
 }
 
 const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
@@ -243,6 +246,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     rawTitleLabel: '照片标题',
     rawTitlePlaceholder: '填写这张照片的标题…',
     leaveConfirm: '右侧面板还有未保存的更改，确定离开当前页面？',
+    overLimitOtherLocales: '以下语言的标题超出 20 字上限：{locales}',
   },
   'zh-TW': {
     exifDetailsSummary: '檔案資訊',
@@ -309,6 +313,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     rawTitleLabel: '照片標題',
     rawTitlePlaceholder: '填寫這張照片的標題…',
     leaveConfirm: '右側面板還有未儲存的變更，確定離開目前頁面？',
+    overLimitOtherLocales: '以下語言的標題超出 20 字上限：{locales}',
   },
   en: {
     exifDetailsSummary: 'File info',
@@ -376,6 +381,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     rawTitleLabel: 'Photo title',
     rawTitlePlaceholder: 'Enter a title for this photo…',
     leaveConfirm: 'You have unsaved edits in the inspector. Leave this page anyway?',
+    overLimitOtherLocales: 'Title exceeds 20 characters in: {locales}',
   },
   ja: {
     exifDetailsSummary: 'ファイル情報',
@@ -444,6 +450,7 @@ const INSPECTOR_TEXT: Readonly<Record<Locale, InspectorText>> = {
     rawTitleLabel: '写真タイトル',
     rawTitlePlaceholder: 'この写真のタイトルを入力…',
     leaveConfirm: '右パネルに未保存の変更があります。このページを離れますか？',
+    overLimitOtherLocales: '次の言語のタイトルが 20 文字を超えています：{locales}',
   },
 };
 
@@ -458,20 +465,6 @@ function cleanLocalizedMap(
     const trimmed = val.trim();
     if (trimmed.length > 0) {
       out[loc] = trimmed;
-    }
-  }
-  return out;
-}
-
-function readNestedLocalizedMap(raw: unknown): Record<string, Record<string, string>> {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return {};
-  }
-  const out: Record<string, Record<string, string>> = {};
-  for (const [assetId, locMap] of Object.entries(raw as Record<string, unknown>)) {
-    const cleaned = cleanLocalizedMap(readLocalizedMap(locMap));
-    if (Object.keys(cleaned).length > 0) {
-      out[assetId] = cleaned;
     }
   }
   return out;
@@ -607,6 +600,8 @@ function RawAssetInspector(props: {
   readonly readOnly: boolean;
   readonly canRevealInFolder: boolean;
   readonly busyAction: boolean;
+  readonly libraryLoaded: boolean;
+  readonly onDirtyChange?: ((dirty: boolean) => void) | undefined;
   readonly onOpenLightbox: (entries: readonly AssetSummaryView[], startIndex: number) => void;
   readonly onRevealAsset: (relativePath: string) => void;
   readonly onCreateSingle: (assetId: string) => Promise<void>;
@@ -677,6 +672,14 @@ function RawAssetInspector(props: {
     titleLocDraft !== null ||
     locationLocDraft !== null ||
     captionLocDraft !== null;
+
+  const { onDirtyChange: notifyRawDirtyChange } = props;
+  useEffect(() => {
+    notifyRawDirtyChange?.(metaDirty);
+    return () => {
+      notifyRawDirtyChange?.(false);
+    };
+  }, [metaDirty, notifyRawDirtyChange]);
 
   useEffect(() => {
     if (!metaDirty || typeof window === 'undefined') {
@@ -790,6 +793,7 @@ function RawAssetInspector(props: {
             alt={fileLabel}
             assetId={asset.id}
             iconSize={26}
+            mime={asset.mime}
             objectPosition={focalPointToObjectPosition(
               asset.focalPoint ?? props.assetDetail?.focalPoint,
             )}
@@ -839,7 +843,7 @@ function RawAssetInspector(props: {
         <button
           className="btn btn-with-icon mi-stage-action-btn"
           data-psb="mi-to-single-btn"
-          disabled={props.readOnly || props.busyAction}
+          disabled={props.readOnly || props.busyAction || !props.libraryLoaded}
           onClick={() => {
             void props.onCreateSingle(asset.id);
           }}
@@ -871,9 +875,9 @@ function RawAssetInspector(props: {
               disabled={props.readOnly || props.busyAction}
               focalPoint={asset.focalPoint ?? props.assetDetail?.focalPoint}
               height={asset.height}
-              onCommitFocalPoint={(focalPoint) => {
-                void props.onSaveAssetPatch?.(asset.id, { focalPoint });
-              }}
+              onCommitFocalPoint={(focalPoint) =>
+                props.onSaveAssetPatch?.(asset.id, { focalPoint })
+              }
               testPrefix="mi"
               width={asset.width}
             />
@@ -1048,6 +1052,7 @@ function WorkQuickInspector(props: {
   readonly readOnly: boolean;
   readonly canRevealInFolder: boolean;
   readonly busyAction: boolean;
+  readonly onDirtyChange?: ((dirty: boolean) => void) | undefined;
   readonly onOpenLightbox: (entries: readonly AssetSummaryView[], startIndex: number) => void;
   readonly onRevealAsset: (relativePath: string) => void;
   readonly onSaveWorkMeta: (
@@ -1070,7 +1075,6 @@ function WorkQuickInspector(props: {
     workTitle: string,
   ) => void;
 }): ReactElement {
-  const client = useContext(StudioClientContext);
   const lang = useUiLanguage();
   const copy = u3Copy(lang);
   const text = pickText(INSPECTOR_TEXT, lang);
@@ -1090,44 +1094,8 @@ function WorkQuickInspector(props: {
     disabled: siteLocales.length <= 1,
   });
 
-  const [loadedLocalized, setLoadedLocalized] = useState<{
-    readonly workId: string;
-    readonly titleLocalized: Readonly<Record<string, string>>;
-    readonly sceneNotesLocalized: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  } | null>(null);
-
-  const localizedSeqRef = useRef(0);
-  useEffect(() => {
-    if (client === null) {
-      return;
-    }
-    let alive = true;
-    const seq = ++localizedSeqRef.current;
-    void client.getWorkContent(work.id).then((res) => {
-      if (!alive || !res.ok || seq !== localizedSeqRef.current) {
-        return;
-      }
-      setLoadedLocalized({
-        workId: work.id,
-        titleLocalized: cleanLocalizedMap(
-          readLocalizedMap(res.value.frontmatter['titleLocalized']),
-        ),
-        sceneNotesLocalized: readNestedLocalizedMap(res.value.frontmatter['sceneNotesLocalized']),
-      });
-    });
-    return () => {
-      alive = false;
-    };
-  }, [client, work.id]);
-
-  const baseTitleLocalized =
-    loadedLocalized !== null && loadedLocalized.workId === work.id
-      ? loadedLocalized.titleLocalized
-      : {};
-  const baseSceneNotesLocalized =
-    loadedLocalized !== null && loadedLocalized.workId === work.id
-      ? loadedLocalized.sceneNotesLocalized
-      : {};
+  const baseTitleLocalized = cleanLocalizedMap(props.workMeta?.titleLocalized);
+  const baseSceneNotesLocalized = readNestedLocalizedMap(props.workMeta?.sceneNotesLocalized);
 
   const baselineTitle = props.workMeta?.title ?? props.item.title;
   const baselineTextMap = readLocalizedMap(props.workMeta?.text);
@@ -1162,6 +1130,7 @@ function WorkQuickInspector(props: {
     readonly value: string;
   } | null>(null);
   const [savingMemberAction, setSavingMemberAction] = useState(false);
+  const savingMemberActionRef = useRef(false);
 
   const effectiveTitle = titleDraft ?? baselineTitle;
   const effectiveTitleLoc = titleLocDraft ?? baseTitleLocalized;
@@ -1176,10 +1145,19 @@ function WorkQuickInspector(props: {
   const effectiveCustomFields = customFieldsDraft ?? baselineCustomFields;
 
   const titleCount = countGraphemes(activeTitleValue);
-  const localizedTitleOverLimit = Object.values(effectiveTitleLoc).some(
-    (val) => val.trim().length > 0 && countGraphemes(val) > 20,
-  );
-  const titleOverLimit = countGraphemes(effectiveTitle) > 20 || localizedTitleOverLimit;
+  const activeTitleOverLimit = titleCount > 20;
+  const overLimitLocales: string[] = [];
+  for (const loc of new Set<string>([
+    props.sourceLocale,
+    ...siteLocales,
+    ...Object.keys(effectiveTitleLoc),
+  ])) {
+    const val = loc === props.sourceLocale ? effectiveTitle : (effectiveTitleLoc[loc] ?? '');
+    if (val.trim().length > 0 && countGraphemes(val) > 20) {
+      overLimitLocales.push(loc);
+    }
+  }
+  const titleOverLimit = activeTitleOverLimit || overLimitLocales.length > 0;
   const dirty =
     titleDraft !== null ||
     titleLocDraft !== null ||
@@ -1198,6 +1176,15 @@ function WorkQuickInspector(props: {
     ready: false,
     flush: () => Promise.resolve(),
   });
+  const latestSceneNoteSaveRef = useRef<{
+    dirty: boolean;
+    ready: boolean;
+    flush: () => void;
+  }>({
+    dirty: false,
+    ready: false,
+    flush: () => undefined,
+  });
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -1207,9 +1194,12 @@ function WorkQuickInspector(props: {
       if (autoSaveTimerRef.current !== null) {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
-        if (latestSaveRef.current.dirty && latestSaveRef.current.ready) {
-          void latestSaveRef.current.flush();
-        }
+      }
+      if (latestSaveRef.current.dirty && latestSaveRef.current.ready) {
+        void latestSaveRef.current.flush();
+      }
+      if (latestSceneNoteSaveRef.current.dirty && latestSceneNoteSaveRef.current.ready) {
+        latestSceneNoteSaveRef.current.flush();
       }
     };
   }, []);
@@ -1217,7 +1207,13 @@ function WorkQuickInspector(props: {
   const buildPatchFromCurrent = (overrides?: {
     readonly withdrawn?: boolean;
   }): Record<string, unknown> => {
-    const nextText: Record<string, string> = { ...baselineTextMap, ...effectiveStoryLoc };
+    const rawText: Record<string, string> = { ...baselineTextMap, ...effectiveStoryLoc };
+    const nextText: Record<string, string> = {};
+    for (const [loc, val] of Object.entries(rawText)) {
+      if (val.trim().length > 0) {
+        nextText[loc] = val;
+      }
+    }
     const patch: Record<string, unknown> = {
       title: effectiveTitle,
       text: nextText,
@@ -1262,18 +1258,6 @@ function WorkQuickInspector(props: {
     }
     setSaving(false);
     if (ok) {
-      if ('titleLocalized' in patch) {
-        localizedSeqRef.current += 1;
-        const nextTitleLoc =
-          patch['titleLocalized'] === null
-            ? {}
-            : (patch['titleLocalized'] as Readonly<Record<string, string>>);
-        setLoadedLocalized((prev) => ({
-          workId: work.id,
-          titleLocalized: nextTitleLoc,
-          sceneNotesLocalized: prev?.workId === work.id ? prev.sceneNotesLocalized : {},
-        }));
-      }
       setTitleDraft((prev) => (prev === snapTitleDraft ? null : prev));
       setTitleLocDraft((prev) => (prev === snapTitleLocDraft ? null : prev));
       setStoryLocDraft((prev) => (prev === snapStoryLocDraft ? null : prev));
@@ -1465,7 +1449,14 @@ function WorkQuickInspector(props: {
   };
 
   const handleSaveMemberNote = (): void => {
-    if (props.readOnly || activeSeriesAssetId === null || !memberNoteDirty || savingMemberAction) {
+    if (
+      props.readOnly ||
+      !workMetaReady ||
+      activeSeriesAssetId === null ||
+      !memberNoteDirty ||
+      savingMemberAction ||
+      savingMemberActionRef.current
+    ) {
       return;
     }
     const trimmed = effectiveMemberNote.trim();
@@ -1509,38 +1500,46 @@ function WorkQuickInspector(props: {
       patch['sceneNotesLocalized'] = Object.keys(nextAll).length === 0 ? null : nextAll;
     }
     const snapNoteDraft = sceneNoteDraftState;
+    savingMemberActionRef.current = true;
     setSavingMemberAction(true);
     void props
       .onSaveWorkMeta(work.id, patch)
       .then((ok) => {
+        savingMemberActionRef.current = false;
         if (!aliveRef.current) {
           return;
         }
         setSavingMemberAction(false);
         if (ok) {
-          if ('sceneNotesLocalized' in patch) {
-            localizedSeqRef.current += 1;
-            const nextLocNotes =
-              patch['sceneNotesLocalized'] === null
-                ? {}
-                : (patch['sceneNotesLocalized'] as Readonly<
-                    Record<string, Readonly<Record<string, string>>>
-                  >);
-            setLoadedLocalized((prev) => ({
-              workId: work.id,
-              titleLocalized: prev?.workId === work.id ? prev.titleLocalized : {},
-              sceneNotesLocalized: nextLocNotes,
-            }));
-          }
           setSceneNoteDraftState((prev) => (prev === snapNoteDraft ? null : prev));
         }
       })
       .catch(() => {
+        savingMemberActionRef.current = false;
         if (aliveRef.current) {
           setSavingMemberAction(false);
         }
       });
   };
+
+  useEffect(() => {
+    latestSceneNoteSaveRef.current = {
+      dirty: memberNoteDirty && !props.readOnly,
+      ready: workMetaReady,
+      flush: () => handleSaveMemberNote(),
+    };
+  });
+
+  const hasUnflushableEdits =
+    (dirty && (titleOverLimit || savedNotice === 'error' || !workMetaReady)) ||
+    (memberNoteDirty && !workMetaReady);
+  const { onDirtyChange: notifyWorkDirtyChange } = props;
+  useEffect(() => {
+    notifyWorkDirtyChange?.(hasUnflushableEdits);
+    return () => {
+      notifyWorkDirtyChange?.(false);
+    };
+  }, [hasUnflushableEdits, notifyWorkDirtyChange]);
 
   const resolveThumbDropPosition = (
     event: DragEvent<HTMLButtonElement>,
@@ -1587,6 +1586,7 @@ function WorkQuickInspector(props: {
             alt={effectiveTitle}
             assetId={previewAssetId}
             iconSize={26}
+            mime={previewAsset?.mime}
             objectPosition={focalPointToObjectPosition(previewAsset?.focalPoint)}
             width={960}
           />
@@ -1745,6 +1745,7 @@ function WorkQuickInspector(props: {
                     <MediaThumbImage
                       alt={mName}
                       assetId={mid}
+                      mime={ma?.mime}
                       objectPosition={focalPointToObjectPosition(ma?.focalPoint)}
                       width={480}
                     />
@@ -1848,7 +1849,7 @@ function WorkQuickInspector(props: {
                   aria-label={text.sceneNoteLabel}
                   className="field-textarea"
                   data-psb="mi-series-scene-note"
-                  disabled={props.readOnly || savingMemberAction}
+                  disabled={props.readOnly || !workMetaReady || savingMemberAction}
                   onBlur={() => {
                     if (memberNoteDirty) {
                       handleSaveMemberNote();
@@ -1872,7 +1873,9 @@ function WorkQuickInspector(props: {
                   <button
                     className="psb-adj-btn psb-adj-btn--compact psb-adj-btn--accent"
                     data-psb="mi-series-save-note"
-                    disabled={props.readOnly || savingMemberAction || !memberNoteDirty}
+                    disabled={
+                      props.readOnly || !workMetaReady || savingMemberAction || !memberNoteDirty
+                    }
                     onClick={handleSaveMemberNote}
                     type="button"
                   >
@@ -1930,9 +1933,9 @@ function WorkQuickInspector(props: {
               disabled={props.readOnly || props.busyAction}
               focalPoint={previewAsset.focalPoint}
               height={previewAsset.height}
-              onCommitFocalPoint={(focalPoint) => {
-                void props.onSaveAssetPatch?.(previewAsset.id, { focalPoint });
-              }}
+              onCommitFocalPoint={(focalPoint) =>
+                props.onSaveAssetPatch?.(previewAsset.id, { focalPoint })
+              }
               testPrefix="mi"
               width={previewAsset.width}
             />
@@ -1971,10 +1974,12 @@ function WorkQuickInspector(props: {
                   (isSrc
                     ? (storyLocDraft?.[props.sourceLocale] ?? baselineStory).trim().length > 0
                     : (effectiveStoryLoc[loc] ?? '').trim().length > 0);
+                const isTabOver = overLimitLocales.includes(loc);
                 return (
                   <button
                     aria-selected={effectiveActiveLocale === loc}
-                    className={`psb-locale-pill${effectiveActiveLocale === loc ? ' is-active' : ''}`}
+                    className={`psb-locale-pill${effectiveActiveLocale === loc ? ' is-active' : ''}${isTabOver ? ' is-over-limit' : ''}`}
+                    data-over-limit={isTabOver ? 'true' : undefined}
                     data-psb={`mi-work-locale-${loc}`}
                     key={loc}
                     onClick={() => {
@@ -1986,7 +1991,9 @@ function WorkQuickInspector(props: {
                     role="tab"
                     type="button"
                   >
-                    <span className={`psb-locale-dot${filled ? ' is-filled' : ''}`} />
+                    <span
+                      className={`psb-locale-dot${isTabOver ? ' is-over-limit' : filled ? ' is-filled' : ''}`}
+                    />
                     <span>{localeDisplayName(loc)}</span>
                   </button>
                 );
@@ -2010,18 +2017,21 @@ function WorkQuickInspector(props: {
             </label>
             <span
               className="insp-count num"
-              style={titleOverLimit ? { color: 'var(--danger)' } : undefined}
+              style={activeTitleOverLimit ? { color: 'var(--danger)' } : undefined}
             >
               {titleCount}/20
             </span>
           </div>
           <input
-            aria-invalid={titleOverLimit}
+            aria-invalid={activeTitleOverLimit}
             className="field-input"
             data-psb="mi-work-title"
-            disabled={props.readOnly}
+            disabled={props.readOnly || !workMetaReady}
             id="mi-work-title"
             onChange={(event) => {
+              if (!workMetaReady) {
+                return;
+              }
               const val = event.target.value;
               if (isEditingSource) {
                 setTitleDraft(val);
@@ -2037,6 +2047,18 @@ function WorkQuickInspector(props: {
             type="text"
             value={activeTitleValue}
           />
+          {!activeTitleOverLimit && overLimitLocales.length > 0 ? (
+            <p className="ed-status-text" data-tone="error" role="alert">
+              {interpolate(text.overLimitOtherLocales, {
+                locales: formatLocaleList(
+                  overLimitLocales
+                    .filter((loc) => loc !== effectiveActiveLocale)
+                    .map((loc) => localeDisplayName(loc)),
+                  lang,
+                ),
+              })}
+            </p>
+          ) : null}
         </div>
 
         <div className="insp-row">
@@ -2046,9 +2068,12 @@ function WorkQuickInspector(props: {
           <textarea
             className="field-textarea"
             data-psb="mi-work-story"
-            disabled={props.readOnly}
+            disabled={props.readOnly || !workMetaReady}
             id="mi-work-story"
             onChange={(event) => {
+              if (!workMetaReady) {
+                return;
+              }
               setStoryLocDraft({
                 ...effectiveStoryLoc,
                 [effectiveActiveLocale]: event.target.value,
@@ -2074,8 +2099,11 @@ function WorkQuickInspector(props: {
               <button
                 className="btn btn-sm"
                 data-psb="mi-cf-add-btn"
-                disabled={props.readOnly}
+                disabled={props.readOnly || !workMetaReady}
                 onClick={() => {
+                  if (!workMetaReady) {
+                    return;
+                  }
                   const nextIdx = effectiveCustomFields.length + 1;
                   setCustomFieldsDraft([
                     ...effectiveCustomFields,
@@ -2096,8 +2124,11 @@ function WorkQuickInspector(props: {
                     <input
                       aria-label={text.fieldLabelPlaceholder}
                       className="field-input"
-                      disabled={props.readOnly}
+                      disabled={props.readOnly || !workMetaReady}
                       onChange={(event) => {
+                        if (!workMetaReady) {
+                          return;
+                        }
                         const updated = effectiveCustomFields.map((entry, i) =>
                           i === idx ? { ...entry, label: event.target.value } : entry,
                         );
@@ -2111,8 +2142,11 @@ function WorkQuickInspector(props: {
                     <input
                       aria-label={text.fieldValuePlaceholder}
                       className="field-input"
-                      disabled={props.readOnly}
+                      disabled={props.readOnly || !workMetaReady}
                       onChange={(event) => {
+                        if (!workMetaReady) {
+                          return;
+                        }
                         const updated = effectiveCustomFields.map((entry, i) =>
                           i === idx ? { ...entry, value: event.target.value } : entry,
                         );
@@ -2126,8 +2160,11 @@ function WorkQuickInspector(props: {
                     <button
                       aria-label={text.removeFieldBtn}
                       className="icon-btn icon-btn-sm icon-btn-danger"
-                      disabled={props.readOnly}
+                      disabled={props.readOnly || !workMetaReady}
                       onClick={() => {
+                        if (!workMetaReady) {
+                          return;
+                        }
                         setCustomFieldsDraft(effectiveCustomFields.filter((_, i) => i !== idx));
                         setSavedNotice('idle');
                       }}
@@ -2352,8 +2389,10 @@ export function MediaInspectorPane(props: MediaInspectorPaneProps): ReactElement
         canRevealInFolder={props.canRevealInFolder}
         item={props.item}
         key={props.item.key}
+        libraryLoaded={props.libraryLoaded !== false}
         locales={resolvedLocales}
         onCreateSingle={props.onCreateSingle}
+        onDirtyChange={props.onDirtyChange}
         onOpenLightbox={props.onOpenLightbox}
         onRevealAsset={props.onRevealAsset}
         onSaveAssetMeta={props.onSaveAssetMeta}
@@ -2375,6 +2414,7 @@ export function MediaInspectorPane(props: MediaInspectorPaneProps): ReactElement
         item={props.item}
         key={props.item.key}
         locales={resolvedLocales}
+        onDirtyChange={props.onDirtyChange}
         onOpenLightbox={props.onOpenLightbox}
         onOpenSwapPhoto={props.onOpenSwapPhoto}
         onOpenWorkEditor={props.onOpenWorkEditor}

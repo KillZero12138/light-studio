@@ -1496,7 +1496,7 @@ export const enWorkEditorMessages = {
   titleLabel: 'Title',
   titleHint: 'Up to 20 characters',
   titleLimit: 'Title can be at most {limit} characters',
-  bodyLabel: 'Story & Notes',
+  bodyLabel: 'Studio notes (local archive only, not published)',
   save: 'Save',
   saving: 'Saving…',
   saved: 'Saved',

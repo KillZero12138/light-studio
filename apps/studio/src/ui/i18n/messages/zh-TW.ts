@@ -1424,7 +1424,7 @@ export const zhTWWorkEditorMessages = {
   titleLabel: '標題',
   titleHint: '最多 20 個字',
   titleLimit: '標題最多 {limit} 個字元',
-  bodyLabel: '作品說明與故事',
+  bodyLabel: '工作台備註（僅本機留檔，不隨頁面公開）',
   save: '儲存',
   saving: '儲存中…',
   saved: '已儲存',

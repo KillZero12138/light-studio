@@ -105,7 +105,7 @@ describe('WorkEditorView 就绪态', () => {
     expect(html).toContain(`value="山径八帧"`);
     expect(html).toContain(BODY);
     expect(html).toContain(TEXT.titleLabel);
-    expect(html).toContain('完整拍摄故事');
+    expect(html).toContain('工作台备注（仅本地留档，不随页面公开）');
     expect(html).toContain('作品文字与故事');
   });
 
