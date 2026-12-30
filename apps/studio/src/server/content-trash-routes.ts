@@ -54,7 +54,13 @@ const VALID_QUERY_KINDS = new Set<TrashKind>(['asset', 'work', 'collection', 'pa
 
 type LockTrashResult<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly failure: StudioEnvelope };
+  | {
+      readonly ok: false;
+      readonly failure: StudioEnvelope;
+      readonly headUpdated?: true;
+      readonly id?: string;
+      readonly path?: string;
+    };
 
 interface ContentRestorePayload {
   readonly kind: ContentTrashKind;
@@ -573,7 +579,8 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
                 payload.title.trim() === '' ? id : payload.title.trim(),
               );
             } catch (error) {
-              if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
+              const headUpdated = error instanceof GitIsolatedCommitError && error.headUpdated;
+              if (!headUpdated) {
                 const rollbackErrors = await rollbackDiskBackup(backup);
                 if (rollbackErrors.length > 0) {
                   const baseMessage = error instanceof Error ? error.message : String(error);
@@ -585,7 +592,13 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
                   };
                 }
               }
-              return { ok: false, failure: ioFailure(error) };
+              return {
+                ok: false,
+                failure: ioFailure(error),
+                ...(headUpdated
+                  ? { headUpdated: true as const, id: payload.id, path: primaryLivePath }
+                  : {}),
+              };
             }
 
             return {
@@ -605,6 +618,16 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
       }
       const inner = outcome.value;
       if (!inner.ok) {
+        if (inner.headUpdated === true) {
+          ctx.deps.service.bumpRevision();
+          broadcastStateChanged(
+            ctx,
+            `${kind}.restored`,
+            inner.id ?? id,
+            inner.path ?? primaryLivePath,
+            { emitFileChanged: true },
+          );
+        }
         sendEnvelope(ctx.res, inner.failure);
         return;
       }
@@ -738,7 +761,8 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
                   id,
                 );
               } catch (error) {
-                if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
+                const headUpdated = error instanceof GitIsolatedCommitError && error.headUpdated;
+                if (!headUpdated) {
                   const rollbackErrors = await rollbackDiskBackup(backup);
                   if (rollbackErrors.length > 0) {
                     const baseMessage = error instanceof Error ? error.message : String(error);
@@ -750,7 +774,17 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
                     };
                   }
                 }
-                return { ok: false, failure: ioFailure(error) };
+                return {
+                  ok: false,
+                  failure: ioFailure(error),
+                  ...(headUpdated
+                    ? {
+                        headUpdated: true as const,
+                        id: purged.id,
+                        path: purged.changedPaths[0],
+                      }
+                    : {}),
+                };
               }
             }
             return {
@@ -773,6 +807,12 @@ export async function handleContentTrashRoutes(ctx: AiRouteContext): Promise<boo
       }
       const inner = outcome.value;
       if (!inner.ok) {
+        if (inner.headUpdated === true) {
+          ctx.deps.service.bumpRevision();
+          broadcastStateChanged(ctx, `${kind}.purged`, inner.id ?? id, inner.path, {
+            emitFileChanged: false,
+          });
+        }
         sendEnvelope(ctx.res, inner.failure);
         return;
       }

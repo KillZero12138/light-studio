@@ -11,20 +11,27 @@ import { readFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 
 import {
+  BlockInstanceSchema,
   BlockSlugSchema,
+  CollectionSchema,
   ExactVersionSchema,
   PageCompositionSchema,
+  PageLayoutSchema,
+  PageV2Schema,
+  ProjectV2Schema,
   SiteButtonKitIdSchema,
   SiteFooterLinksSchema,
+  SiteThemeSchema,
+  WorkSchema,
   checkAddressFormat,
   effectiveAssetDimensions,
   type Asset,
   type AssetArtifactFile,
   type Binding,
-  type BlockInstance,
   type BlockResourceView,
   type Collection,
   type DesignBlockInstance,
+  type Diagnostic,
   type PageComposition,
   type PageV2,
   type ProjectV2,
@@ -151,6 +158,11 @@ export class BlockPreviewAssetStore {
     return this.entries.size;
   }
 
+  clear(): void {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+
   private evictIfNeeded(): void {
     while (this.entries.size > this.maxEntries || this.totalBytes > this.maxTotalBytes) {
       const oldestKey = this.entries.keys().next().value;
@@ -213,7 +225,7 @@ export interface RenderStarterPreviewOptions {
 
 export type BlockPreviewHtmlResult =
   | { readonly ok: true; readonly html: string; readonly contentType: 'text/html; charset=utf-8' }
-  | { readonly ok: false; readonly status: 400 | 404; readonly failure: StudioFailure };
+  | { readonly ok: false; readonly status: 400 | 404 | 422; readonly failure: StudioFailure };
 
 export type BlockPreviewAssetResult =
   | { readonly ok: true; readonly value: BinaryResponse }
@@ -227,6 +239,32 @@ function notFoundPreview(path: string): BlockPreviewHtmlResult {
       ok: false,
       errorKind: 'precondition',
       precondition: { reason: 'not-found', path },
+    },
+  };
+}
+
+function renderFailedPreview(
+  path: string,
+  diagnostics?: readonly Diagnostic[],
+): BlockPreviewHtmlResult {
+  if (diagnostics !== undefined && diagnostics.length > 0) {
+    return {
+      ok: false,
+      status: 422,
+      failure: {
+        ok: false,
+        errorKind: 'diagnostics',
+        diagnostics,
+      },
+    };
+  }
+  return {
+    ok: false,
+    status: 422,
+    failure: {
+      ok: false,
+      errorKind: 'internal',
+      params: { stage: 'block-preview' },
     },
   };
 }
@@ -647,7 +685,10 @@ export async function renderSingleBlockPreview(
   });
 
   if (!rendered.ok) {
-    return notFoundPreview(`${options.familyId}/${options.blockId}/${options.version}`);
+    return renderFailedPreview(
+      `${options.familyId}/${options.blockId}/${options.version}`,
+      rendered.diagnostics,
+    );
   }
 
   registerRenderedPreviewAssets(
@@ -817,11 +858,28 @@ export async function renderCompositionPreview(
 
   const siteCopy = localizedSiteCopy(locale);
   const pageKind = recipe.pageKinds[0] ?? 'home';
+  let projectSourceLocale: string | undefined;
+  if (options.projectRoot !== null) {
+    const projectDoc = await readProjectDocument(options.projectRoot).catch(() => null);
+    if (projectDoc?.ok && projectDoc.value.kind === 'v2') {
+      projectSourceLocale = projectDoc.value.value.site.sourceLocale;
+    }
+  }
+  const firstNonEmptyName = Object.values(recipe.name).find(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0,
+  );
+  const localizedTitle =
+    (recipe.name[locale]?.trim() ? recipe.name[locale] : undefined) ??
+    (projectSourceLocale !== undefined && recipe.name[projectSourceLocale]?.trim()
+      ? recipe.name[projectSourceLocale]
+      : undefined) ??
+    firstNonEmptyName ??
+    siteCopy.pageTitles.home;
   const targetPage: PageV2 = {
     id: PREVIEW_PAGE_IDS.target,
     kind: pageKind,
     parentId: null,
-    title: recipe.name[locale] ?? recipe.name['zh-CN'] ?? siteCopy.pageTitles.home,
+    title: localizedTitle,
     intro: { [locale]: '' },
     inNavigation: pageKind !== 'detail-preset',
     order: 0,
@@ -879,7 +937,10 @@ export async function renderCompositionPreview(
   });
 
   if (!rendered.ok) {
-    return notFoundPreview(`${options.familyId}/${options.compositionId}`);
+    return renderFailedPreview(
+      `${options.familyId}/${options.compositionId}`,
+      rendered.diagnostics,
+    );
   }
 
   registerRenderedPreviewAssets(
@@ -1142,7 +1203,7 @@ export async function renderStarterPreview(
   });
 
   if (!rendered.ok) {
-    return notFoundPreview(options.templateId);
+    return renderFailedPreview(options.templateId, rendered.diagnostics);
   }
 
   registerRenderedPreviewAssets(
@@ -1294,36 +1355,47 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
   switch (item.operation) {
     case 'update-page-blocks': {
       const existing = state.pages.get(item.targetId);
-      if (existing === undefined) {
-        if (isPreviewRecord(item.after) && 'layout' in item.after && 'kind' in item.after) {
-          state.pages.set(item.targetId, structuredClone(item.after) as unknown as PageV2);
+      if (isPreviewRecord(item.after) && 'layout' in item.after && 'kind' in item.after) {
+        const parsedPage = PageV2Schema.safeParse(item.after);
+        if (parsedPage.success) {
+          state.pages.set(item.targetId, structuredClone(parsedPage.data));
         }
         return;
       }
-      if (isPreviewRecord(item.after) && 'layout' in item.after && 'kind' in item.after) {
-        state.pages.set(item.targetId, structuredClone(item.after) as unknown as PageV2);
-      } else if (isPreviewRecord(item.after) && Array.isArray(item.after['blocks'])) {
-        state.pages.set(item.targetId, {
-          ...existing,
-          layout: {
-            ...existing.layout,
-            blocks: structuredClone(item.after['blocks']) as BlockInstance[],
-          },
-        });
-      } else if (patch !== undefined) {
-        if (isPreviewRecord(patch['layout'])) {
-          state.pages.set(item.targetId, {
-            ...existing,
-            layout: structuredClone(patch['layout']) as unknown as PageV2['layout'],
-          });
-        } else if (Array.isArray(patch['blocks'])) {
+      if (existing === undefined) {
+        return;
+      }
+      if (isPreviewRecord(item.after) && Array.isArray(item.after['blocks'])) {
+        const parsedBlocks = BlockInstanceSchema.array().safeParse(item.after['blocks']);
+        if (parsedBlocks.success) {
           state.pages.set(item.targetId, {
             ...existing,
             layout: {
               ...existing.layout,
-              blocks: structuredClone(patch['blocks']) as BlockInstance[],
+              blocks: structuredClone(parsedBlocks.data),
             },
           });
+        }
+      } else if (patch !== undefined) {
+        if (isPreviewRecord(patch['layout'])) {
+          const parsedLayout = PageLayoutSchema.safeParse(patch['layout']);
+          if (parsedLayout.success) {
+            state.pages.set(item.targetId, {
+              ...existing,
+              layout: structuredClone(parsedLayout.data),
+            });
+          }
+        } else if (Array.isArray(patch['blocks'])) {
+          const parsedBlocks = BlockInstanceSchema.array().safeParse(patch['blocks']);
+          if (parsedBlocks.success) {
+            state.pages.set(item.targetId, {
+              ...existing,
+              layout: {
+                ...existing.layout,
+                blocks: structuredClone(parsedBlocks.data),
+              },
+            });
+          }
         } else if (typeof patch['blockInstanceId'] === 'string') {
           const instanceId = patch['blockInstanceId'];
           state.pages.set(item.targetId, {
@@ -1332,15 +1404,17 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
               ...existing.layout,
               blocks: existing.layout.blocks.map((block) => {
                 if (block.instanceId !== instanceId) return block;
-                return {
+                const candidateBlock = {
                   ...block,
                   params: isPreviewRecord(patch['params'])
                     ? { ...block.params, ...patch['params'] }
                     : block.params,
                   bindings: isPreviewRecord(patch['bindings'])
-                    ? ({ ...block.bindings, ...patch['bindings'] } as BlockInstance['bindings'])
+                    ? { ...block.bindings, ...patch['bindings'] }
                     : block.bindings,
-                } as BlockInstance;
+                };
+                const parsedBlock = BlockInstanceSchema.safeParse(candidateBlock);
+                return parsedBlock.success ? parsedBlock.data : block;
               }),
             },
           });
@@ -1350,19 +1424,25 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
     }
 
     case 'upsert-page': {
-      const candidate = isPreviewRecord(item.after)
-        ? (item.after as unknown as PageV2)
+      const rawCandidate = isPreviewRecord(item.after)
+        ? item.after
         : isPreviewRecord(patch?.['page'])
-          ? (patch['page'] as unknown as PageV2)
+          ? patch['page']
           : undefined;
-      if (candidate !== undefined) {
-        state.pages.set(item.targetId, structuredClone(candidate));
+      if (rawCandidate !== undefined) {
+        const parsedPage = PageV2Schema.safeParse(rawCandidate);
+        if (parsedPage.success) {
+          state.pages.set(item.targetId, structuredClone(parsedPage.data));
+        }
       }
       if (Array.isArray(patch?.['navigation'])) {
-        state.project = {
+        const parsedProject = ProjectV2Schema.safeParse({
           ...state.project,
-          navigation: structuredClone(patch['navigation']) as ProjectV2['navigation'],
-        };
+          navigation: patch['navigation'],
+        });
+        if (parsedProject.success) {
+          state.project = structuredClone(parsedProject.data);
+        }
       }
       return;
     }
@@ -1377,13 +1457,18 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
     }
 
     case 'upsert-work': {
-      const work = isPreviewRecord(item.after)
-        ? (item.after as unknown as Work)
+      const rawWork = isPreviewRecord(item.after)
+        ? item.after
         : isPreviewRecord(patch?.['work'])
-          ? (patch['work'] as unknown as Work)
+          ? patch['work']
           : undefined;
-      if (work !== undefined) {
-        state.works.set(item.targetId, structuredClone(work));
+      if (rawWork !== undefined) {
+        const parsedWork = WorkSchema.safeParse(rawWork);
+        if (parsedWork.success) {
+          state.works.set(item.targetId, structuredClone(parsedWork.data));
+        } else {
+          return;
+        }
       }
       // W-23：为提案新增作品在预览项目里补齐 project.addresses，使详情链接与路由解析有效。
       const nextAddresses: Record<string, Record<string, string>> = {};
@@ -1436,17 +1521,21 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
     }
 
     case 'upsert-collection': {
-      const col = isPreviewRecord(item.after)
-        ? (item.after as unknown as Collection)
+      const rawCol = isPreviewRecord(item.after)
+        ? item.after
         : isPreviewRecord(patch?.['collection'])
-          ? (patch['collection'] as unknown as Collection)
+          ? patch['collection']
           : undefined;
-      if (col !== undefined) {
-        const idx = state.collections.findIndex((c) => c.id === col.id);
-        if (idx >= 0) {
-          state.collections = state.collections.map((c, i) => (i === idx ? col : c));
-        } else {
-          state.collections = [...state.collections, col];
+      if (rawCol !== undefined) {
+        const parsedCol = CollectionSchema.safeParse(rawCol);
+        if (parsedCol.success) {
+          const col = structuredClone(parsedCol.data);
+          const idx = state.collections.findIndex((c) => c.id === col.id);
+          if (idx >= 0) {
+            state.collections = state.collections.map((c, i) => (i === idx ? col : c));
+          } else {
+            state.collections = [...state.collections, col];
+          }
         }
       }
       return;
@@ -1460,49 +1549,62 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
     case 'update-site-theme': {
       const rawTheme = isPreviewRecord(item.after)
         ? 'site' in item.after && isPreviewRecord(item.after['site'])
-          ? (item.after['site']['theme'] as Record<string, unknown> | undefined)
+          ? item.after['site']['theme']
           : item.after
         : isPreviewRecord(patch?.['theme'])
           ? patch['theme']
           : patch;
       if (isPreviewRecord(rawTheme)) {
-        state.project = {
-          ...state.project,
-          site: {
-            ...state.project.site,
-            theme: {
-              ...(state.project.site.theme ?? {}),
-              ...(rawTheme as NonNullable<ProjectV2['site']['theme']>),
+        const parsedTheme = SiteThemeSchema.safeParse({
+          ...(state.project.site.theme ?? {}),
+          ...rawTheme,
+        });
+        if (parsedTheme.success) {
+          state.project = {
+            ...state.project,
+            site: {
+              ...state.project.site,
+              theme: parsedTheme.data,
             },
-          },
-        };
+          };
+        }
       }
       return;
     }
 
     case 'style-swap': {
       if (isPreviewRecord(item.after) && 'schemaVersion' in item.after && 'site' in item.after) {
-        state.project = structuredClone(item.after) as unknown as ProjectV2;
+        const parsedProject = ProjectV2Schema.safeParse(item.after);
+        if (parsedProject.success) {
+          state.project = structuredClone(parsedProject.data);
+        }
       }
       if (isPreviewRecord(patch?.['project'])) {
-        state.project = structuredClone(patch['project']) as unknown as ProjectV2;
+        const parsedProject = ProjectV2Schema.safeParse(patch['project']);
+        if (parsedProject.success) {
+          state.project = structuredClone(parsedProject.data);
+        }
       }
       if (isPreviewRecord(patch?.['theme'])) {
-        state.project = {
-          ...state.project,
-          site: {
-            ...state.project.site,
-            theme: {
-              ...(state.project.site.theme ?? {}),
-              ...(patch['theme'] as NonNullable<ProjectV2['site']['theme']>),
+        const parsedTheme = SiteThemeSchema.safeParse({
+          ...(state.project.site.theme ?? {}),
+          ...patch['theme'],
+        });
+        if (parsedTheme.success) {
+          state.project = {
+            ...state.project,
+            site: {
+              ...state.project.site,
+              theme: parsedTheme.data,
             },
-          },
-        };
+          };
+        }
       }
       if (Array.isArray(patch?.['pages'])) {
         for (const rawPage of patch['pages']) {
-          if (isPreviewRecord(rawPage) && typeof rawPage['id'] === 'string') {
-            state.pages.set(rawPage['id'], structuredClone(rawPage) as unknown as PageV2);
+          const parsedPage = PageV2Schema.safeParse(rawPage);
+          if (parsedPage.success) {
+            state.pages.set(parsedPage.data.id, structuredClone(parsedPage.data));
           }
         }
       }
@@ -1527,13 +1629,23 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
             }
           }
         }
-        state.project = {
-          ...state.project,
-          site: nextSite,
-          ...(Array.isArray(patch?.['navigation'])
-            ? { navigation: structuredClone(patch['navigation']) as ProjectV2['navigation'] }
-            : {}),
-        };
+        if (Array.isArray(patch?.['navigation'])) {
+          const parsedNavProject = ProjectV2Schema.safeParse({
+            ...state.project,
+            site: nextSite,
+            navigation: patch['navigation'],
+          });
+          if (parsedNavProject.success) {
+            state.project = structuredClone(parsedNavProject.data);
+          } else {
+            state.project = { ...state.project, site: nextSite };
+          }
+        } else {
+          state.project = {
+            ...state.project,
+            site: nextSite,
+          };
+        }
       } else if (item.targetKind === 'page') {
         const page = state.pages.get(item.targetId);
         if (page !== undefined) {
@@ -1677,8 +1789,11 @@ function applyProposalItemToPreviewState(state: PreviewSiteState, item: Proposal
 
     case 'promote-block':
     case 'custom': {
-      if (isPreviewRecord(patch?.['page']) && typeof patch['page']['id'] === 'string') {
-        state.pages.set(patch['page']['id'], structuredClone(patch['page']) as unknown as PageV2);
+      if (isPreviewRecord(patch?.['page'])) {
+        const parsedPage = PageV2Schema.safeParse(patch['page']);
+        if (parsedPage.success) {
+          state.pages.set(parsedPage.data.id, structuredClone(parsedPage.data));
+        }
       }
       return;
     }

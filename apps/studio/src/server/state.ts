@@ -21,7 +21,9 @@ import {
   PageV2Schema,
   ParamItemSchema,
   ProjectV2Schema,
+  RESERVED_ADDRESSES,
   WorkSchema,
+  checkAddressFormat,
   effectiveAssetDimensions,
   graphemeCount,
   normalizeFocalPoint,
@@ -36,6 +38,8 @@ import {
   type DiagnosticCategory,
   type ExifSummary,
   type Localized,
+  type Page,
+  type PageV2,
   type ParamItem,
 } from '@psb/core-schema';
 import type { Project, ProjectV2 } from '@psb/core-schema';
@@ -57,6 +61,7 @@ import {
   readFrontMatter,
   readFrontMatterBody,
   readLockInfo,
+  readPageDocumentsTolerant,
   readProject,
   readProjectDocument,
   resolveSafeOriginalPath,
@@ -459,38 +464,66 @@ export class StudioService {
     };
   }
 
+  /** `/api/blocks` 专用目录读取：隔离损坏的用户组合 JSON，不让单份坏配方拖垮整个板块库。 */
+  async productionBlocksCatalog(): Promise<ServiceResult<StudioCatalogValue>> {
+    const familyRoots = this.deps.productionStyleFamilyRoots ?? [];
+    const official = await this.loadCachedOfficialCatalog(familyRoots);
+    if (!official.ok) return official;
+    return {
+      ok: true,
+      value: await withProjectBlocks(
+        this.activeRoot,
+        familyRoots,
+        official.value.catalog,
+        official.value.officialBlockIds,
+      ),
+    };
+  }
+
   saveComposition(input: {
     pageId: string;
     name: string;
     layout: unknown;
   }): Promise<ServiceResult<{ id: string }>> {
-    return saveUserComposition(this.activeRoot, input, this.deps);
+    return this.serializeWrite(() =>
+      saveUserComposition(this.activeRoot, input, this.deps, {
+        onFilesWritten: (paths) => this.options.onFilesWritten(paths),
+        bumpRevision: () => this.bumpRevision(),
+      }),
+    );
   }
 
   /**
-   * 序列化 Studio 进程内的全部写盘操作（POST /api/save、/api/content/*、/api/trash/*），
-   * 与 `saveQueue`、`activeBuildPromise` 和 `inProcessSaveDepth` 共享同一串行通道，
-   * 避免并发写碰撞报 `locked` 或被 `lockState` 误报为外部进程锁（W-48）。
+   * 序列化 Studio 进程内的全部写盘操作（POST /api/save、/api/content/*、/api/trash/*、
+   * /api/site/style-swap*、/api/compositions），与 `saveQueue`、`activeBuildPromise` 和
+   * `inProcessSaveDepth` 共享同一串行通道，并保证锁顺序恒为 `activeBuildPromise -> saveQueue`
+   * （先等构建结束再占队列槽位；排队期间若构建抢先置位则立即释放槽位并重试，杜绝 AB-BA 死锁）。
    */
   async serializeWrite<T>(fn: () => Promise<T>): Promise<T> {
-    const previous = this.saveQueue;
-    let releaseQueue: (() => void) | undefined;
-    this.saveQueue = new Promise<void>((resolveQueue) => {
-      releaseQueue = resolveQueue;
-    });
-    await previous;
-    try {
+    while (true) {
       while (this.activeBuildPromise !== null) {
         await this.activeBuildPromise;
       }
-      this.inProcessSaveDepth += 1;
-      try {
-        return await fn();
-      } finally {
-        this.inProcessSaveDepth -= 1;
+      const previous = this.saveQueue;
+      let releaseQueue: (() => void) | undefined;
+      this.saveQueue = new Promise<void>((resolveQueue) => {
+        releaseQueue = resolveQueue;
+      });
+      await previous;
+      if (this.activeBuildPromise !== null) {
+        releaseQueue?.();
+        continue;
       }
-    } finally {
-      releaseQueue?.();
+      try {
+        this.inProcessSaveDepth += 1;
+        try {
+          return await fn();
+        } finally {
+          this.inProcessSaveDepth -= 1;
+        }
+      } finally {
+        releaseQueue?.();
+      }
     }
   }
 
@@ -769,11 +802,12 @@ export class StudioService {
     const buildDone = new Promise<void>((resolve) => {
       resolveBuild = resolve;
     });
+    const pendingSaves = this.saveQueue;
     const previousBuildPromise = this.activeBuildPromise;
     this.activeBuildPromise = buildDone;
     const accepted = this.options.runner.submit(taskId, total, 'build', async () => {
       try {
-        await this.saveQueue;
+        await pendingSaves;
         const outcome = await runBuild(this.commandContext(), {
           global: { root, waitSeconds: 0, noCommit: true, quiet: true },
           build: { locales: [], preview: true, allowPartial },
@@ -846,11 +880,12 @@ export class StudioService {
     const publishDone = new Promise<void>((resolve) => {
       resolvePublish = resolve;
     });
+    const pendingSaves = this.saveQueue;
     const previousBuildPromise = this.activeBuildPromise;
     this.activeBuildPromise = publishDone;
     const accepted = this.options.runner.submit(taskId, total, 'publish', async () => {
       try {
-        await this.saveQueue;
+        await pendingSaves;
         const outcome = await runPublish(this.commandContext(), {
           global: { root, waitSeconds: 0, noCommit: true, quiet: true },
           publish: { locales: [], excludes: [] },
@@ -1007,6 +1042,20 @@ export class StudioService {
       }
     }
     const nextPatch: Record<string, unknown> = { ...patch };
+    if ('addresses' in patch) {
+      const addressValidationError = validateAddressBookShape(patch['addresses']);
+      if (addressValidationError !== null) {
+        return addressValidationError;
+      }
+      const semanticError = await validateProjectAddressMutations(
+        root,
+        current.value.value.addresses,
+        patch['addresses'] as Record<string, Record<string, string>>,
+      );
+      if (semanticError !== null) {
+        return semanticError;
+      }
+    }
     if ('site' in patch) {
       const incomingSite = patch['site'];
       if (
@@ -1185,18 +1234,22 @@ export class StudioService {
       ) {
         const settingsPatch = incomingSettings as Record<string, unknown>;
         const currentSettings = current.value.value.settings;
+        if ('params' in settingsPatch && settingsPatch['params'] !== undefined) {
+          if (!isPlainRecord(settingsPatch['params'])) {
+            return schemaFailure(PROJECT_FILE_NAME, {
+              issues: [{ code: 'invalid_type', path: ['settings', 'params'] }],
+            });
+          }
+        }
         const nextSettings: Record<string, unknown> = {
           ...currentSettings,
           ...settingsPatch,
-          params:
-            typeof settingsPatch['params'] === 'object' &&
-            settingsPatch['params'] !== null &&
-            !Array.isArray(settingsPatch['params'])
-              ? {
-                  ...currentSettings.params,
-                  ...(settingsPatch['params'] as Record<string, unknown>),
-                }
-              : currentSettings.params,
+          params: isPlainRecord(settingsPatch['params'])
+            ? {
+                ...currentSettings.params,
+                ...settingsPatch['params'],
+              }
+            : currentSettings.params,
         };
         if ('mediaProtection' in settingsPatch) {
           const incomingMp = settingsPatch['mediaProtection'];
@@ -1246,14 +1299,14 @@ export class StudioService {
       return schemaFailure(PROJECT_FILE_NAME, parsed.error);
     }
     await writeProjectV2(root, parsed.data);
-    // project.json 已写成功（权威源在前）：镜像回写失败不回滚权威导航，按 env 报、
-    // 下次保存可重试——见 syncNavigationMirror 的取舍注释。
-    let written: readonly string[] = [PROJECT_FILE_NAME];
+    // project.json 已写成功（权威源在前）：镜像回写失败不回滚权威导航，但已写入的
+    // 文件必须先 recordSaved（递增 revision 并抑制监听），再按 env 报——见 syncNavigationMirror。
+    const written: string[] = [PROJECT_FILE_NAME];
     if ('navigation' in patch) {
       try {
-        const mirrored = await syncNavigationMirror(root, parsed.data.navigation);
-        written = [PROJECT_FILE_NAME, ...mirrored];
+        await syncNavigationMirror(root, parsed.data.navigation, written);
       } catch (error) {
+        this.recordSaved(written);
         return ioFailure(error);
       }
     }
@@ -1432,6 +1485,86 @@ export class StudioService {
       // 写盘与 recordSaved 之前，复用锁内本次读取结果（W-51）。
       if (pageProjectGateResult !== null && !pageProjectGateResult.ok) {
         return pageProjectGateResult.failure;
+      }
+      // SRV-03：禁止撤下首页。
+      if (existingRecord['kind'] === 'home' && parsed.data.withdrawn === true) {
+        return failureOf({
+          errorKind: 'precondition',
+          precondition: { reason: 'home-protected', path: relativePath },
+        });
+      }
+      // SRV-03：校验 order 非负整数与 parentId 结构完整性（防自环、祖先成环、非法父页及破坏 I-07）。
+      const pageData = parsed.data as Page | PageV2;
+      if ('order' in patchFields) {
+        if (!Number.isInteger(pageData.order) || pageData.order < 0) {
+          return usageFailureOf('order', '非负整数', String(patchFields['order']));
+        }
+      }
+      if ('parentId' in patchFields) {
+        const nextParentId = pageData.parentId;
+        const prevParentId =
+          typeof existingRecord['parentId'] === 'string' ? existingRecord['parentId'] : null;
+        if (nextParentId === id) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'parent-cycle', path: relativePath },
+          });
+        }
+        if (nextParentId !== prevParentId) {
+          if (
+            nextParentId !== null &&
+            (pageData.kind === 'home' || pageData.kind === 'detail-preset')
+          ) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: 'invalid-parent', path: relativePath },
+            });
+          }
+          const tolerantPages = await readPageDocumentsTolerant(root);
+          const allPages = tolerantPages.pages.map((doc) => doc.value);
+          if (nextParentId !== null) {
+            const parentPage = allPages.find((entry) => entry.id === nextParentId);
+            if (
+              parentPage === undefined ||
+              parentPage.withdrawn ||
+              parentPage.kind === 'home' ||
+              parentPage.kind === 'detail-preset'
+            ) {
+              return failureOf({
+                errorKind: 'precondition',
+                precondition: { reason: 'invalid-parent', path: relativePath },
+              });
+            }
+            const visited = new Set<string>();
+            let cursor: string | null = nextParentId;
+            while (cursor !== null && !visited.has(cursor)) {
+              if (cursor === id) {
+                return failureOf({
+                  errorKind: 'precondition',
+                  precondition: { reason: 'parent-cycle', path: relativePath },
+                });
+              }
+              visited.add(cursor);
+              cursor = allPages.find((entry) => entry.id === cursor)?.parentId ?? null;
+            }
+          }
+          if (lockedProject !== null) {
+            const broken = findBrokenSubtreeAddresses(
+              allPages,
+              lockedProject.addresses,
+              id,
+              nextParentId,
+            );
+            if (broken.length > 0) {
+              return {
+                ok: false,
+                errorKind: 'precondition',
+                precondition: { reason: 'invalid-state', path: relativePath },
+                children: broken,
+              } as StudioFailure;
+            }
+          }
+        }
       }
       // W-20：校验用户传入的页面标题与多语言译名不超过 I-03（20 字素）。
       if ('title' in patchFields || 'titleLocalized' in patchFields) {
@@ -2335,6 +2468,7 @@ function summariesPayload(layers: {
 async function syncNavigationMirror(
   root: string,
   navigation: ReadonlyArray<{ readonly pageId: string }>,
+  writtenOut: string[] = [],
 ): Promise<readonly string[]> {
   const navigated = new Set(navigation.map((entry) => entry.pageId));
   const dir = pagesDirPath(root);
@@ -2349,7 +2483,7 @@ async function syncNavigationMirror(
   }
   const written: string[] = [];
   for (const name of names) {
-    if (!name.endsWith('.md')) {
+    if (!name.toLowerCase().endsWith('.md')) {
       continue;
     }
     const file = join(dir, name);
@@ -2379,7 +2513,9 @@ async function syncNavigationMirror(
       file,
       writeFrontMatter({ ...record, inNavigation: desired }, readFrontMatterBody(text)),
     );
-    written.push(toPosix(relative(root, file)));
+    const rel = toPosix(relative(root, file));
+    written.push(rel);
+    writtenOut.push(rel);
   }
   return written;
 }
@@ -2484,6 +2620,156 @@ export function defaultBuiltinTemplatesDir(): string | undefined {
 
 /** 服务层的默认 appVersion：与 `psb` 同版本（锁记录要能对上工单）。 */
 export const SERVICE_APP_VERSION = PSB_VERSION;
+
+const RESERVED_ADDRESSES_LOWER: ReadonlySet<string> = new Set(
+  RESERVED_ADDRESSES.map((word) => word.toLowerCase()),
+);
+
+function validateAddressBookShape(raw: unknown): StudioFailure | null {
+  if (!isPlainRecord(raw)) {
+    return schemaFailure(PROJECT_FILE_NAME, {
+      issues: [{ code: 'invalid_type', path: ['addresses'] }],
+    });
+  }
+  for (const [locale, table] of Object.entries(raw)) {
+    if (!isPlainRecord(table)) {
+      return schemaFailure(PROJECT_FILE_NAME, {
+        issues: [{ code: 'invalid_type', path: ['addresses', locale] }],
+      });
+    }
+    for (const [entityId, slug] of Object.entries(table)) {
+      if (typeof slug !== 'string') {
+        return schemaFailure(PROJECT_FILE_NAME, {
+          issues: [{ code: 'invalid_type', path: ['addresses', locale, entityId] }],
+        });
+      }
+    }
+  }
+  return null;
+}
+
+async function validateProjectAddressMutations(
+  root: string,
+  currentAddresses: Readonly<Record<string, Readonly<Record<string, string>>>>,
+  incomingAddresses: Readonly<Record<string, Readonly<Record<string, string>>>>,
+): Promise<StudioFailure | null> {
+  // 1. 入口地址保护（ADR-0087 / D-244）：不得移除或改走任一语言当前持有的 'index'。
+  for (const [locale, prevTable] of Object.entries(currentAddresses)) {
+    for (const [entityId, prevSlug] of Object.entries(prevTable)) {
+      if (prevSlug === 'index' && incomingAddresses[locale]?.[entityId] !== 'index') {
+        return failureOf({
+          errorKind: 'precondition',
+          precondition: { reason: 'entry-address-protected', path: PROJECT_FILE_NAME },
+        });
+      }
+    }
+  }
+
+  const tolerantPages = await readPageDocumentsTolerant(root);
+  const pageById = new Map(tolerantPages.pages.map((doc) => [doc.value.id, doc.value] as const));
+
+  // 2. 逐语言校验重复（I-01）、格式（I-02）、首段保留字、根页禁 / 与父子前缀（I-07）。
+  for (const [locale, table] of Object.entries(incomingAddresses)) {
+    const seen = new Set<string>();
+    const prevTable = currentAddresses[locale] ?? {};
+    for (const [entityId, slug] of Object.entries(table)) {
+      const lowerSlug = slug.toLowerCase();
+      if (seen.has(lowerSlug)) {
+        return failureOf({
+          errorKind: 'precondition',
+          precondition: { reason: 'duplicate-address', path: PROJECT_FILE_NAME },
+        });
+      }
+      seen.add(lowerSlug);
+
+      const unchanged = prevTable[entityId] === slug;
+      if (!checkAddressFormat(slug)) {
+        return usageFailureOf(
+          'addresses',
+          'I-02 的地址格式（小写字母数字连字符分段、≤60 字素）',
+          slug,
+        );
+      }
+      const page = pageById.get(entityId);
+      const firstSegment = (slug.split('/')[0] ?? '').toLowerCase();
+      const isHomeIndex = slug === 'index' && page?.kind === 'home';
+      if (RESERVED_ADDRESSES_LOWER.has(firstSegment) && !isHomeIndex) {
+        if (!unchanged) {
+          return usageFailureOf('addresses', '非保留字（RESERVED_ADDRESSES，ADR-0010）', slug);
+        }
+      }
+      if ((page === undefined || page.parentId === null) && slug.includes('/')) {
+        // 保留已删除子页未变动的历史地址条目，拦截新增/修改出的根页或作品带 / 地址。
+        if (!(page === undefined && unchanged)) {
+          return usageFailureOf('addresses', '根页或作品地址不含 /（I-02）', slug);
+        }
+      }
+      if (page !== undefined && page.parentId !== null) {
+        const parentAddr = table[page.parentId];
+        if (parentAddr !== undefined && !slug.startsWith(`${parentAddr}/`)) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'invalid-state', path: PROJECT_FILE_NAME },
+          });
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function findBrokenSubtreeAddresses(
+  pages: readonly { readonly id: string; readonly parentId: string | null }[],
+  addresses: Readonly<Record<string, Readonly<Record<string, string>>>>,
+  rootId: string,
+  newParentId: string | null,
+): readonly string[] {
+  const parentOf = new Map<string, string | null>();
+  for (const page of pages) {
+    parentOf.set(page.id, page.id === rootId ? newParentId : page.parentId);
+  }
+  const childrenOf = new Map<string, string[]>();
+  for (const page of pages) {
+    const parent = parentOf.get(page.id) ?? null;
+    if (parent === null) {
+      continue;
+    }
+    const list = childrenOf.get(parent) ?? [];
+    list.push(page.id);
+    childrenOf.set(parent, list);
+  }
+  const broken: string[] = [];
+  const visit = (id: string): void => {
+    const parent = parentOf.get(id) ?? null;
+    if (parent === null) {
+      for (const table of Object.values(addresses)) {
+        const own = table[id];
+        if (own !== undefined && own.includes('/')) {
+          broken.push(id);
+          break;
+        }
+      }
+    } else {
+      for (const table of Object.values(addresses)) {
+        const parentAddress = table[parent];
+        const own = table[id];
+        if (
+          parentAddress !== undefined &&
+          own !== undefined &&
+          !own.startsWith(`${parentAddress}/`)
+        ) {
+          broken.push(id);
+          break;
+        }
+      }
+    }
+    for (const child of childrenOf.get(id) ?? []) {
+      visit(child);
+    }
+  };
+  visit(rootId);
+  return broken;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

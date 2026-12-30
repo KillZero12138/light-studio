@@ -67,15 +67,16 @@ import {
   collectionsFilePath,
   createProjectBlocksReader,
   pagesDirPath,
+  projectFilePath,
   readFrontMatter,
   readFrontMatterBody,
   readPageDocument,
+  readPageDocumentsTolerant,
   readProjectDocument,
   renameWithRetry,
   trashManifestPath,
   unlinkWithRetry,
   writeProjectV2,
-  readPageDocuments,
   worksDirPath,
   writeFrontMatter,
   writeTextAtomic,
@@ -589,13 +590,18 @@ export async function readPageContent(
   if (!result.ok || options?.skipFallbackDigests === true || options?.toolVersion === undefined) {
     return result;
   }
-  const fallbackDigests = await computePageFallbackDigests(root, rawId, {
-    toolVersion: options.toolVersion,
-    ...(options.productionStyleFamilyRoots === undefined ||
-    options.productionStyleFamilyRoots.length === 0
-      ? {}
-      : { productionStyleFamilyRoots: options.productionStyleFamilyRoots }),
-  });
+  let fallbackDigests: Readonly<Record<string, Readonly<Record<string, string>>>> | null;
+  try {
+    fallbackDigests = await computePageFallbackDigests(root, rawId, {
+      toolVersion: options.toolVersion,
+      ...(options.productionStyleFamilyRoots === undefined ||
+      options.productionStyleFamilyRoots.length === 0
+        ? {}
+        : { productionStyleFamilyRoots: options.productionStyleFamilyRoots }),
+    });
+  } catch {
+    return result;
+  }
   if (fallbackDigests === null) {
     return result;
   }
@@ -638,19 +644,43 @@ export async function readPageFallbackDigests(
       return schemaFailure(`content/pages/${rawId}.md`, parsedLayout.error);
     }
   }
-  const digests = await computePageFallbackDigests(root, rawId, {
-    toolVersion: options.toolVersion,
-    ...(options.productionStyleFamilyRoots === undefined ||
-    options.productionStyleFamilyRoots.length === 0
-      ? {}
-      : { productionStyleFamilyRoots: options.productionStyleFamilyRoots }),
-    ...(input.layout === undefined ? {} : { layoutOverride: input.layout }),
-    ...(input.locale === undefined ? {} : { locale: input.locale }),
-  });
+  let projectDoc: Awaited<ReturnType<typeof readProjectDocument>>;
+  try {
+    projectDoc = await readProjectDocument(root);
+  } catch (error) {
+    return ioFailure(error);
+  }
+  if (!projectDoc.ok || projectDoc.value.kind !== 'v2') {
+    return preconditionFailure('invalid-state', `content/pages/${rawId}.md`);
+  }
+  if (input.locale !== undefined && !projectDoc.value.value.site.locales.includes(input.locale)) {
+    return usageFailureOf(
+      'locale',
+      `site.locales 之一（${projectDoc.value.value.site.locales.join(' | ')}）`,
+      input.locale,
+    );
+  }
+  let digests: Readonly<Record<string, Readonly<Record<string, string>>>> | null;
+  try {
+    digests = await computePageFallbackDigests(root, rawId, {
+      toolVersion: options.toolVersion,
+      ...(options.productionStyleFamilyRoots === undefined ||
+      options.productionStyleFamilyRoots.length === 0
+        ? {}
+        : { productionStyleFamilyRoots: options.productionStyleFamilyRoots }),
+      ...(input.layout === undefined ? {} : { layoutOverride: input.layout }),
+      ...(input.locale === undefined ? {} : { locale: input.locale }),
+    });
+  } catch (error) {
+    return ioFailure(error);
+  }
+  if (digests === null) {
+    return preconditionFailure('invalid-state', `content/pages/${rawId}.md`);
+  }
   return {
     ok: true,
     value: {
-      digests: digests ?? {},
+      digests,
     },
   };
 }
@@ -1907,7 +1937,11 @@ async function createPageInsideLock(
     return usageFailureOf('title', 'trim 后 1–20 个字素（I-03）', `${titleLength} 个字素`);
   }
   // 地址格式与保留字复用 core-schema 的唯一权威（ADR-0010），不另写正则；
-  // 保留字整串比对与 CHK-01 同口径（大小写不敏感）。
+  // 根页禁止包含 /，保留字按首段比对（createPage 禁止 home，不豁免 index）。
+  const parentId = input.parentId ?? null;
+  if (parentId === null && input.address.includes('/')) {
+    return usageFailureOf('address', '根页地址不含 /（I-02）', input.address);
+  }
   if (!checkAddressFormat(input.address)) {
     return usageFailureOf(
       'address',
@@ -1916,7 +1950,8 @@ async function createPageInsideLock(
     );
   }
   const reservedLower = RESERVED_ADDRESSES.map((word) => word.toLowerCase());
-  if (reservedLower.includes(input.address.toLowerCase())) {
+  const firstSegment = (input.address.split('/')[0] ?? '').toLowerCase();
+  if (reservedLower.includes(firstSegment)) {
     return usageFailureOf('address', '非保留字（RESERVED_ADDRESSES，ADR-0010）', input.address);
   }
   const localeAddresses = project.addresses[sourceLocale] ?? {};
@@ -1926,10 +1961,14 @@ async function createPageInsideLock(
       precondition: { reason: 'duplicate-address', path: PROJECT_FILE_NAME },
     });
   }
-  const parentId = input.parentId ?? null;
   if (parentId !== null) {
     const parent = pages.find((page) => page.id === parentId);
-    if (parent === undefined) {
+    if (
+      parent === undefined ||
+      parent.withdrawn ||
+      parent.kind === 'home' ||
+      parent.kind === 'detail-preset'
+    ) {
       return failureOf({
         errorKind: 'precondition',
         precondition: { reason: 'invalid-parent', path: `${PAGES_REL_PREFIX}/${parentId}.md` },
@@ -2016,13 +2055,18 @@ async function createPageInsideLock(
     return schemaFailure(PROJECT_FILE_NAME, parsedProject.error);
   }
 
+  const newPagePath = join(pagesDirPath(root), `${id}.md`);
+  const affectedPaths = [
+    ...toBump.map((page) => join(pagesDirPath(root), `${page.id}.md`)),
+    newPagePath,
+    projectFilePath(root),
+  ];
   try {
-    await bumpPageOrders(root, toBump);
-    await writeTextAtomic(
-      join(pagesDirPath(root), `${id}.md`),
-      writeFrontMatter(parsedPage.data, ''),
-    );
-    await writeProjectDocument(root, parsedProject.data);
+    await withPageFileRollback(affectedPaths, async () => {
+      await bumpPageOrders(root, toBump);
+      await writeTextAtomic(newPagePath, writeFrontMatter(parsedPage.data, ''));
+      await writeProjectDocument(root, parsedProject.data);
+    });
   } catch (error) {
     return ioFailure(error);
   }
@@ -2170,13 +2214,18 @@ async function duplicatePageInsideLock(
   const toBump = pages
     .filter((page) => page.parentId === source.parentId && page.order > source.order)
     .map((page) => ({ id: page.id, order: page.order }));
+  const newPagePath = join(pagesDirPath(root), `${id}.md`);
+  const affectedPaths = [
+    ...toBump.map((page) => join(pagesDirPath(root), `${page.id}.md`)),
+    newPagePath,
+    projectFilePath(root),
+  ];
   try {
-    await bumpPageOrders(root, toBump);
-    await writeTextAtomic(
-      join(pagesDirPath(root), `${id}.md`),
-      writeFrontMatter(parsedPage.data, body),
-    );
-    await writeProjectDocument(root, parsedProject.data);
+    await withPageFileRollback(affectedPaths, async () => {
+      await bumpPageOrders(root, toBump);
+      await writeTextAtomic(newPagePath, writeFrontMatter(parsedPage.data, body));
+      await writeProjectDocument(root, parsedProject.data);
+    });
   } catch (error) {
     return ioFailure(error);
   }
@@ -2224,12 +2273,8 @@ async function duplicateV2PageInsideLock(
     addresses[locale] = { ...table, [id]: candidate };
   }
 
-  let pageDocuments;
-  try {
-    pageDocuments = await readPageDocuments(root);
-  } catch (error) {
-    return ioFailure(error);
-  }
+  const tolerantPages = await readPageDocumentsTolerant(root);
+  const pageDocuments = tolerantPages.pages;
   const instanceIds = new Map(
     source.layout.blocks.map((block) => [block.instanceId, deps.newId()] as const),
   );
@@ -2261,10 +2306,25 @@ async function duplicateV2PageInsideLock(
               ];
             }),
           );
+    const blockLink =
+      block.source !== 'system' &&
+      block.blockLink !== undefined &&
+      block.blockLink.type === 'block-anchor' &&
+      block.blockLink.pageId === source.id
+        ? (() => {
+            const mappedInstanceId = instanceIds.get(block.blockLink.instanceId);
+            return mappedInstanceId === undefined
+              ? block.blockLink
+              : { ...block.blockLink, pageId: id, instanceId: mappedInstanceId };
+          })()
+        : block.source !== 'system'
+          ? block.blockLink
+          : undefined;
     return {
       ...block,
       instanceId: instanceIds.get(block.instanceId) ?? block.instanceId,
       ...(bindings === undefined ? {} : { bindings }),
+      ...(blockLink === undefined ? {} : { blockLink }),
     };
   });
   const parsedPage = PageV2Schema.safeParse({
@@ -2287,13 +2347,18 @@ async function duplicateV2PageInsideLock(
     .map((document) => document.value)
     .filter((page) => page.parentId === source.parentId && page.order > source.order)
     .map((page) => ({ id: page.id, order: page.order }));
+  const newPagePath = join(pagesDirPath(root), `${id}.md`);
+  const affectedPaths = [
+    ...toBump.map((page) => join(pagesDirPath(root), `${page.id}.md`)),
+    newPagePath,
+    projectFilePath(root),
+  ];
   try {
-    await bumpPageOrders(root, toBump);
-    await writeTextAtomic(
-      join(pagesDirPath(root), `${id}.md`),
-      writeFrontMatter(parsedPage.data, body),
-    );
-    await writeProjectDocument(root, parsedProject.data);
+    await withPageFileRollback(affectedPaths, async () => {
+      await bumpPageOrders(root, toBump);
+      await writeTextAtomic(newPagePath, writeFrontMatter(parsedPage.data, body));
+      await writeProjectDocument(root, parsedProject.data);
+    });
   } catch (error) {
     return ioFailure(error);
   }
@@ -2448,9 +2513,24 @@ async function updatePageStructureInsideLock(
   }
 
   const nextParentId = input.parentId !== undefined ? input.parentId : page.parentId;
+  if (
+    nextParentId !== null &&
+    (page.kind === 'home' || page.kind === 'detail-preset') &&
+    input.parentId !== undefined
+  ) {
+    return failureOf({
+      errorKind: 'precondition',
+      precondition: { reason: 'invalid-parent', path: sourceRelative },
+    });
+  }
   if (input.parentId !== undefined && input.parentId !== null) {
     const parent = pages.find((entry) => entry.id === input.parentId);
-    if (parent === undefined) {
+    if (
+      parent === undefined ||
+      parent.withdrawn ||
+      parent.kind === 'home' ||
+      parent.kind === 'detail-preset'
+    ) {
       return failureOf({
         errorKind: 'precondition',
         precondition: {
@@ -2524,12 +2604,6 @@ async function updatePageStructureInsideLock(
           .filter((shift) => shift.order !== shift.original)
           .map(({ id, order }) => ({ id, order }));
 
-  try {
-    await writePageOrders(root, shifts);
-  } catch (error) {
-    return ioFailure(error);
-  }
-
   const file = join(pagesDirPath(root), `${rawId}.md`);
   let text: string;
   try {
@@ -2541,18 +2615,29 @@ async function updatePageStructureInsideLock(
   if (typeof front !== 'object' || front === null || Array.isArray(front)) {
     return ioFailure(new Error(`frontmatter 不是映射：${sourceRelative}`));
   }
+
+  const affectedPaths = [
+    ...shifts.map((shift) => join(pagesDirPath(root), `${shift.id}.md`)),
+    file,
+  ];
   try {
-    await writeTextAtomic(
-      file,
-      writeFrontMatter(
-        { ...front, parentId: nextParentId, order: nextOrder },
-        readFrontMatterBody(text),
-      ),
-    );
+    await withPageFileRollback(affectedPaths, async () => {
+      await writePageOrders(root, shifts);
+      await writeTextAtomic(
+        file,
+        writeFrontMatter(
+          { ...front, parentId: nextParentId, order: nextOrder },
+          readFrontMatterBody(text),
+        ),
+      );
+    });
   } catch (error) {
     return ioFailure(error);
   }
-  deps.onFilesWritten([sourceRelative]);
+  deps.onFilesWritten([
+    ...shifts.map((shift) => `${PAGES_REL_PREFIX}/${shift.id}.md`),
+    sourceRelative,
+  ]);
   return { ok: true, value: { id: rawId } };
 }
 
@@ -2585,7 +2670,15 @@ function brokenSubtreeAddresses(
   const broken: string[] = [];
   const visit = (id: string): void => {
     const parent = parentOf.get(id) ?? null;
-    if (parent !== null) {
+    if (parent === null) {
+      for (const table of Object.values(addresses)) {
+        const own = table[id];
+        if (own !== undefined && own.includes('/')) {
+          broken.push(id);
+          break;
+        }
+      }
+    } else {
       for (const table of Object.values(addresses)) {
         const parentAddress = table[parent];
         const own = table[id];
@@ -2705,6 +2798,9 @@ async function updatePageAddressInsideLock(
       input.locale,
     );
   }
+  if (page.parentId === null && input.address.includes('/')) {
+    return usageFailureOf('address', '根页地址不含 /（I-02）', input.address);
+  }
   if (!checkAddressFormat(input.address)) {
     return usageFailureOf(
       'address',
@@ -2713,7 +2809,9 @@ async function updatePageAddressInsideLock(
     );
   }
   const reservedLower = RESERVED_ADDRESSES.map((word) => word.toLowerCase());
-  if (reservedLower.includes(input.address.toLowerCase())) {
+  const firstSegment = (input.address.split('/')[0] ?? '').toLowerCase();
+  const isHomeIndex = page.kind === 'home' && input.address === 'index';
+  if (reservedLower.includes(firstSegment) && !isHomeIndex) {
     return usageFailureOf('address', '非保留字（RESERVED_ADDRESSES，ADR-0010）', input.address);
   }
   const table = project.addresses[input.locale] ?? {};
@@ -2812,6 +2910,7 @@ export async function deletePage(
   root: string | null,
   rawId: string,
   deps: ImportDeps,
+  hooks?: DeleteContentHooks,
 ): Promise<ContentResult<PageDeletedPayload> | BlockedDeleteFailure> {
   if (root === null) {
     return preconditionFailure('not-a-project');
@@ -2824,7 +2923,7 @@ export async function deletePage(
       root,
       { appVersion: deps.appVersion },
       await pageWriteOptions(root),
-      () => deletePageInsideLock(root, rawId, deps),
+      () => deletePageInsideLock(root, rawId, deps, hooks),
     );
     if (!outcome.ok) {
       return failureOf(outcome.failure);
@@ -2837,6 +2936,7 @@ async function deletePageInsideLock(
   root: string,
   rawId: string,
   deps: ImportDeps,
+  hooks?: DeleteContentHooks,
 ): Promise<ContentResult<PageDeletedPayload> | BlockedDeleteFailure> {
   // 版本门（W16 S7 P3 G01，ADR-0078 / D-227）：v1 项目下删除一律拒写，先于
   // 首页/子页守卫与 movePageToTrash（回收区记录与 onFilesWritten 都不发生）。
@@ -2894,6 +2994,18 @@ async function deletePageInsideLock(
     };
   }
 
+  let snapshots: DeleteSnapshot[] = [];
+  if (existsSync(join(root, '.git'))) {
+    try {
+      snapshots = await Promise.all([
+        readDeleteSnapshot(join(root, GITIGNORE_FILE_NAME)),
+        readDeleteSnapshot(projectFilePath(root)),
+        readDeleteSnapshot(trashManifestPath(root)),
+      ]);
+    } catch (error) {
+      return ioFailure(error);
+    }
+  }
   let outcome: TrashOutcome;
   try {
     outcome = await movePageToTrash(root, { id: rawId, deletedAt: deps.now().toISOString() });
@@ -2907,6 +3019,30 @@ async function deletePageInsideLock(
     return trashFailureToEnvelope(outcome);
   }
   deps.onFilesWritten(suppressPathsOf(outcome.record));
+  try {
+    const commitId = await commitContentDeleteHistory(
+      root,
+      outcome.record.changedPaths,
+      'page trash',
+      outcome.record.title.trim() === '' ? rawId : outcome.record.title.trim(),
+    );
+    hooks?.onCommitted?.(commitId);
+  } catch (error) {
+    if (!(error instanceof GitIsolatedCommitError && error.headUpdated)) {
+      const rollbackErrors = await rollbackDeleteSnapshots(
+        root,
+        outcome.record.trashPath,
+        outcome.record.originalPath,
+        snapshots,
+      );
+      if (rollbackErrors.length > 0) {
+        return ioFailure(
+          new Error(`${describe(error)} (rollback errors: ${rollbackErrors.join('; ')})`),
+        );
+      }
+    }
+    return ioFailure(error);
+  }
   return { ok: true, value: pageTrashedValue(outcome.record) };
 }
 
@@ -3366,6 +3502,41 @@ async function contentWriteVersionGate(
   return null;
 }
 
+async function withPageFileRollback<T>(
+  pathsToSnapshot: readonly string[],
+  run: () => Promise<T>,
+): Promise<T> {
+  const uniquePaths = Array.from(new Set(pathsToSnapshot));
+  const snapshots = await Promise.all(uniquePaths.map((p) => readDeleteSnapshot(p)));
+  try {
+    return await run();
+  } catch (error) {
+    const recoveryErrors: string[] = [];
+    for (const snap of [...snapshots].reverse()) {
+      try {
+        if (snap.existed && snap.content !== null) {
+          await mkdir(dirname(snap.absPath), { recursive: true });
+          await writeTextAtomic(snap.absPath, snap.content);
+        } else if (!snap.existed) {
+          await unlinkWithRetry(snap.absPath).catch((unlinkErr: unknown) => {
+            if ((unlinkErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+              throw unlinkErr;
+            }
+          });
+        }
+      } catch (restoreError) {
+        recoveryErrors.push(`${snap.absPath}: ${describe(restoreError)}`);
+      }
+    }
+    if (recoveryErrors.length > 0) {
+      throw new Error(`${describe(error)} (rollback errors: ${recoveryErrors.join('; ')})`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
 async function loadPageLayers(
   root: string,
 ): Promise<
@@ -3376,18 +3547,11 @@ async function loadPageLayers(
   if (!document.ok)
     return { ok: false, failure: { errorKind: 'diagnostics', diagnostics: document.diagnostics } };
   if (document.value.kind === 'v1') return loadLayersTolerant(root);
-  try {
-    const pages = await readPageDocuments(root);
-    return {
-      ok: true,
-      layers: { project: document.value.value, pages: pages.map((entry) => entry.value) },
-    };
-  } catch {
-    return {
-      ok: false,
-      failure: { errorKind: 'precondition', precondition: { reason: 'invalid-state' } },
-    };
-  }
+  const tolerant = await readPageDocumentsTolerant(root);
+  return {
+    ok: true,
+    layers: { project: document.value.value, pages: tolerant.pages.map((entry) => entry.value) },
+  };
 }
 
 export interface BatchUpdateAssetsInput {

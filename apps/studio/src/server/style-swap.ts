@@ -37,7 +37,10 @@ import { resolveLocale, type Locale } from '@psb/i18n';
 import {
   SITE_TEMPLATE_RECIPES,
   assembleSiteTemplate,
+  createNodeResourceSource,
+  loadBlock,
   loadContentTolerant,
+  loadStyleFamily,
   validateBlockPageDraft,
   validateParamsValue,
   withWriteLock,
@@ -140,6 +143,7 @@ interface StoredStyleSwapSnapshot {
   readonly starterTemplateId: string | null;
   readonly projectJson: string;
   readonly collectionsJson: string | null;
+  readonly collectionsExisted?: boolean;
   readonly pages: Readonly<Record<string, string>>;
 }
 
@@ -321,6 +325,7 @@ async function buildSnapshot(
     ...meta,
     projectJson,
     collectionsJson,
+    collectionsExisted: collectionsJson !== null,
     pages: pagesMap,
   };
   const snapPath = snapshotFilePath(root);
@@ -353,8 +358,11 @@ function majorCategoryOf(category: string | undefined): string {
 }
 
 function isCompatibleBinding(contract: BlockInputContract, binding: Binding): boolean {
-  if (contract.type === 'collection' || contract.type === 'works') {
-    return binding.type === 'collection' || binding.type === 'works';
+  if (contract.type === 'collection') {
+    return binding.type === 'collection';
+  }
+  if (contract.type === 'works') {
+    return binding.type === 'works';
   }
   if (contract.type === 'context') {
     if (binding.type !== 'current-work') {
@@ -367,7 +375,7 @@ function isCompatibleBinding(contract: BlockInputContract, binding: Binding): bo
   }
   if (contract.type === 'text') {
     if (binding.type === 'text') {
-      return true;
+      return binding.format !== 'rich' || contract.richText === true;
     }
     if (binding.type === 'entity-field') {
       return contract.fields === undefined || contract.fields.includes(binding.field);
@@ -417,9 +425,84 @@ function semanticAffinity(sourceName: string, targetName: string): number {
 
 interface CandidateMapping {
   readonly block: StudioCatalogBlock;
+  readonly variantId: string;
   readonly bindings: Record<string, Binding>;
   readonly params: Params;
   readonly score: number;
+}
+
+type VariantContentRequirement = NonNullable<
+  StudioCatalogBlock['manifest']['variants'][number]['contentRequirements']
+>[string];
+
+function meetsContentRequirements(
+  binding: Binding,
+  contract: BlockInputContract,
+  req: VariantContentRequirement | undefined,
+): boolean {
+  if (req === undefined) {
+    return true;
+  }
+  let count: number | null = null;
+  if (binding.type === 'works') {
+    count = binding.workIds.length;
+  } else if (binding.type === 'assets') {
+    count = binding.assetIds.length;
+  } else if (binding.type === 'links') {
+    count = binding.entries.length;
+  }
+  if (count === null) {
+    return true;
+  }
+  if (
+    req.requiresPairedCompare === true &&
+    (binding.type === 'works' || binding.type === 'assets')
+  ) {
+    if ((contract.required || count > 0) && count !== 2) {
+      return false;
+    }
+  }
+  if (req.minItems !== undefined && (contract.required || count > 0) && count < req.minItems) {
+    return false;
+  }
+  if (req.maxItems !== undefined && count > req.maxItems) {
+    return false;
+  }
+  return true;
+}
+
+const INTERACTIVE_HTML_PATTERN =
+  /<\s*(?:a|button|input|select|textarea|summary)\b|\brole\s*=\s*(?:"\s*button\s*"|'\s*button\s*'|button\b)/iu;
+
+async function blockVariantHasInteractiveNode(
+  familyRoots: readonly string[],
+  familyId: string,
+  blockId: string,
+  version: string,
+  variantId: string,
+  cache: Map<string, boolean>,
+): Promise<boolean> {
+  const key = `${familyId}@${blockId}@${version}@${variantId}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let hasInteractive = false;
+  for (const familyRoot of familyRoots) {
+    const source = createNodeResourceSource(familyRoot);
+    const family = await loadStyleFamily(source);
+    if (!family.ok || family.value.id !== familyId) {
+      continue;
+    }
+    const loaded = await loadBlock(source, { blockId, version, variantId });
+    if (loaded.ok) {
+      const stripped = loaded.value.html.replace(/<!--[\s\S]*?-->/gu, '');
+      hasInteractive = INTERACTIVE_HTML_PATTERN.test(stripped);
+      break;
+    }
+  }
+  cache.set(key, hasInteractive);
+  return hasInteractive;
 }
 
 function sanitizeParamsForVariant(
@@ -442,19 +525,17 @@ function sanitizeParamsForVariant(
   return validateParamsValue(paramsSchema, kept) ? (kept as Params) : {};
 }
 
-function evaluateRemapCandidate(
+function evaluateRemapCandidateForVariant(
   candidate: StudioCatalogBlock,
+  targetVariant: StudioCatalogBlock['manifest']['variants'][number],
+  variantIndex: number,
   sourceBlock: DesignBlockInstance,
   sourceCategory: string | undefined,
   sourceLocale: string,
 ): CandidateMapping | null {
-  const targetVariant = candidate.manifest.variants[0];
-  if (targetVariant === undefined) {
-    return null;
-  }
-
   const targetInputs = candidate.manifest.inputs;
   const targetByName = new Map(targetInputs.map((input) => [input.name, input] as const));
+  const requirements = targetVariant.contentRequirements ?? {};
   const usedTargetNames = new Set<string>();
   const mappedBindings: Record<string, Binding> = {};
   let exactNameMatches = 0;
@@ -465,7 +546,11 @@ function evaluateRemapCandidate(
   // 1. 优先精确同名匹配
   for (const [sourceName, binding] of Object.entries(sourceBlock.bindings)) {
     const exactTarget = targetByName.get(sourceName);
-    if (exactTarget !== undefined && isCompatibleBinding(exactTarget, binding)) {
+    if (
+      exactTarget !== undefined &&
+      isCompatibleBinding(exactTarget, binding) &&
+      meetsContentRequirements(binding, exactTarget, requirements[sourceName])
+    ) {
       mappedBindings[sourceName] = binding;
       usedTargetNames.add(sourceName);
       exactNameMatches += 1;
@@ -479,7 +564,12 @@ function evaluateRemapCandidate(
   for (const [sourceName, binding] of unplacedSource) {
     const meaningful = isMeaningfulBinding(binding);
     const compatibleTargets = targetInputs
-      .filter((input) => !usedTargetNames.has(input.name) && isCompatibleBinding(input, binding))
+      .filter(
+        (input) =>
+          !usedTargetNames.has(input.name) &&
+          isCompatibleBinding(input, binding) &&
+          meetsContentRequirements(binding, input, requirements[input.name]),
+      )
       .sort((a, b) => {
         const diff = semanticAffinity(sourceName, b.name) - semanticAffinity(sourceName, a.name);
         if (diff !== 0) return diff;
@@ -493,27 +583,32 @@ function evaluateRemapCandidate(
       usedTargetNames.add(chosen.name);
       totalMatched += 1;
     } else if (meaningful) {
-      // 用户已绑定的非空内容在目标板块找不到兼容槽位 → 不选用该候选
+      // 用户已绑定的非空内容在目标板块找不到兼容槽位 → 不选用该候选变体
       return null;
     }
   }
 
-  // 3. 补全目标板块剩余 required 输入（仅允许空 text / links，不允许无中生有造 works/assets/collection/context）
+  // 3. 补全目标板块剩余 required 输入（仅允许满足内容约束的空 text / links）
   let syntheticRequired = 0;
   for (const targetInput of targetInputs) {
     if (!targetInput.required || usedTargetNames.has(targetInput.name)) {
       continue;
     }
     if (targetInput.type === 'text') {
-      mappedBindings[targetInput.name] = {
+      const emptyText: Binding = {
         type: 'text',
         value: { [sourceLocale]: '' },
         ...(targetInput.richText === true ? { format: 'rich' as const } : {}),
       };
+      mappedBindings[targetInput.name] = emptyText;
       usedTargetNames.add(targetInput.name);
       syntheticRequired += 1;
     } else if (targetInput.type === 'links') {
-      mappedBindings[targetInput.name] = { type: 'links', entries: [] };
+      const emptyLinks: Binding = { type: 'links', entries: [] };
+      if (!meetsContentRequirements(emptyLinks, targetInput, requirements[targetInput.name])) {
+        return null;
+      }
+      mappedBindings[targetInput.name] = emptyLinks;
       usedTargetNames.add(targetInput.name);
       syntheticRequired += 1;
     } else {
@@ -530,14 +625,44 @@ function evaluateRemapCandidate(
         ? 2000
         : 1000;
 
-  const score = categoryTier + exactNameMatches * 50 + totalMatched * 10 - syntheticRequired * 2;
+  const variantBonus = targetVariant.id === sourceBlock.variantId ? 5 : variantIndex === 0 ? 1 : 0;
+  const score =
+    categoryTier + exactNameMatches * 50 + totalMatched * 10 - syntheticRequired * 2 + variantBonus;
 
   return {
     block: candidate,
+    variantId: targetVariant.id,
     bindings: mappedBindings,
     params: sanitizeParamsForVariant(sourceBlock.params, targetVariant.paramsSchema),
     score,
   };
+}
+
+function evaluateRemapCandidate(
+  candidate: StudioCatalogBlock,
+  sourceBlock: DesignBlockInstance,
+  sourceCategory: string | undefined,
+  sourceLocale: string,
+): CandidateMapping | null {
+  let best: CandidateMapping | null = null;
+  for (let i = 0; i < candidate.manifest.variants.length; i += 1) {
+    const targetVariant = candidate.manifest.variants[i]!;
+    const evaluated = evaluateRemapCandidateForVariant(
+      candidate,
+      targetVariant,
+      i,
+      sourceBlock,
+      sourceCategory,
+      sourceLocale,
+    );
+    if (evaluated === null) {
+      continue;
+    }
+    if (best === null || evaluated.score > best.score) {
+      best = evaluated;
+    }
+  }
+  return best;
 }
 
 function findBestRemapCandidate(
@@ -696,7 +821,12 @@ export async function executeStyleSwap(
         if (!pagesRes.ok) {
           return pagesRes;
         }
-        const collectionsRaw = await readOptionalText(collectionsFilePath(root)).catch(() => null);
+        let collectionsRaw: string | null;
+        try {
+          collectionsRaw = await readOptionalText(collectionsFilePath(root));
+        } catch (error) {
+          return ioFailure(error);
+        }
         const mergedTheme: SiteTheme = {
           ...(currentProject.site.theme ?? {}),
           ...cleaned.patch,
@@ -787,7 +917,12 @@ export async function executeStyleSwap(
         if (!pagesRes.ok) {
           return pagesRes;
         }
-        const collectionsRaw = await readOptionalText(collectionsFilePath(root)).catch(() => null);
+        let collectionsRaw: string | null;
+        try {
+          collectionsRaw = await readOptionalText(collectionsFilePath(root));
+        } catch (error) {
+          return ioFailure(error);
+        }
 
         const nextTheme =
           themePatch === undefined
@@ -818,12 +953,15 @@ export async function executeStyleSwap(
         const keptBlocks: KeptBlockRecord[] = [];
         const updatedPageIds: string[] = [];
         const pageChanges: DiskChange[] = [];
+        const interactiveCache = new Map<string, boolean>();
 
         for (const parsedPage of pagesRes.value) {
           let pageModified = false;
-          const nextBlocks = parsedPage.page.layout.blocks.map((block) => {
+          const nextBlocks = [];
+          for (const block of parsedPage.page.layout.blocks) {
             if (block.source !== 'design') {
-              return block;
+              nextBlocks.push(block);
+              continue;
             }
             const effectiveSourceRef = block.family ?? currentProject.site.styleFamily;
             if (
@@ -839,9 +977,11 @@ export async function executeStyleSwap(
               // 该块已在目标风格族中
               if (block.family?.digest !== targetFamilyRef.digest) {
                 pageModified = true;
-                return { ...block, family: targetFamilyRef };
+                nextBlocks.push({ ...block, family: targetFamilyRef });
+              } else {
+                nextBlocks.push(block);
               }
-              return block;
+              continue;
             }
 
             const sourceManifest =
@@ -862,20 +1002,36 @@ export async function executeStyleSwap(
             if (match !== null) {
               remappedCount += 1;
               pageModified = true;
+              const wantsLink = block.clickAction === 'link' || block.blockLink !== undefined;
+              const targetHasInteractive = wantsLink
+                ? await blockVariantHasInteractiveNode(
+                    deps.productionStyleFamilyRoots,
+                    targetFamily.id,
+                    match.block.blockId,
+                    match.block.version,
+                    match.variantId,
+                    interactiveCache,
+                  )
+                : false;
               const remapped: DesignBlockInstance = {
                 source: 'design',
                 instanceId: block.instanceId,
                 family: targetFamilyRef,
                 blockId: match.block.blockId,
                 blockVersion: match.block.version,
-                variantId: match.block.manifest.variants[0]!.id,
+                variantId: match.variantId,
                 params: match.params,
                 bindings: match.bindings,
                 ...(block.surface === undefined ? {} : { surface: block.surface }),
-                ...(block.clickAction === undefined ? {} : { clickAction: block.clickAction }),
-                ...(block.blockLink === undefined ? {} : { blockLink: block.blockLink }),
+                ...(targetHasInteractive || block.clickAction === undefined
+                  ? {}
+                  : { clickAction: block.clickAction }),
+                ...(targetHasInteractive || block.blockLink === undefined
+                  ? {}
+                  : { blockLink: block.blockLink }),
               };
-              return remapped;
+              nextBlocks.push(remapped);
+              continue;
             }
 
             // 目标风格族找不到兼容替代块：保留原块并显式固定 family 引用，绝不静默丢弃用户内容
@@ -888,10 +1044,11 @@ export async function executeStyleSwap(
             });
             if (effectiveSourceRef !== null && block.family === undefined) {
               pageModified = true;
-              return { ...block, family: effectiveSourceRef };
+              nextBlocks.push({ ...block, family: effectiveSourceRef });
+            } else {
+              nextBlocks.push(block);
             }
-            return block;
-          });
+          }
 
           if (pageModified) {
             const candidatePage = {
@@ -988,7 +1145,22 @@ export async function executeStyleSwap(
       if (!pagesRes.ok) {
         return pagesRes;
       }
-      const collectionsRaw = await readOptionalText(collectionsFilePath(root)).catch(() => null);
+      let collectionsRaw: string | null;
+      try {
+        collectionsRaw = await readOptionalText(collectionsFilePath(root));
+      } catch (error) {
+        return ioFailure(error);
+      }
+      const catalog = await readProductionCatalog(deps.productionStyleFamilyRoots);
+      if (!catalog.ok) {
+        return catalog;
+      }
+      const starterBlockLookup = new Map<string, StudioCatalogBlock['manifest']>();
+      for (const fam of catalog.value.families) {
+        for (const block of fam.blocks) {
+          starterBlockLookup.set(`${fam.id}@${block.blockId}@${block.version}`, block.manifest);
+        }
+      }
       const content = await loadContentTolerant(root, {
         skipPages: true,
         includeAssetBytes: false,
@@ -1081,30 +1253,66 @@ export async function executeStyleSwap(
               );
       }
 
-      const workIdsToSeed = activeWorks.slice(0, 8).map((work) => work.id);
+      const noUsableExistingCollections =
+        existingCollections.length > 0 && activeCollections.length === 0;
       const createdPages: PageV2[] = skeleton.pages.map((starterPage) => {
-        const updatedBlocks = starterPage.layout.blocks.map((block) => {
+        const updatedBlocks = [];
+        for (const block of starterPage.layout.blocks) {
           if (block.source !== 'design') {
-            return block;
+            updatedBlocks.push(block);
+            continue;
           }
+          const familyId = block.family?.id ?? skeleton.project.site.styleFamily?.id ?? '';
+          const manifest = starterBlockLookup.get(
+            `${familyId}@${block.blockId}@${block.blockVersion}`,
+          );
+          const variant = manifest?.variants.find((entry) => entry.id === block.variantId);
+          const requirements = variant?.contentRequirements ?? {};
           const nextBindings: Record<string, Binding> = {};
+          let dropBlock = false;
           for (const [inputName, binding] of Object.entries(block.bindings)) {
+            const inputContract = manifest?.inputs.find((entry) => entry.name === inputName);
             if (binding.type === 'collection') {
               const remappedId = collectionRemap.get(binding.collectionId);
-              nextBindings[inputName] =
-                remappedId !== undefined ? { ...binding, collectionId: remappedId } : binding;
+              if (remappedId !== undefined) {
+                nextBindings[inputName] = { ...binding, collectionId: remappedId };
+              } else if (noUsableExistingCollections) {
+                // 全部现有合集均为已撤下且不得覆盖 collections.json：剥离悬空骨架合集 ID
+                if (inputContract?.required === true) {
+                  dropBlock = true;
+                  break;
+                }
+              } else {
+                nextBindings[inputName] = binding;
+              }
             } else if (
               binding.type === 'works' &&
               binding.workIds.length === 0 &&
-              workIdsToSeed.length > 0
+              activeWorks.length > 0
             ) {
-              nextBindings[inputName] = { ...binding, workIds: workIdsToSeed };
+              const req = requirements[inputName];
+              let seededIds: string[];
+              if (req?.requiresPairedCompare === true) {
+                const pairMax = req.maxItems ?? 2;
+                seededIds =
+                  activeWorks.length >= 2 && pairMax >= 2
+                    ? activeWorks.slice(0, 2).map((work) => work.id)
+                    : [];
+              } else {
+                const maxCount = req?.maxItems !== undefined ? Math.min(8, req.maxItems) : 8;
+                const sliced = activeWorks.slice(0, Math.max(0, maxCount)).map((work) => work.id);
+                seededIds =
+                  req?.minItems !== undefined && sliced.length < req.minItems ? [] : sliced;
+              }
+              nextBindings[inputName] = { ...binding, workIds: seededIds };
             } else {
               nextBindings[inputName] = binding;
             }
           }
-          return { ...block, bindings: nextBindings };
-        });
+          if (!dropBlock) {
+            updatedBlocks.push({ ...block, bindings: nextBindings });
+          }
+        }
         return PageV2Schema.parse({
           ...starterPage,
           layout: {
@@ -1113,6 +1321,37 @@ export async function executeStyleSwap(
           },
         });
       });
+
+      const targetStarterFamilyRef = skeleton.project.site.styleFamily;
+      // loadBlockSource 仅对磁盘已存在页面应用 pageOverride：若有旧页则借用其 ID 做零写盘预校验，
+      // 并将未显式钉住 family 的设计板块指向新起手风格族，避免误用旧 project.json 的 styleFamily。
+      const hostPageIdForValidation = existingPages[0]?.page.id;
+      if (hostPageIdForValidation !== undefined) {
+        for (const createdPage of createdPages) {
+          const validationPage: PageV2 = {
+            ...createdPage,
+            id: hostPageIdForValidation,
+            layout: {
+              ...createdPage.layout,
+              blocks: createdPage.layout.blocks.map((block) =>
+                block.source === 'design' &&
+                block.family === undefined &&
+                targetStarterFamilyRef !== null
+                  ? { ...block, family: targetStarterFamilyRef }
+                  : block,
+              ),
+            },
+          };
+          const draftValidation = await validateBlockPageDraft(root, validationPage, {
+            toolVersion: deps.appVersion,
+            productionStyleFamilyRoots: deps.productionStyleFamilyRoots,
+            runtimeVendorRoots: deps.runtimeVendorRoots,
+          });
+          if (!draftValidation.ok) {
+            return failureOf(draftValidation.failure);
+          }
+        }
+      }
 
       // 2. 安全归档旧页面（withdrawn: true, inNavigation: false, home/detail-preset -> custom），并消解全部语言地址碰撞
       const existingPageIdSet = new Set(existingPages.map((item) => item.page.id));
@@ -1306,7 +1545,7 @@ function parseSnapshotJson(raw: string): StoredStyleSwapSnapshot | null {
     }
     for (const [key, val] of Object.entries(parsed.pages)) {
       if (
-        !key.endsWith('.md') ||
+        !key.toLowerCase().endsWith('.md') ||
         key.includes('/') ||
         key.includes('\\') ||
         typeof val !== 'string'
@@ -1324,6 +1563,9 @@ function parseSnapshotJson(raw: string): StoredStyleSwapSnapshot | null {
         typeof parsed.starterTemplateId === 'string' ? parsed.starterTemplateId : null,
       projectJson: parsed.projectJson,
       collectionsJson: parsed.collectionsJson,
+      ...(typeof parsed.collectionsExisted === 'boolean'
+        ? { collectionsExisted: parsed.collectionsExisted }
+        : {}),
       pages: parsed.pages,
     };
   } catch {
@@ -1439,13 +1681,18 @@ export async function restoreStyleSwapSnapshot(
         writtenRelPaths.push(toPosix(relative(root, fullPath)));
       }
 
-      // 3. 恢复或清理 collections.json
+      // 3. 恢复或清理 collections.json（仅当快照显式记录原文件不存在时才允许删除）
       const colPath = collectionsFilePath(root);
-      const currentCols = await readOptionalText(colPath);
+      let currentCols: string | null;
+      try {
+        currentCols = await readOptionalText(colPath);
+      } catch (error) {
+        return ioFailure(error);
+      }
       if (snapshot.collectionsJson !== null) {
         changes.push({ path: colPath, before: currentCols, next: snapshot.collectionsJson });
         writtenRelPaths.push('content/collections.json');
-      } else if (currentCols !== null) {
+      } else if (snapshot.collectionsExisted === false && currentCols !== null) {
         changes.push({ path: colPath, before: currentCols, next: null });
         writtenRelPaths.push('content/collections.json');
       }

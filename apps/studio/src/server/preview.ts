@@ -75,6 +75,7 @@ export async function servePreviewFile(
   res: ServerResponse,
   target: string,
   previewBase?: string,
+  options?: { readonly previewRoot?: string; readonly locale?: string },
 ): Promise<boolean> {
   let file = target;
   try {
@@ -82,7 +83,22 @@ export async function servePreviewFile(
     if (info.isDirectory()) {
       file = join(file, 'index.html');
     }
-    if (previewBase !== undefined) {
+    if (options?.previewRoot !== undefined) {
+      const [rootReal, fileReal] = await Promise.all([
+        realpath(options.previewRoot),
+        realpath(file),
+      ]);
+      if (fileReal !== rootReal && !fileReal.startsWith(rootReal + sep)) {
+        return false;
+      }
+      if (options.locale !== undefined) {
+        const expectedLocaleDir = join(rootReal, options.locale);
+        if (fileReal !== expectedLocaleDir && !fileReal.startsWith(expectedLocaleDir + sep)) {
+          return false;
+        }
+      }
+      file = fileReal;
+    } else if (previewBase !== undefined) {
       const [baseReal, fileReal] = await Promise.all([realpath(previewBase), realpath(file)]);
       if (fileReal !== baseReal && !fileReal.startsWith(baseReal + sep)) {
         return false;
@@ -99,7 +115,9 @@ export async function servePreviewFile(
     };
     if (type.startsWith('text/html')) {
       headers['content-security-policy'] =
-        "frame-ancestors 'self'; object-src 'none'; connect-src 'none'";
+        "script-src 'self'; frame-ancestors 'self'; object-src 'none'; connect-src 'none'";
+    } else if (type === 'image/svg+xml') {
+      headers['content-security-policy'] = "default-src 'none'; sandbox";
     }
     res.writeHead(200, headers);
     res.end(bytes);

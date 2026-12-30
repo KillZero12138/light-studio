@@ -110,7 +110,9 @@ export function readJsonBody(req: IncomingMessage): Promise<JsonBodyResult> {
       if (settled) {
         return;
       }
-      const text = Buffer.concat(chunks).toString('utf8');
+      const text = Buffer.concat(chunks)
+        .toString('utf8')
+        .replace(/^\uFEFF/u, '');
       if (text.trim() === '') {
         // 空 body = 「没带载荷」（studio-http.md §3 /api/publish 行「body 可省略」）：
         // 返回 undefined 让路由自己决定收不收；要载荷的路由的 isRecord 守卫会照常拒收。

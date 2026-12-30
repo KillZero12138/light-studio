@@ -7,7 +7,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { isProjectRoot } from '@psb/project-io';
 import { createMcpServer } from '@psb/skill-cli';
@@ -1261,9 +1261,13 @@ export async function handleRequest(
   }
 
   // POST /api/content/page/:id/delete（studio-http.md §3，ADR-0043 / D-182）：
-  // confirm 门与 work / collection 两条 delete 同款；成功载荷 { id, trashPath, detached }。
+  // 严格 { confirm: true } + 编码穿越校验 + Git 隔离提交 + 修订号/SSE 同步。
   const pageDelete = /^\/api\/content\/page\/([^/]+)\/delete$/u.exec(pathname);
   if (pageDelete !== null) {
+    if (hasEncodedTraversal(rawPathname)) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`));
+      return;
+    }
     await respondWrite(res, req, method, pathname, async (body) => {
       if (deps.service.root === null) {
         sendEnvelope(res, notOpen());
@@ -1281,6 +1285,11 @@ export async function handleRequest(
         );
         return;
       }
+      const extraKeys = Object.keys(body).filter((key) => key !== 'confirm');
+      if (extraKeys.length > 0) {
+        sendEnvelope(res, usageFailure(extraKeys[0]!, 'confirm', 'unexpected-field'));
+        return;
+      }
       let id: string;
       try {
         id = decodeURIComponent(pageDelete[1] ?? '');
@@ -1288,15 +1297,29 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      sendEnvelope(res, await deletePage(deps.service.root, id, deps.service.importDeps));
+      let commitId: string | null = null;
+      const result = await deletePage(deps.service.root, id, deps.service.importDeps, {
+        onCommitted: (sha) => {
+          commitId = sha;
+        },
+      });
+      if (result.ok) {
+        deps.service.bumpRevision();
+        deps.hub.broadcast({
+          type: 'state.changed',
+          reason: 'page.deleted',
+          id: result.value.id,
+          path: `content/pages/${result.value.id}.md`,
+          ...(commitId !== null ? { commit: commitId } : {}),
+        });
+      }
+      sendEnvelope(res, result);
     });
     return;
   }
 
   // POST /api/content/page/:id/set-home（studio-http.md §3，ADR-0086 / D-242）：
-  // 普通页接任首页（kind 互换 + 入口语言地址换绑）。confirm 门与三条 delete 同款
-  // ——缺 / 非 true 给 usage，零写盘，不做任何静默改动；候选资格、脏盘面、入口
-  // 语言集合与地址冲突的拒绝面全在服务层（precondition，children 回显同改地址）。
+  // 普通页接任首页（kind 互换 + 入口语言地址换绑）；严格 { confirm: true }，不接受其他键。
   const pageSetHome = /^\/api\/content\/page\/([^/]+)\/set-home$/u.exec(pathname);
   if (pageSetHome !== null) {
     await respondWrite(res, req, method, pathname, async (body) => {
@@ -1316,6 +1339,11 @@ export async function handleRequest(
         );
         return;
       }
+      const extraKeys = Object.keys(body).filter((key) => key !== 'confirm');
+      if (extraKeys.length > 0) {
+        sendEnvelope(res, usageFailure(extraKeys[0]!, 'confirm', 'unexpected-field'));
+        return;
+      }
       let id: string;
       try {
         id = decodeURIComponent(pageSetHome[1] ?? '');
@@ -1323,7 +1351,17 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      sendEnvelope(res, await setHomePage(deps.service.root, id, deps.service.importDeps));
+      const result = await setHomePage(deps.service.root, id, deps.service.importDeps);
+      if (result.ok) {
+        deps.service.bumpRevision();
+        deps.hub.broadcast({
+          type: 'state.changed',
+          reason: 'page.home_set',
+          id: result.value.id,
+          path: `content/pages/${result.value.id}.md`,
+        });
+      }
+      sendEnvelope(res, result);
     });
     return;
   }
@@ -1332,9 +1370,13 @@ export async function handleRequest(
   // body 可省略、不接受任何参数（与 /api/export 同款纪律）；拒绝面与载荷在服务层。
   const pageDuplicate = /^\/api\/content\/page\/([^/]+)\/duplicate$/u.exec(pathname);
   if (pageDuplicate !== null) {
-    await respondWrite(res, req, method, pathname, async () => {
+    await respondWrite(res, req, method, pathname, async (body) => {
       if (deps.service.root === null) {
         sendEnvelope(res, notOpen());
+        return;
+      }
+      if (body !== undefined && (!isRecord(body) || Object.keys(body).length > 0)) {
+        sendEnvelope(res, usageFailure('body', '{} 或省略', describeType(body)));
         return;
       }
       let id: string;
@@ -1344,7 +1386,17 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      sendEnvelope(res, await duplicatePage(deps.service.root, id, deps.service.importDeps));
+      const result = await duplicatePage(deps.service.root, id, deps.service.importDeps);
+      if (result.ok) {
+        deps.service.bumpRevision();
+        deps.hub.broadcast({
+          type: 'state.changed',
+          reason: 'page.duplicated',
+          id: result.value.id,
+          path: `content/pages/${result.value.id}.md`,
+        });
+      }
+      sendEnvelope(res, result);
     });
     return;
   }
@@ -1396,18 +1448,25 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      sendEnvelope(
-        res,
-        await updatePageStructure(
-          deps.service.root,
-          id,
-          {
-            ...(parentId === undefined ? {} : { parentId }),
-            ...(order === undefined ? {} : { order }),
-          },
-          deps.service.importDeps,
-        ),
+      const result = await updatePageStructure(
+        deps.service.root,
+        id,
+        {
+          ...(parentId === undefined ? {} : { parentId }),
+          ...(order === undefined ? {} : { order }),
+        },
+        deps.service.importDeps,
       );
+      if (result.ok) {
+        deps.service.bumpRevision();
+        deps.hub.broadcast({
+          type: 'state.changed',
+          reason: 'page.restructured',
+          id: result.value.id,
+          path: `content/pages/${result.value.id}.md`,
+        });
+      }
+      sendEnvelope(res, result);
     });
     return;
   }
@@ -1442,15 +1501,22 @@ export async function handleRequest(
         sendTransportFailure(res, notFound(`${method} ${pathname}`));
         return;
       }
-      sendEnvelope(
-        res,
-        await updatePageAddress(
-          deps.service.root,
-          id,
-          { locale, address },
-          deps.service.importDeps,
-        ),
+      const result = await updatePageAddress(
+        deps.service.root,
+        id,
+        { locale, address },
+        deps.service.importDeps,
       );
+      if (result.ok) {
+        deps.service.bumpRevision();
+        deps.hub.broadcast({
+          type: 'state.changed',
+          reason: 'page.address_updated',
+          id: result.value.id,
+          path: 'project.json',
+        });
+      }
+      sendEnvelope(res, result);
     });
     return;
   }
@@ -1911,6 +1977,7 @@ export async function handleRequest(
         const opened = await deps.service.open(root);
         if (opened.ok && deps.service.root !== null) {
           deps.media.clear();
+          (deps.blockPreviewAssets ?? fallbackBlockPreviewAssets).clear();
           await deps.onProjectOpened?.(deps.service.root);
         }
         sendEnvelope(res, opened);
@@ -2125,10 +2192,12 @@ export async function handleRequest(
           }
           sendEnvelope(
             res,
-            await executeStyleSwap(
-              deps.service.root,
-              { mode: 'theme-only', theme },
-              deps.service.styleSwapDeps,
+            await deps.service.serializeWrite(() =>
+              executeStyleSwap(
+                deps.service.root,
+                { mode: 'theme-only', theme },
+                deps.service.styleSwapDeps,
+              ),
             ),
           );
           return;
@@ -2159,14 +2228,16 @@ export async function handleRequest(
           }
           sendEnvelope(
             res,
-            await executeStyleSwap(
-              deps.service.root,
-              {
-                mode: 'remap-blocks',
-                targetFamilyId,
-                ...(theme === undefined ? {} : { theme }),
-              },
-              deps.service.styleSwapDeps,
+            await deps.service.serializeWrite(() =>
+              executeStyleSwap(
+                deps.service.root,
+                {
+                  mode: 'remap-blocks',
+                  targetFamilyId,
+                  ...(theme === undefined ? {} : { theme }),
+                },
+                deps.service.styleSwapDeps,
+              ),
             ),
           );
           return;
@@ -2190,10 +2261,12 @@ export async function handleRequest(
           }
           sendEnvelope(
             res,
-            await executeStyleSwap(
-              deps.service.root,
-              { mode: 'rebuild-starter', starterTemplateId },
-              deps.service.styleSwapDeps,
+            await deps.service.serializeWrite(() =>
+              executeStyleSwap(
+                deps.service.root,
+                { mode: 'rebuild-starter', starterTemplateId },
+                deps.service.styleSwapDeps,
+              ),
             ),
           );
           return;
@@ -2238,13 +2311,15 @@ export async function handleRequest(
         }
         sendEnvelope(
           res,
-          await restoreStyleSwapSnapshot(deps.service.root, deps.service.styleSwapDeps),
+          await deps.service.serializeWrite(() =>
+            restoreStyleSwapSnapshot(deps.service.root, deps.service.styleSwapDeps),
+          ),
         );
       });
       return;
     case '/api/blocks':
       await respondRead(res, method, pathname, async () => {
-        const catalog = await deps.service.productionCatalog();
+        const catalog = await deps.service.productionBlocksCatalog();
         sendEnvelope(res, catalog.ok ? { ok: true, value: blocksCatalog(catalog.value) } : catalog);
       });
       return;
@@ -2730,21 +2805,28 @@ export async function handleRequest(
           );
           return;
         }
-        sendEnvelope(
-          res,
-          await createPage(
-            deps.service.root,
-            {
-              kind,
-              title,
-              address,
-              ...(parentId === undefined ? {} : { parentId }),
-              ...(order === undefined ? {} : { order }),
-              ...(inNavigation === undefined ? {} : { inNavigation }),
-            },
-            deps.service.importDeps,
-          ),
+        const result = await createPage(
+          deps.service.root,
+          {
+            kind,
+            title,
+            address,
+            ...(parentId === undefined ? {} : { parentId }),
+            ...(order === undefined ? {} : { order }),
+            ...(inNavigation === undefined ? {} : { inNavigation }),
+          },
+          deps.service.importDeps,
         );
+        if (result.ok) {
+          deps.service.bumpRevision();
+          deps.hub.broadcast({
+            type: 'state.changed',
+            reason: 'page.created',
+            id: result.value.id,
+            path: `content/pages/${result.value.id}.md`,
+          });
+        }
+        sendEnvelope(res, result);
       });
       return;
     case '/api/content/collection/assign':
@@ -3072,10 +3154,11 @@ async function servePreview(
   }
   const target = resolvePreviewPath(root, locale, segments);
   const previewBase = resolvePreviewPath(root, locale, []);
+  const previewRoot = resolve(join(root, 'dist', '.preview'));
   if (
     target === null ||
     previewBase === null ||
-    !(await servePreviewFile(res, target, previewBase))
+    !(await servePreviewFile(res, target, previewBase, { previewRoot, locale }))
   ) {
     sendTransportFailure(res, notFound(`/api/preview/${locale}/${rest}`));
   }

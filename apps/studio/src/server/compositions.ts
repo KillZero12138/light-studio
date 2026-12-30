@@ -46,22 +46,36 @@ export async function withUserCompositions(
           (block) => block.blockId === entry.blockId && block.version === entry.blockVersion,
         );
         const variant = block?.manifest.variants.find((variant) => variant.id === entry.variantId);
-        return (
-          block !== undefined &&
-          variant?.paramsSchema !== undefined &&
-          recipe.pageKinds.every((kind) => block.manifest.pageKinds.includes(kind)) &&
-          validateParamsValue(variant.paramsSchema, entry.params) &&
-          Object.entries(entry.bindingSlots).every(([name, slot]) =>
-            block.manifest.inputs.some(
-              (input) =>
-                input.name === name &&
-                (input.type === slot.type ||
-                  (input.type === 'text' && slot.type === 'entity-field') ||
-                  (['works', 'collection'].includes(input.type) &&
-                    ['works', 'collection'].includes(slot.type))),
-            ),
-          )
+        if (block === undefined || variant === undefined) {
+          return false;
+        }
+        if (!recipe.pageKinds.every((kind) => block.manifest.pageKinds.includes(kind))) {
+          return false;
+        }
+        if (variant.paramsSchema !== undefined) {
+          if (!validateParamsValue(variant.paramsSchema, entry.params)) {
+            return false;
+          }
+        } else if (Object.keys(entry.params).length > 0) {
+          return false;
+        }
+        const slotsValid = Object.entries(entry.bindingSlots).every(([name, slot]) =>
+          block.manifest.inputs.some(
+            (input) =>
+              input.name === name &&
+              (!input.required || slot.required === true) &&
+              (input.type === slot.type ||
+                (input.type === 'text' && slot.type === 'entity-field') ||
+                (['works', 'collection'].includes(input.type) &&
+                  ['works', 'collection'].includes(slot.type))),
+          ),
         );
+        if (!slotsValid) {
+          return false;
+        }
+        return block.manifest.inputs
+          .filter((input) => input.required && input.type !== 'context')
+          .every((input) => entry.bindingSlots[input.name]?.required === true);
       });
       if (!valid) return preconditionFailure('invalid-state', 'compositions/' + name);
       family.compositions.push({
@@ -81,6 +95,10 @@ export async function saveUserComposition(
   root: string | null,
   input: { pageId: string; name: string; layout: unknown },
   deps: KernelDeps,
+  hooks?: {
+    readonly onFilesWritten?: (paths: readonly string[]) => void;
+    readonly bumpRevision?: () => void;
+  },
 ): Promise<Result<{ id: string }>> {
   if (root === null) return preconditionFailure('not-a-project');
   if (!ID_PATTERN.test(input.pageId)) return preconditionFailure('invalid-state', 'pageId');
@@ -103,6 +121,9 @@ export async function saveUserComposition(
           ...(deps.productionStyleFamilyRoots === undefined
             ? {}
             : { productionStyleFamilyRoots: deps.productionStyleFamilyRoots }),
+          ...(deps.runtimeVendorRoots === undefined
+            ? {}
+            : { runtimeVendorRoots: deps.runtimeVendorRoots }),
         });
         if (!validation.ok) return failureOf(validation.failure);
         const catalog = await readProductionCatalog(deps.productionStyleFamilyRoots ?? []);
@@ -147,6 +168,8 @@ export async function saveUserComposition(
           chrome: parsed.data.layout.chrome,
         });
         await writeComposition(root, recipe);
+        hooks?.onFilesWritten?.([`compositions/${id}.json`]);
+        hooks?.bumpRevision?.();
         return { ok: true, value: { id } };
       } catch (error) {
         return ioFailure(error);

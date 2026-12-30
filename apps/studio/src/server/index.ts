@@ -303,6 +303,7 @@ export async function createStudioServer(options: StudioServerOptions): Promise<
       deployTaskRegistry,
       collabSync,
       onProjectOpened: async (openedRoot) => {
+        blockPreviewAssets.clear();
         watcher.start(openedRoot);
         await collabSync.initialize(openedRoot);
       },
@@ -378,6 +379,7 @@ export async function createStudioServer(options: StudioServerOptions): Promise<
         return;
       }
       closed = true;
+      blockPreviewAssets.clear();
       await variantCompletion.cancelAndWait();
       collabSync.stop();
       getRemoteMcpSessionStore(service).clear();

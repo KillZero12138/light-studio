@@ -837,8 +837,8 @@ async function readPageParent(treeRoot: string, id: string): Promise<string | nu
 }
 
 describe('POST /api/content/page/:id/structure（结构与地址，12-B S7）', () => {
-  it('换父级成功：本页 parentId / order 落盘，原同级组补位、目标组（根）让位顺延', async () => {
-    // 先在展列页下建一个子页（地址带 portfolio 前缀段，I-07 合法），再把它移回根。
+  it('换父级成功：根页含 / 时拒绝提级（PT-05），单段地址子页提级至根时 parentId / order 落盘且目标组让位顺延', async () => {
+    // 先在展列页下建一个子页（地址带 portfolio 前缀段，I-07 合法），确认直接提级至根会被拒绝。
     const created = await api(pageServer, 'POST', '/api/content/page', {
       body: {
         kind: 'custom',
@@ -849,6 +849,24 @@ describe('POST /api/content/page/:id/structure（结构与地址，12-B S7）', 
     });
     expect((created.json() as Envelope).ok).toBe(true);
     const moved = (created.json() as Envelope).value?.id ?? '';
+
+    const blockedRoot = await api(pageServer, 'POST', `/api/content/page/${moved}/structure`, {
+      body: { parentId: null },
+    });
+    expect(blockedRoot.json()).toMatchObject({
+      ok: false,
+      errorKind: 'precondition',
+      precondition: { reason: 'invalid-state' },
+      children: [moved],
+    });
+
+    // 改为单段地址（模拟历史无前缀子页）后再移回根，验证原同级补位与根级让位顺延。
+    const projectRaw = JSON.parse(await readFile(join(pageRoot, 'project.json'), 'utf8')) as {
+      addresses: Record<string, Record<string, string>>;
+      [k: string]: unknown;
+    };
+    projectRaw.addresses['zh-CN']![moved] = 'notes';
+    await writeFile(join(pageRoot, 'project.json'), JSON.stringify(projectRaw, null, 2), 'utf8');
 
     const before = await readPageTree(pageRoot);
     const targetOrder = before[PAGE_DETAIL]?.order as number;

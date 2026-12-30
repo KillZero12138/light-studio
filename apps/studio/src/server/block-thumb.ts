@@ -324,6 +324,8 @@ export async function readBlockThumbDimensions(
     cached.mtimeMs === resolved.mtimeMs &&
     cached.size === resolved.size
   ) {
+    thumbDimensionCache.delete(resolved.path);
+    thumbDimensionCache.set(resolved.path, cached);
     return cached.dims;
   }
   let dims: WebpDimensions | null;
