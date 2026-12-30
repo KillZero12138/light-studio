@@ -33,9 +33,12 @@ export interface VaultProfileSummary {
   readonly updatedAt: string;
 }
 
+export type VaultLoadErrorReason = 'vault-unreadable' | 'vault-corrupted';
+
 export interface VaultStatusResult {
   readonly encryptionAvailable: boolean;
   readonly profiles: Readonly<Record<string, VaultProfileSummary>>;
+  readonly error?: VaultLoadErrorReason;
 }
 
 interface StoredVaultEntry {
@@ -186,45 +189,62 @@ function scrubSecretsInValue(value: unknown, secrets: readonly string[]): unknow
   return value;
 }
 
-async function readVaultFile(userDataDir: string): Promise<StoredVaultFile> {
+type ReadVaultFileResult =
+  | { readonly ok: true; readonly vault: StoredVaultFile }
+  | { readonly ok: false; readonly reason: VaultLoadErrorReason };
+
+function emptyVaultFile(): StoredVaultFile {
+  return {
+    schemaVersion: VAULT_SCHEMA_VERSION,
+    profiles: Object.create(null) as Record<string, StoredVaultEntry>,
+  };
+}
+
+async function readVaultFile(userDataDir: string): Promise<ReadVaultFileResult> {
   const filePath = join(userDataDir, VAULT_FILE_NAME);
+  let text: string;
   try {
-    const raw = JSON.parse(await readFile(filePath, 'utf8')) as unknown;
-    if (
-      !isRecord(raw) ||
-      raw['schemaVersion'] !== VAULT_SCHEMA_VERSION ||
-      !isRecord(raw['profiles'])
-    ) {
-      return {
-        schemaVersion: VAULT_SCHEMA_VERSION,
-        profiles: Object.create(null) as Record<string, StoredVaultEntry>,
-      };
+    text = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { ok: true, vault: emptyVaultFile() };
     }
-    const cleanProfiles = Object.create(null) as Record<string, StoredVaultEntry>;
-    for (const [k, v] of Object.entries(raw['profiles'])) {
-      if (!isValidProfileKey(k) || !isRecord(v)) continue;
-      if (
-        !isVaultPlatform(v['platform']) ||
-        typeof v['encryptedBase64'] !== 'string' ||
-        typeof v['maskedHint'] !== 'string' ||
-        typeof v['updatedAt'] !== 'string'
-      ) {
-        continue;
-      }
-      cleanProfiles[k] = {
-        platform: v['platform'],
-        encryptedBase64: v['encryptedBase64'],
-        maskedHint: v['maskedHint'],
-        updatedAt: v['updatedAt'],
-      };
-    }
-    return { schemaVersion: VAULT_SCHEMA_VERSION, profiles: cleanProfiles };
+    return { ok: false, reason: 'vault-unreadable' };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text) as unknown;
   } catch {
-    return {
-      schemaVersion: VAULT_SCHEMA_VERSION,
-      profiles: Object.create(null) as Record<string, StoredVaultEntry>,
+    return { ok: false, reason: 'vault-corrupted' };
+  }
+  if (
+    !isRecord(raw) ||
+    raw['schemaVersion'] !== VAULT_SCHEMA_VERSION ||
+    !isRecord(raw['profiles'])
+  ) {
+    return { ok: false, reason: 'vault-corrupted' };
+  }
+  const cleanProfiles = Object.create(null) as Record<string, StoredVaultEntry>;
+  for (const [k, v] of Object.entries(raw['profiles'])) {
+    if (
+      !isValidProfileKey(k) ||
+      !isRecord(v) ||
+      !isVaultPlatform(v['platform']) ||
+      typeof v['encryptedBase64'] !== 'string' ||
+      v['encryptedBase64'].length === 0 ||
+      typeof v['maskedHint'] !== 'string' ||
+      typeof v['updatedAt'] !== 'string'
+    ) {
+      return { ok: false, reason: 'vault-corrupted' };
+    }
+    cleanProfiles[k] = {
+      platform: v['platform'],
+      encryptedBase64: v['encryptedBase64'],
+      maskedHint: v['maskedHint'],
+      updatedAt: v['updatedAt'],
     };
   }
+  return { ok: true, vault: { schemaVersion: VAULT_SCHEMA_VERSION, profiles: cleanProfiles } };
 }
 
 async function writeVaultFileAtomic(userDataDir: string, vault: StoredVaultFile): Promise<void> {
@@ -248,9 +268,16 @@ export async function listVaultStatus(
   userDataDir: string,
   adapter: SafeStorageAdapter,
 ): Promise<VaultStatusResult> {
-  const vault = await readVaultFile(userDataDir);
+  const readRes = await readVaultFile(userDataDir);
+  if (!readRes.ok) {
+    return {
+      encryptionAvailable: adapter.isEncryptionAvailable(),
+      profiles: {},
+      error: readRes.reason,
+    };
+  }
   const profiles: Record<string, VaultProfileSummary> = {};
-  for (const [profileKey, entry] of Object.entries(vault.profiles)) {
+  for (const [profileKey, entry] of Object.entries(readRes.vault.profiles)) {
     profiles[profileKey] = {
       profileKey,
       platform: entry.platform,
@@ -268,7 +295,12 @@ export type SaveVaultSecretResult =
   | { readonly ok: true; readonly summary: VaultProfileSummary }
   | {
       readonly ok: false;
-      readonly reason: 'bad-input' | 'invalid-credentials' | 'encryption-unavailable' | 'io-error';
+      readonly reason:
+        | 'bad-input'
+        | 'invalid-credentials'
+        | 'encryption-unavailable'
+        | VaultLoadErrorReason
+        | 'io-error';
     };
 
 export async function saveVaultSecret(
@@ -300,10 +332,13 @@ export async function saveVaultSecret(
     const encrypted = adapter.encryptString(JSON.stringify(credCheck.normalized));
     const updatedAt = now().toISOString();
     return await withVaultWriteLock(userDataDir, async () => {
-      const vault = await readVaultFile(userDataDir);
+      const readRes = await readVaultFile(userDataDir);
+      if (!readRes.ok) {
+        return { ok: false, reason: readRes.reason };
+      }
       const nextProfiles = Object.assign(
         Object.create(null) as Record<string, StoredVaultEntry>,
-        vault.profiles,
+        readRes.vault.profiles,
         {
           [profileKey]: {
             platform,
@@ -335,27 +370,37 @@ export async function saveVaultSecret(
 export async function deleteVaultSecret(
   userDataDir: string,
   rawProfileKey: unknown,
-): Promise<{ readonly ok: boolean }> {
+): Promise<{
+  readonly ok: boolean;
+  readonly reason?: 'bad-input' | VaultLoadErrorReason | 'io-error';
+}> {
   if (typeof rawProfileKey !== 'string' || !isValidProfileKey(rawProfileKey.trim())) {
-    return { ok: false };
+    return { ok: false, reason: 'bad-input' };
   }
   const profileKey = rawProfileKey.trim();
-  return withVaultWriteLock(userDataDir, async () => {
-    const vault = await readVaultFile(userDataDir);
-    if (!Object.hasOwn(vault.profiles, profileKey)) {
+  try {
+    return await withVaultWriteLock(userDataDir, async () => {
+      const readRes = await readVaultFile(userDataDir);
+      if (!readRes.ok) {
+        return { ok: false, reason: readRes.reason };
+      }
+      if (!Object.hasOwn(readRes.vault.profiles, profileKey)) {
+        return { ok: true };
+      }
+      const nextProfiles = Object.assign(
+        Object.create(null) as Record<string, StoredVaultEntry>,
+        readRes.vault.profiles,
+      );
+      delete nextProfiles[profileKey];
+      await writeVaultFileAtomic(userDataDir, {
+        schemaVersion: VAULT_SCHEMA_VERSION,
+        profiles: nextProfiles,
+      });
       return { ok: true };
-    }
-    const nextProfiles = Object.assign(
-      Object.create(null) as Record<string, StoredVaultEntry>,
-      vault.profiles,
-    );
-    delete nextProfiles[profileKey];
-    await writeVaultFileAtomic(userDataDir, {
-      schemaVersion: VAULT_SCHEMA_VERSION,
-      profiles: nextProfiles,
     });
-    return { ok: true };
-  });
+  } catch {
+    return { ok: false, reason: 'io-error' };
+  }
 }
 
 export async function runStudioDeployWithVault(input: {
@@ -391,7 +436,15 @@ export async function runStudioDeployWithVault(input: {
     };
   }
 
-  const vault = await readVaultFile(input.userDataDir);
+  const readRes = await readVaultFile(input.userDataDir);
+  if (!readRes.ok) {
+    return {
+      ok: false,
+      errorKind: 'precondition',
+      precondition: { reason: readRes.reason },
+    };
+  }
+  const vault = readRes.vault;
   if (!Object.hasOwn(vault.profiles, profileKey)) {
     return {
       ok: false,

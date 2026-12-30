@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -264,5 +264,77 @@ describe('apps/desktop deploy-vault（safeStorage 凭证保险箱与安全中继
     expect(serialized).not.toContain('studio-tok-secret');
     expect(serialized).not.toContain('super_secret_token_value');
     expect(serialized).toContain('[REDACTED]');
+  });
+
+  it('DCI-05：区分 ENOENT 与损坏/不可读文件，绝不静默覆盖既有 deploy-vault.json', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'psb-vault-corrupt-'));
+    tempDirs.push(dir);
+    const adapter = createFakeSafeStorage(true);
+    const vaultPath = join(dir, VAULT_FILE_NAME);
+
+    // 1. 损坏 JSON：listVaultStatus 报错，save/delete/run 均拒绝覆盖且保留原文件字节。
+    const brokenJson = '{not-valid-json';
+    await writeFile(vaultPath, brokenJson, 'utf8');
+    expect(await listVaultStatus(dir, adapter)).toEqual({
+      encryptionAvailable: true,
+      profiles: {},
+      error: 'vault-corrupted',
+    });
+    expect(
+      await saveVaultSecret(dir, adapter, {
+        profileKey: 'site1:github-pages',
+        platform: 'github-pages',
+        credentials: { token: 'ghp_1234567890' },
+      }),
+    ).toEqual({ ok: false, reason: 'vault-corrupted' });
+    expect(await deleteVaultSecret(dir, 'site1:github-pages')).toEqual({
+      ok: false,
+      reason: 'vault-corrupted',
+    });
+    expect(
+      await runStudioDeployWithVault({
+        userDataDir: dir,
+        adapter,
+        session: { apiPort: 45123, token: 'tok' },
+        rawRequest: { action: 'plan', profileKey: 'site1:github-pages', payload: {} },
+      }),
+    ).toEqual({
+      ok: false,
+      errorKind: 'precondition',
+      precondition: { reason: 'vault-corrupted' },
+    });
+    expect(await readFile(vaultPath, 'utf8')).toBe(brokenJson);
+
+    // 2. 结构损坏的条目同样返回 vault-corrupted 而不静默丢弃。
+    const badEntryJson = JSON.stringify({
+      schemaVersion: 1,
+      profiles: { 'site1:github-pages': { platform: 'github-pages' } },
+    });
+    await writeFile(vaultPath, badEntryJson, 'utf8');
+    expect(
+      await saveVaultSecret(dir, adapter, {
+        profileKey: 'site1:cloudflare-pages',
+        platform: 'cloudflare-pages',
+        credentials: { apiToken: 'cf_1234567890' },
+      }),
+    ).toEqual({ ok: false, reason: 'vault-corrupted' });
+    expect(await readFile(vaultPath, 'utf8')).toBe(badEntryJson);
+
+    // 3. 非 ENOENT 读错误（如同名目录导致 EISDIR）：返回 vault-unreadable。
+    const unreadableDir = await mkdtemp(join(tmpdir(), 'psb-vault-unreadable-'));
+    tempDirs.push(unreadableDir);
+    await mkdir(join(unreadableDir, VAULT_FILE_NAME));
+    expect(await listVaultStatus(unreadableDir, adapter)).toEqual({
+      encryptionAvailable: true,
+      profiles: {},
+      error: 'vault-unreadable',
+    });
+    expect(
+      await saveVaultSecret(unreadableDir, adapter, {
+        profileKey: 'site1:github-pages',
+        platform: 'github-pages',
+        credentials: { token: 'ghp_1234567890' },
+      }),
+    ).toEqual({ ok: false, reason: 'vault-unreadable' });
   });
 });

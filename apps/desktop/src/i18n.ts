@@ -363,6 +363,7 @@ export interface DesktopMessages {
     readonly missingTarget: string;
     readonly htmlRequired: string;
     readonly baseUrlLoopbackOnly: string;
+    readonly invalidCsp: string;
     readonly urlLoopbackOnly: string;
     readonly invalidTargetKind: string;
     readonly viewportsRequired: string;
@@ -637,6 +638,7 @@ const ZH_CN_MESSAGES: DesktopMessages = {
     missingTarget: '缺少 target 对象',
     htmlRequired: 'target.html 必须为非空字符串',
     baseUrlLoopbackOnly: 'target.baseUrl 仅允许 127.0.0.1 环回地址',
+    invalidCsp: 'target.csp 必须是合法且不超过 2048 字符的单行字符串',
     urlLoopbackOnly: 'target.url 仅允许 127.0.0.1 环回 http(s) 地址',
     invalidTargetKind: 'target.kind 必须是 html 或 url',
     viewportsRequired: 'viewports 必须是非空数组',
@@ -912,6 +914,7 @@ const ZH_TW_MESSAGES: DesktopMessages = {
     missingTarget: '缺少 target 物件',
     htmlRequired: 'target.html 必須為非空字串',
     baseUrlLoopbackOnly: 'target.baseUrl 僅允許 127.0.0.1 本機環回位址',
+    invalidCsp: 'target.csp 必須是合法且不超過 2048 字元的單行字串',
     urlLoopbackOnly: 'target.url 僅允許 127.0.0.1 本機環回 http(s) 位址',
     invalidTargetKind: 'target.kind 必須是 html 或 url',
     viewportsRequired: 'viewports 必須是非空陣列',
@@ -1217,6 +1220,7 @@ const EN_MESSAGES: DesktopMessages = {
     missingTarget: 'Missing target object',
     htmlRequired: 'target.html must be a non-empty string',
     baseUrlLoopbackOnly: 'target.baseUrl must be a 127.0.0.1 loopback URL',
+    invalidCsp: 'target.csp must be a single-line string of at most 2048 characters',
     urlLoopbackOnly: 'target.url must be a 127.0.0.1 loopback http(s) URL',
     invalidTargetKind: 'target.kind must be "html" or "url"',
     viewportsRequired: 'viewports must be a non-empty array',
@@ -1529,6 +1533,7 @@ const JA_MESSAGES: DesktopMessages = {
     missingTarget: 'target オブジェクトがありません',
     htmlRequired: 'target.html は空でない文字列である必要があります',
     baseUrlLoopbackOnly: 'target.baseUrl には 127.0.0.1 ループバック URL のみ指定できます',
+    invalidCsp: 'target.csp は制御文字を含まない 2048 文字以内の文字列である必要があります',
     urlLoopbackOnly: 'target.url には 127.0.0.1 ループバック http(s) URL のみ指定できます',
     invalidTargetKind: 'target.kind は html または url である必要があります',
     viewportsRequired: 'viewports は空でない配列である必要があります',

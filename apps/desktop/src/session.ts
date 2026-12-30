@@ -159,17 +159,107 @@ export function parseRecentFile(raw: string): RecentEntry[] {
   return entries;
 }
 
-export async function readRecentFile(dir: string): Promise<RecentEntry[]> {
+export type ReadRecentResult =
+  | { readonly ok: true; readonly entries: RecentEntry[]; readonly missing?: boolean }
+  | { readonly ok: false; readonly reason: 'unreadable' | 'corrupted'; readonly error?: unknown };
+
+export function parseRecentFileDetailed(raw: string): ReadRecentResult {
+  let parsed: unknown;
   try {
-    return parseRecentFile(await readFile(join(dir, 'recent.json'), 'utf8'));
-  } catch {
-    return [];
+    parsed = JSON.parse(raw) as unknown;
+  } catch (error) {
+    return { ok: false, reason: 'corrupted', error };
   }
+  if (!Array.isArray(parsed)) {
+    return { ok: false, reason: 'corrupted' };
+  }
+  const entries: RecentEntry[] = [];
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return { ok: false, reason: 'corrupted' };
+    }
+    const record = item as Record<string, unknown>;
+    if (
+      typeof record.root !== 'string' ||
+      record.root.length === 0 ||
+      typeof record.openedAt !== 'string'
+    ) {
+      return { ok: false, reason: 'corrupted' };
+    }
+    entries.push({
+      root: record.root,
+      openedAt: record.openedAt,
+      ...(record.pinned === true ? { pinned: true } : {}),
+    });
+  }
+  return { ok: true, entries };
+}
+
+export async function readRecentFileDetailed(dir: string): Promise<ReadRecentResult> {
+  const filePath = join(dir, 'recent.json');
+  let raw: string;
+  try {
+    raw = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { ok: true, entries: [], missing: true };
+    }
+    return { ok: false, reason: 'unreadable', error };
+  }
+  return parseRecentFileDetailed(raw);
+}
+
+export async function readRecentFile(dir: string): Promise<RecentEntry[]> {
+  const res = await readRecentFileDetailed(dir);
+  return res.ok ? res.entries : [];
 }
 
 /** 写失败抛给调用方（main 里忽略）：磁盘只读等情况不该挡住启动。 */
 export async function writeRecentFile(dir: string, entries: readonly RecentEntry[]): Promise<void> {
   await writeJsonAtomic(join(dir, 'recent.json'), entries);
+}
+
+/**
+ * 安全更新 recent.json：
+ * - ENOENT 视为合法空表；
+ * - 读失败（非 ENOENT）绝不覆盖或挪动原文件；
+ * - 解析/形状损坏时，默认拒绝覆盖；显式传 `quarantineCorrupt: true` 时先改名为 `.corrupt-*` 备份再写入。
+ */
+export async function updateRecentFile(
+  dir: string,
+  updater: (entries: readonly RecentEntry[]) => RecentEntry[],
+  options: { readonly quarantineCorrupt?: boolean } = {},
+): Promise<{
+  readonly ok: boolean;
+  readonly entries?: RecentEntry[];
+  readonly reason?: 'unreadable' | 'corrupted';
+  readonly quarantinedPath?: string;
+}> {
+  const readRes = await readRecentFileDetailed(dir);
+  let baseEntries: readonly RecentEntry[];
+  let quarantinedPath: string | undefined;
+  if (readRes.ok) {
+    baseEntries = readRes.entries;
+  } else if (readRes.reason === 'corrupted' && options.quarantineCorrupt === true) {
+    const filePath = join(dir, 'recent.json');
+    const backupPath = `${filePath}.corrupt-${String(Date.now())}-${randomBytes(4).toString('hex')}`;
+    try {
+      await rename(filePath, backupPath);
+      quarantinedPath = backupPath;
+      baseEntries = [];
+    } catch {
+      return { ok: false, reason: 'corrupted' };
+    }
+  } else {
+    return { ok: false, reason: readRes.reason };
+  }
+  const next = updater(baseEntries);
+  await writeRecentFile(dir, next);
+  return {
+    ok: true,
+    entries: next,
+    ...(quarantinedPath === undefined ? {} : { quarantinedPath }),
+  };
 }
 
 /** 解析 window-bounds.json：任何字段无效或损坏均返回 null。 */

@@ -19,6 +19,7 @@ import {
   SUPERVISOR_SCRIPT,
   detectActiveWriteOperation,
   gracefulStopProcess,
+  killTree,
   launchSupervisedInit,
   packagedLayout,
   parseSupervisorReport,
@@ -547,5 +548,78 @@ describe('V-28：切换站点前的在途写入探测与温和停机', () => {
     expect(mainSource).toContain('!booting && !restartingSession');
     expect(mainSource).toMatch(/handleSecondInstance[\s\S]*closeLauncher\(\)/);
     expect(mainSource).toMatch(/try\s*\{[\s\S]*stageSeedFilesToTempDir[\s\S]*finally/);
+  });
+
+  it('DCI-04：POSIX killTree 不对 SIGKILL 升级定时器调用 unref，且 gracefulStopProcess 超时直接发送 SIGKILL', async () => {
+    const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    vi.useFakeTimers();
+    const unrefSpy = vi.fn();
+    const realSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = realSetTimeout(fn, ms, ...args);
+      const wrapped = Object.assign(handle, {
+        unref: () => {
+          unrefSpy();
+          return handle;
+        },
+      });
+      return wrapped;
+    }) as typeof setTimeout);
+    const killCalls: Array<[number, string | number | undefined]> = [];
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid, sig) => {
+      killCalls.push([pid, sig]);
+      return true;
+    });
+
+    try {
+      killTree(5555, { escalationDelayMs: 500 });
+      expect(killCalls).toEqual([[-5555, 'SIGTERM']]);
+      expect(unrefSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(killCalls).toEqual([
+        [-5555, 'SIGTERM'],
+        [-5555, 'SIGKILL'],
+        [5555, 'SIGKILL'],
+      ]);
+
+      killCalls.length = 0;
+      const stuckChild = Object.assign(new EventEmitter(), {
+        pid: 6666,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+      });
+      const stopPromise = gracefulStopProcess(stuckChild as unknown as ChildProcess, {
+        timeoutMs: 100,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await stopPromise;
+      expect(killCalls).toEqual([
+        [-6666, 'SIGTERM'],
+        [-6666, 'SIGKILL'],
+        [6666, 'SIGKILL'],
+      ]);
+      expect(unrefSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+      if (origPlatform !== undefined) {
+        Object.defineProperty(process, 'platform', origPlatform);
+      }
+    }
+
+    const mainSource = readFileSync(
+      join(process.cwd(), 'apps', 'desktop', 'src', 'main.ts'),
+      'utf8',
+    );
+    expect(mainSource).toMatch(
+      /app\.on\('before-quit',\s*\(event\)\s*=>\s*\{[\s\S]*event\.preventDefault\(\)[\s\S]*await stopRunningGracefully\(\)[\s\S]*app\.quit\(\)/,
+    );
   });
 });

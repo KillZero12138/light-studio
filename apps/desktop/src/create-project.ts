@@ -782,8 +782,8 @@ export async function runCreateSite(input: RunCreateSiteInput): Promise<CreateSi
 
   if (outcome.kind === 'timeout') {
     // 写进程是否全停只能由进程句柄回答；停不了就零删除（包括本轮自己的锁）。
-    const confirmed = await process.finish(true, TERMINATE_WAIT_MS);
-    if (!confirmed) {
+    const confirmed = await process.finish(true, TERMINATE_WAIT_MS).catch(() => undefined);
+    if (confirmed !== true) {
       return {
         ok: false,
         canceled: false,
@@ -820,7 +820,7 @@ export async function runCreateSite(input: RunCreateSiteInput): Promise<CreateSi
         );
       }
       // 成功路径不删任何东西。这里只收掉守护进程的报告；它没能确认的收尾记一条告警。
-      if (!(await process.finish(false, TERMINATE_WAIT_MS))) {
+      if ((await process.finish(false, TERMINATE_WAIT_MS).catch(() => undefined)) !== true) {
         console.warn(
           '[psb-desktop] Site created, but could not confirm all write processes exited',
         );
@@ -840,8 +840,8 @@ export async function runCreateSite(input: RunCreateSiteInput): Promise<CreateSi
   const mapped = mapInitFailure(envelope, outcome.code, locale);
   // 提前失败也可能留下仍会写盘的后代（内核退出前已 detach 的最后一层）。先确认整棵
   // 写进程树真的结束；确认不了就保留锁与现场，绝不先删锁。
-  const confirmed = await process.finish(false, TERMINATE_WAIT_MS);
-  if (!confirmed) {
+  const confirmed = await process.finish(false, TERMINATE_WAIT_MS).catch(() => undefined);
+  if (confirmed !== true) {
     return {
       ok: false,
       canceled: false,

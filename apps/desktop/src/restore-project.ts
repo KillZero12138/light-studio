@@ -519,6 +519,11 @@ async function extractSafeTarGz(
       }
       const padBytes = (TAR_BLOCK_SIZE - (rawSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
 
+      entriesSeen += 1;
+      if (entriesSeen > MAX_RESTORE_ENTRIES) {
+        throw new RestoreArchiveError('archive-too-large', m.tooManyEntries);
+      }
+
       if (typeFlag === 'x') {
         if (rawSize > MAX_TAR_METADATA_BLOCK_BYTES) {
           throw new RestoreArchiveError('invalid-archive', m.paxMetadataTooLarge);
@@ -558,11 +563,6 @@ async function extractSafeTarGz(
       const effectiveSize = pendingPax.size ?? rawSize;
       pendingPax = {};
       pendingGnuLongName = null;
-
-      entriesSeen += 1;
-      if (entriesSeen > MAX_RESTORE_ENTRIES) {
-        throw new RestoreArchiveError('archive-too-large', m.tooManyEntries);
-      }
 
       const isDir = typeFlag === '5';
       const rel = normalizeAndWhitelistEntryPath(effectivePath, isDir, locale);

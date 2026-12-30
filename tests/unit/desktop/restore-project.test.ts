@@ -21,6 +21,7 @@ import {
   DESKTOP_RESTORE_ALLOWED_DIR_PREFIXES,
   DESKTOP_RESTORE_ALLOWED_EXACT_FILES,
   DESKTOP_RESTORE_ALLOWED_TOP_DIRS,
+  MAX_RESTORE_ENTRIES,
   isAllowedBackupFileName,
   restoreProjectArchive,
 } from '../../../apps/desktop/src/restore-project.js';
@@ -485,5 +486,35 @@ describe('restore-project：桌面 .tar.gz 安全恢复', () => {
       }
       expect(existsSync(targetRoot), evil.path).toBe(false);
     }
+  });
+
+  it('DCI-09：x/g/L tar 元数据块同样计入 MAX_RESTORE_ENTRIES 上限', async () => {
+    const work = await makeTempDir();
+    const archivePath = join(work, 'meta-bomb.tar.gz');
+    const targetRoot = join(work, 'meta-target');
+
+    const headers: Buffer[] = [];
+    const metaTypes = ['x', 'g', 'L'] as const;
+    for (let i = 0; i <= MAX_RESTORE_ENTRIES; i += 1) {
+      headers.push(buildTarHeader(`meta-${String(i)}`, 0, metaTypes[i % metaTypes.length]!));
+    }
+    const projBuf = Buffer.from(VALID_PROJECT_JSON, 'utf8');
+    headers.push(buildTarHeader('project.json', projBuf.length, '0'));
+    headers.push(projBuf);
+    const pad = (512 - (projBuf.length % 512)) % 512;
+    if (pad > 0) {
+      headers.push(Buffer.alloc(pad, 0));
+    }
+    headers.push(Buffer.alloc(1024, 0));
+    await writeFile(archivePath, gzipSync(Buffer.concat(headers)));
+
+    const res = await restoreProjectArchive({
+      archivePath,
+      targetRoot,
+      packaged: false,
+      resourcesPath: '',
+    });
+    expect(res).toMatchObject({ ok: false, code: 'archive-too-large' });
+    expect(existsSync(targetRoot)).toBe(false);
   });
 });

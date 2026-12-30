@@ -1812,6 +1812,9 @@
         if (busy) {
           return;
         }
+        if (event.target instanceof Element && event.target.closest('[data-preview-template]')) {
+          return;
+        }
         var idx = templateCards.indexOf(card);
         if (idx < 0) {
           return;

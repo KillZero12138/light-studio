@@ -249,4 +249,86 @@ describe('preload 白名单通道与暗房双栏启动页', () => {
       expect(dm.errors.cliProjectMissingJson('/x')).toContain('/x');
     }
   });
+
+  it('DCI-03：launcher.js 模板卡片 keydown 在事件来自预览按钮时跳过卡片处理', () => {
+    const launcherSrc = readFileSync(join(DESKTOP_SRC, 'launcher.js'), 'utf8');
+    const startIdx = launcherSrc.indexOf(
+      '  for (var i = 0; i < templateCards.length; i += 1) {\n    (function (card) {',
+    );
+    const endIdx = launcherSrc.indexOf('\n  for (var j = 0; j < previewButtons.length;', startIdx);
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+
+    class FakeElement {
+      private readonly matchesPreview: boolean;
+      constructor(matchesPreview: boolean) {
+        this.matchesPreview = matchesPreview;
+      }
+      closest(selector: string): FakeElement | null {
+        return selector === '[data-preview-template]' && this.matchesPreview ? this : null;
+      }
+    }
+
+    type Handler = (event: { target: unknown; key: string; preventDefault: () => void }) => void;
+    const makeCard = (tpl: string) => {
+      const listeners = new Map<string, Handler>();
+      return {
+        tpl,
+        focused: 0,
+        addEventListener(type: string, fn: Handler) {
+          listeners.set(type, fn);
+        },
+        getAttribute(name: string) {
+          return name === 'data-template' ? tpl : null;
+        },
+        focus() {
+          this.focused += 1;
+        },
+        fire(type: string, target: unknown, key: string) {
+          let prevented = false;
+          listeners.get(type)?.({
+            target,
+            key,
+            preventDefault() {
+              prevented = true;
+            },
+          });
+          return prevented;
+        },
+      };
+    };
+
+    const card0 = makeCard('swiss-editorial-portfolio');
+    const card1 = makeCard('soft-minimal-gallery');
+    const selected: string[] = [];
+    vm.runInNewContext(launcherSrc.slice(startIdx, endIdx), {
+      Element: FakeElement,
+      busy: false,
+      templateCards: [card0, card1],
+      syncTemplateSelection(tpl: string) {
+        selected.push(tpl);
+      },
+    });
+
+    const previewBtn = new FakeElement(true);
+    expect(card0.fire('keydown', previewBtn, 'Enter')).toBe(false);
+    expect(card0.fire('keydown', previewBtn, ' ')).toBe(false);
+    expect(card0.fire('keydown', previewBtn, 'ArrowRight')).toBe(false);
+    expect(selected).toEqual([]);
+    expect(card1.focused).toBe(0);
+
+    const cardTarget = new FakeElement(false);
+    expect(card0.fire('keydown', cardTarget, 'Enter')).toBe(true);
+    expect(card0.fire('keydown', cardTarget, 'ArrowRight')).toBe(true);
+    expect(selected).toEqual(['swiss-editorial-portfolio', 'soft-minimal-gallery']);
+    expect(card1.focused).toBe(1);
+  });
+
+  it('DCI-11：备份归档原生文件选择器仅放行 .tar.gz 与 .tgz', () => {
+    const mainSource = readFileSync(join(DESKTOP_SRC, 'main.ts'), 'utf8');
+    expect(mainSource).toContain(
+      "filters: [{ name: dialogs.backupArchiveFilterName, extensions: ['tar.gz', 'tgz'] }]",
+    );
+    expect(mainSource).not.toContain("extensions: ['tar.gz', 'tgz', 'gz']");
+  });
 });

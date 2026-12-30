@@ -719,7 +719,13 @@ export async function waitForUi(
 }
 
 /** 杀整棵进程树（Windows taskkill /T；POSIX 平台先尝试 -pid 整组 SIGTERM，超时补发 SIGKILL）。 */
-export function killTree(pid: number): void {
+export function killTree(
+  pid: number,
+  options: { readonly immediate?: boolean; readonly escalationDelayMs?: number } = {},
+): void {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return;
+  }
   if (process.platform === 'win32') {
     const res = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
       stdio: 'ignore',
@@ -738,31 +744,54 @@ export function killTree(pid: number): void {
     }
     return;
   }
-  let targetPid: number | null = null;
+  if (options.immediate === true) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      // 非进程组首进程或已退出。
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // 已退出。
+    }
+    return;
+  }
+  let signaledGroup = false;
+  let signaledSelf = false;
   try {
     process.kill(-pid, 'SIGTERM');
-    targetPid = -pid;
+    signaledGroup = true;
   } catch {
     // 非进程组首进程或已退出，回退单 pid。
   }
-  if (targetPid === null) {
+  if (!signaledGroup) {
     try {
       process.kill(pid, 'SIGTERM');
-      targetPid = pid;
+      signaledSelf = true;
     } catch {
       // 进程已经不在了：退出清理不需要报错。
       return;
     }
   }
-  const killTarget = targetPid;
-  const timer = setTimeout(() => {
-    try {
-      process.kill(killTarget, 'SIGKILL');
-    } catch {
-      // 已退出。
+  const escalationDelayMs = options.escalationDelayMs ?? 1500;
+  // 主动退出与清理期间不得 unref() 升级定时器，避免主进程提前退出导致 SIGKILL 漏发。
+  setTimeout(() => {
+    if (signaledGroup) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        // 已退出。
+      }
     }
-  }, 1500);
-  timer.unref();
+    if (signaledGroup || signaledSelf) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // 已退出。
+      }
+    }
+  }, escalationDelayMs);
 }
 
 export interface ActiveWriteDetectionResult {
@@ -846,7 +875,8 @@ export async function gracefulStopProcess(
   }
   const pid = child.pid;
   const timeoutMs = options.timeoutMs ?? 1500;
-  const killFn = options.killTreeFn ?? killTree;
+  const killFn =
+    options.killTreeFn ?? ((targetPid: number) => killTree(targetPid, { immediate: true }));
 
   const waitExit = new Promise<boolean>((resolveExit) => {
     let settled = false;
@@ -866,7 +896,6 @@ export async function gracefulStopProcess(
     const timer = setTimeout(() => {
       finish(false);
     }, timeoutMs);
-    timer.unref?.();
     if (child.exitCode !== null || child.signalCode !== null) {
       finish(true);
     }
@@ -1490,6 +1519,14 @@ function launchPosixProcessGroupInit(
   };
 }
 
+function safeRemoveTempDir(dirPath: string): void {
+  try {
+    rmSync(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  } catch (error) {
+    console.warn(`[psb-desktop] Failed to clean temp dir ${dirPath}:`, error);
+  }
+}
+
 export async function launchSupervisedInit(
   invocation: InitInvocation,
   deps: SupervisorDeps = {},
@@ -1509,7 +1546,7 @@ export async function launchSupervisedInit(
   /** 交给守护进程后由它负责清理；这里只在没交接出去时删。 */
   let handedOff = false;
   const cleanup = (): void => {
-    if (!handedOff) rmSync(reportDir, { recursive: true, force: true });
+    if (!handedOff) safeRemoveTempDir(reportDir);
   };
 
   // 「没有报告」只有在报告确实写得出去时才能当证据：先自己写一次。
@@ -1620,7 +1657,7 @@ function makeSupervisedProcess(
           !events.some((event) => event.state === 'failed')
         );
       } finally {
-        rmSync(reportDir, { recursive: true, force: true });
+        safeRemoveTempDir(reportDir);
       }
     })();
     return finishing;

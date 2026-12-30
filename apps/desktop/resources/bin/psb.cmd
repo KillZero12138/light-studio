@@ -9,16 +9,13 @@ rem Usage: psb.cmd <command> --root <site-dir> [options]
 rem Example: psb.cmd check --root "D:\my-site"
 rem Exit code: the psb command's exit code (see docs/specs/skill-commands.md).
 chcp 65001 >nul
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 set "PSB_RESOURCES=%~dp0.."
 set "PSB_APP="
 if exist "%~dp0..\..\LightStudio.exe" (
   for %%F in ("%~dp0..\..\LightStudio.exe") do set "PSB_APP=%%~fF"
 ) else (
-  for %%F in ("%~dp0..\..\*.exe") do (
-    set "_EXE=%%~nxF"
-    if /i not "!_EXE:~0,9!"=="Uninstall" set "PSB_APP=%%~fF"
-  )
+  for %%F in ("%~dp0..\..\*.exe") do call :pick_app "%%~fF"
 )
 if not defined PSB_APP (
   echo PSB: application executable not found above resources. 1>&2
@@ -31,3 +28,8 @@ set "PSB_RUNTIME_VENDORS=%PSB_RESOURCES%\runtime-vendors"
 "%PSB_APP%" "%PSB_RESOURCES%\kernel\server.mjs" --cli-mode %*
 set "PSB_EXIT=%ERRORLEVEL%"
 endlocal & exit /b %PSB_EXIT%
+
+:pick_app
+set "_EXE=%~nx1"
+if /i not "%_EXE:~0,9%"=="Uninstall" set "PSB_APP=%~f1"
+exit /b 0

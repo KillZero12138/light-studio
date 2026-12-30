@@ -91,11 +91,11 @@ import {
 import {
   addRecent,
   isSameProjectRoot,
-  readRecentFile,
+  readRecentFileDetailed,
   readWindowBounds,
   removeRecent,
   togglePinRecent,
-  writeRecentFile,
+  updateRecentFile,
   writeWindowBounds,
 } from './session.js';
 import type { RecentEntry, WindowBounds } from './session.js';
@@ -519,16 +519,36 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
+let quitCleanupDone = false;
+let quitCleanupPromise: Promise<void> | null = null;
+app.on('before-quit', (event) => {
+  if (quitCleanupDone) {
+    return;
+  }
   quitting = true;
   tray?.destroy();
   tray = null;
-  stopRunning();
-  removeDesktopCapturePointerSync(process.pid);
-  if (captureServer !== null) {
-    void captureServer.close().catch(() => undefined);
+  if (quitCleanupPromise === null) {
+    event.preventDefault();
+    const captureToClose = captureServer;
     captureServer = null;
+    quitCleanupPromise = (async () => {
+      try {
+        await stopRunningGracefully();
+      } catch {
+        stopRunning();
+      }
+      removeDesktopCapturePointerSync(process.pid);
+      if (captureToClose !== null) {
+        await captureToClose.close().catch(() => undefined);
+      }
+    })().finally(() => {
+      quitCleanupDone = true;
+      app.quit();
+    });
+    return;
   }
+  event.preventDefault();
 });
 
 async function ensureOffscreenCaptureServer(): Promise<OffscreenCaptureServer | null> {
@@ -998,9 +1018,12 @@ async function removeRecentProject(root: unknown): Promise<RecentProjectSummary[
   }
   try {
     const dir = app.getPath('userData');
-    const entries = await readRecentFile(dir);
-    await writeRecentFile(dir, removeRecent(entries, root));
-    void refreshTrayMenu();
+    const updated = await updateRecentFile(dir, (entries) => removeRecent(entries, root));
+    if (!updated.ok) {
+      console.warn(`[psb-desktop] Skipped updating recent.json (${updated.reason ?? 'error'})`);
+    } else {
+      void refreshTrayMenu();
+    }
   } catch {
     // 写失败静默降级
   }
@@ -1013,9 +1036,12 @@ async function togglePinRecentProject(root: unknown): Promise<RecentProjectSumma
   }
   try {
     const dir = app.getPath('userData');
-    const entries = await readRecentFile(dir);
-    await writeRecentFile(dir, togglePinRecent(entries, root));
-    void refreshTrayMenu();
+    const updated = await updateRecentFile(dir, (entries) => togglePinRecent(entries, root));
+    if (!updated.ok) {
+      console.warn(`[psb-desktop] Skipped updating recent.json (${updated.reason ?? 'error'})`);
+    } else {
+      void refreshTrayMenu();
+    }
   } catch {
     // 写失败静默降级
   }
@@ -1272,7 +1298,7 @@ async function pickBackupArchiveForLauncher(event: IpcMainInvokeEvent): Promise<
       title: dialogs.pickBackupArchiveTitle,
       buttonLabel: dialogs.selectFileButton,
       properties: ['openFile'],
-      filters: [{ name: dialogs.backupArchiveFilterName, extensions: ['tar.gz', 'tgz', 'gz'] }],
+      filters: [{ name: dialogs.backupArchiveFilterName, extensions: ['tar.gz', 'tgz'] }],
     };
     const res = await showSingleOpenDialog(parent, options);
     const first = res.filePaths[0];
@@ -2020,13 +2046,18 @@ async function openUpdatePage(url: unknown): Promise<boolean> {
   }
 }
 
-/** 记最近项目（写失败忽略——壳私有状态，不值得打扰用户）。 */
+/** 记最近项目（写失败忽略；损坏时先隔离为 .corrupt 备份，读失败不覆盖原文件）。 */
 async function recordRecent(projectRoot: string): Promise<void> {
   try {
     const dir = app.getPath('userData');
-    const entries = await readRecentFile(dir);
-    const next = addRecent(entries, projectRoot);
-    await writeRecentFile(dir, next);
+    const updated = await updateRecentFile(dir, (entries) => addRecent(entries, projectRoot), {
+      quarantineCorrupt: true,
+    });
+    if (!updated.ok) {
+      console.warn(`[psb-desktop] Skipped recording recent.json (${updated.reason ?? 'error'})`);
+    } else if (updated.quarantinedPath !== undefined) {
+      console.warn(`[psb-desktop] Quarantined corrupted recent.json to ${updated.quarantinedPath}`);
+    }
   } catch {
     // 忽略。
   }
@@ -2034,9 +2065,13 @@ async function recordRecent(projectRoot: string): Promise<void> {
 
 /** 读最近项目并丢弃已失效的条目（目录被删 / 不再是项目根）。 */
 async function readValidRecent(): Promise<RecentEntry[]> {
-  const entries = await readRecentFile(app.getPath('userData'));
+  const res = await readRecentFileDetailed(app.getPath('userData'));
+  if (!res.ok) {
+    console.warn(`[psb-desktop] Failed to read recent.json (${res.reason})`);
+    return [];
+  }
   const valid: RecentEntry[] = [];
-  for (const entry of entries) {
+  for (const entry of res.entries) {
     if (await isProjectRootDir(entry.root)) {
       valid.push(entry);
     }

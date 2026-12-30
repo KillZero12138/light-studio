@@ -26,7 +26,112 @@ const MAX_VIEWPORTS_PER_REQUEST = 8;
 const MAX_FULL_PAGE_HEIGHT = 4096;
 const MAX_VIEWPORT_SCALED_PIXELS = 24_000_000;
 const MAX_CONSOLE_ERRORS = 20;
+const MAX_CAPTURE_CSP_LENGTH = 2048;
 const OFFSCREEN_ISOLATED_WORLD_ID = 9473;
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const LOCKED_CSP_DIRECTIVES: ReadonlyArray<readonly [string, string]> = [
+  ['default-src', "'none'"],
+  ['form-action', "'none'"],
+  ['object-src', "'none'"],
+  ['frame-src', "'none'"],
+  ['frame-ancestors', "'none'"],
+];
+
+function parseCspDirectives(rawCsp: string): Map<string, string[]> {
+  const directives = new Map<string, string[]>();
+  for (const segment of rawCsp.split(';')) {
+    const trimmed = segment.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const parts = trimmed.split(/\s+/u);
+    const name = parts[0]?.toLowerCase();
+    if (name === undefined || name.length === 0 || directives.has(name)) {
+      continue;
+    }
+    directives.set(name, parts.slice(1));
+  }
+  return directives;
+}
+
+/**
+ * 合并调用方可选 `target.csp` 与离屏渲染安全基线：只允许收紧（交集或 `'none'`），
+ * 绝不放宽 `default-src`/`object-src`/`frame-src`/`frame-ancestors`/`form-action` 为非 `'none'`，
+ * 也绝不放行基线之外的源或指令（如外网源、`'unsafe-eval'`）。
+ */
+export function resolveCaptureCsp(
+  requestOrigins: ReadonlySet<string>,
+  requestedCsp?: string,
+): string {
+  const baselineOrigins = [...requestOrigins];
+  const configurableDirectives: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['script-src', [...baselineOrigins, "'unsafe-inline'"]],
+    ['style-src', [...baselineOrigins, "'unsafe-inline'"]],
+    ['img-src', [...baselineOrigins, 'data:', 'blob:']],
+    ['font-src', [...baselineOrigins, 'data:']],
+    ['media-src', [...baselineOrigins, 'data:', 'blob:']],
+    ['connect-src', [...baselineOrigins]],
+    ['base-uri', [...baselineOrigins]],
+  ];
+
+  const callerDirectives =
+    requestedCsp !== undefined &&
+    requestedCsp.length > 0 &&
+    requestedCsp.length <= MAX_CAPTURE_CSP_LENGTH &&
+    !hasControlChar(requestedCsp)
+      ? parseCspDirectives(requestedCsp)
+      : null;
+
+  const out: string[] = [];
+  for (const [name, lockedValue] of LOCKED_CSP_DIRECTIVES) {
+    out.push(`${name} ${lockedValue}`);
+  }
+
+  for (const [name, baselineTokens] of configurableDirectives) {
+    const requestedTokens = callerDirectives?.get(name);
+    if (requestedTokens === undefined) {
+      const effective = baselineTokens.length > 0 ? baselineTokens.join(' ') : "'none'";
+      out.push(`${name} ${effective}`);
+      continue;
+    }
+    if (
+      requestedTokens.length === 0 ||
+      (requestedTokens.length === 1 && requestedTokens[0]?.toLowerCase() === "'none'")
+    ) {
+      out.push(`${name} 'none'`);
+      continue;
+    }
+    const allowedByLower = new Map<string, string>();
+    for (const token of baselineTokens) {
+      allowedByLower.set(token.toLowerCase(), token);
+    }
+    const intersected: string[] = [];
+    const seen = new Set<string>();
+    for (const token of requestedTokens) {
+      const lower = token.toLowerCase();
+      if (lower === "'none'" || seen.has(lower)) {
+        continue;
+      }
+      const canonical = allowedByLower.get(lower);
+      if (canonical !== undefined) {
+        seen.add(lower);
+        intersected.push(canonical);
+      }
+    }
+    out.push(`${name} ${intersected.length > 0 ? intersected.join(' ') : "'none'"}`);
+  }
+
+  return out.join('; ');
+}
 
 function withDeadline<T>(promise: Promise<T>, deadlineMs: number, label: string): Promise<T> {
   const remaining = deadlineMs - Date.now();
@@ -109,7 +214,12 @@ export interface OffscreenViewportRequest {
 
 export interface ValidatedOffscreenCaptureRequest {
   readonly target:
-    | { readonly kind: 'html'; readonly html: string; readonly baseUrl?: string }
+    | {
+        readonly kind: 'html';
+        readonly html: string;
+        readonly baseUrl?: string;
+        readonly csp?: string;
+      }
     | { readonly kind: 'url'; readonly url: string };
   readonly viewports: readonly OffscreenViewportRequest[];
   readonly format: 'webp' | 'png';
@@ -241,10 +351,25 @@ export function validateCapturePayload(
     if (baseUrl !== undefined && !isLoopbackHttpUrl(baseUrl)) {
       return { ok: false, error: m.baseUrlLoopbackOnly };
     }
+    let csp: string | undefined;
+    if (targetRec['csp'] !== undefined) {
+      if (
+        typeof targetRec['csp'] !== 'string' ||
+        targetRec['csp'].length > MAX_CAPTURE_CSP_LENGTH ||
+        hasControlChar(targetRec['csp'])
+      ) {
+        return { ok: false, error: m.invalidCsp };
+      }
+      const trimmedCsp = targetRec['csp'].trim();
+      if (trimmedCsp.length > 0) {
+        csp = trimmedCsp;
+      }
+    }
     target = {
       kind: 'html',
       html: targetRec['html'],
       ...(baseUrl === undefined ? {} : { baseUrl }),
+      ...(csp === undefined ? {} : { csp }),
     };
   } else if (targetRec['kind'] === 'url') {
     if (typeof targetRec['url'] !== 'string' || !isLoopbackHttpUrl(targetRec['url'])) {
@@ -794,21 +919,7 @@ export async function startOffscreenCaptureServer(
     if (request.target.kind === 'url') {
       targetUrl = request.target.url;
     } else {
-      const originList = [...requestOrigins].join(' ');
-      const csp = [
-        "default-src 'none'",
-        `script-src ${originList} 'unsafe-inline'`,
-        `style-src ${originList} 'unsafe-inline'`,
-        `img-src ${originList} data: blob:`,
-        `font-src ${originList} data:`,
-        `media-src ${originList} data: blob:`,
-        `connect-src ${originList}`,
-        `base-uri ${originList}`,
-        "form-action 'none'",
-        "object-src 'none'",
-        "frame-src 'none'",
-        "frame-ancestors 'none'",
-      ].join('; ');
+      const csp = resolveCaptureCsp(requestOrigins, request.target.csp);
       routeKey = `/__render/${reqId}`;
       renderedHtmlRoutes.set(routeKey, {
         html: Buffer.from(
