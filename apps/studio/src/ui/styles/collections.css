@@ -783,6 +783,13 @@
   font-size: var(--psb-text-note, 13px);
 }
 
+.del-col-radio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .del-col-target-select.psb-select-trigger {
   width: auto;
   min-width: 112px;

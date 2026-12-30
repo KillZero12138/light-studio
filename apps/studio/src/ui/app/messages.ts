@@ -114,42 +114,78 @@ const ERROR_KIND_TABLES: Readonly<Record<Locale, ErrorKindMessages>> = {
 
 type LangTable = Record<string | symbol, unknown>;
 
-function localizePath(getNode: () => LangTable | null | undefined): unknown {
+function asLangTable(value: unknown): LangTable | null | undefined {
+  return value !== null && typeof value === 'object' ? (value as LangTable) : undefined;
+}
+
+function localizePath(
+  getNode: () => LangTable | null | undefined,
+  getFallback: () => LangTable | null | undefined,
+): unknown {
   const holder: LangTable = {};
   return new Proxy(holder, {
     get(_target, key) {
       const node = getNode();
-      if (node === null || node === undefined) {
+      const fallback = getFallback();
+      const rawValue = node !== null && node !== undefined ? node[key] : undefined;
+      if (rawValue !== undefined) {
+        return localizeValue(
+          rawValue,
+          () => asLangTable(getNode()?.[key]),
+          () => asLangTable(getFallback()?.[key]),
+        );
+      }
+      const fallbackValue = fallback !== null && fallback !== undefined ? fallback[key] : undefined;
+      if (fallbackValue === undefined) {
         return undefined;
       }
-      return localizeValue(node[key], () => getNode()?.[key] as LangTable | null | undefined);
+      return localizeValue(
+        fallbackValue,
+        () => asLangTable(getNode()?.[key]),
+        () => asLangTable(getFallback()?.[key]),
+      );
     },
     has(_target, key) {
-      return getNode()?.[key] !== undefined;
+      return getNode()?.[key] !== undefined || getFallback()?.[key] !== undefined;
     },
     ownKeys() {
-      return Reflect.ownKeys(getNode() ?? {});
+      const merged = new Set<string | symbol>([
+        ...Reflect.ownKeys(getFallback() ?? {}),
+        ...Reflect.ownKeys(getNode() ?? {}),
+      ]);
+      return Array.from(merged);
     },
     getOwnPropertyDescriptor(_target, key) {
       const node = getNode();
-      if (node === null || node === undefined) {
-        return undefined;
+      const descriptor =
+        node !== null && node !== undefined
+          ? Reflect.getOwnPropertyDescriptor(node, key)
+          : undefined;
+      if (descriptor !== undefined) {
+        return { ...descriptor, configurable: true };
       }
-      const descriptor = Reflect.getOwnPropertyDescriptor(node, key);
-      // 不变式要求报告出的描述符可配置（target 是空壳，不能声称不可配置）。
-      return descriptor === undefined ? undefined : { ...descriptor, configurable: true };
+      const fallback = getFallback();
+      const fbDescriptor =
+        fallback !== null && fallback !== undefined
+          ? Reflect.getOwnPropertyDescriptor(fallback, key)
+          : undefined;
+      return fbDescriptor === undefined ? undefined : { ...fbDescriptor, configurable: true };
     },
   });
 }
 
-function localizeValue(value: unknown, getChild: () => LangTable | null | undefined): unknown {
-  if (value !== null && typeof value === 'object') {
-    return localizePath(getChild);
+function localizeValue(
+  value: unknown,
+  getChild: () => LangTable | null | undefined,
+  getFallbackChild: () => LangTable | null | undefined,
+): unknown {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    return localizePath(getChild, getFallbackChild);
   }
   return value;
 }
 
-/** 界面文案动态代理：读取时实时转向当前语言表，缺键回退 `zh-CN`。 */
+/** 界面文案动态代理：读取时实时转向当前语言表，缺键逐级回退 `zh-CN`。 */
 export const messages: UiMessages = new Proxy({} as UiMessages, {
   get(_target, key: string | symbol): unknown {
     const lang = uiLanguage();
@@ -158,14 +194,19 @@ export const messages: UiMessages = new Proxy({} as UiMessages, {
     if (value !== undefined) {
       return localizeValue(
         value,
-        () => (TABLES[uiLanguage()] as unknown as LangTable)[key] as LangTable,
+        () => asLangTable((TABLES[uiLanguage()] as unknown as LangTable)[key]),
+        () => asLangTable((zhCNMessages as unknown as LangTable)[key]),
       );
     }
     if (import.meta.env.DEV === true) {
       console.warn(`[studio:i18n] ${String(key)} 在 ${lang} 表里缺键，回退 zh-CN`);
     }
     const fallback = (zhCNMessages as unknown as LangTable)[key];
-    return localizeValue(fallback, () => (zhCNMessages as unknown as LangTable)[key] as LangTable);
+    return localizeValue(
+      fallback,
+      () => asLangTable((TABLES[uiLanguage()] as unknown as LangTable)[key]),
+      () => asLangTable((zhCNMessages as unknown as LangTable)[key]),
+    );
   },
 });
 

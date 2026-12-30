@@ -200,9 +200,9 @@ export function MediaProtectionSection(props: {
         <>
           <div className="st-row">
             <div className="st-row-info">
-              <label className="st-row-label" htmlFor="protection-wm-mode">
+              <span className="st-row-label" id="protection-wm-mode-label">
                 {mp.watermarkMode}
-              </label>
+              </span>
             </div>
             <div className="st-row-ctrl st-row-control">
               <select
@@ -221,7 +221,7 @@ export function MediaProtectionSection(props: {
                 <option value="logo">{mp.watermarkModeLogo}</option>
               </select>
               <div
-                aria-label={mp.watermarkMode}
+                aria-labelledby="protection-wm-mode-label"
                 className="psb-protection-mode-grid"
                 data-psb="protection-watermark-mode-cards"
                 role="radiogroup"
@@ -569,9 +569,9 @@ export function MediaProtectionSection(props: {
         <>
           <div className="st-row">
             <div className="st-row-info">
-              <label className="st-row-label" htmlFor="protection-ef-theme">
+              <span className="st-row-label" id="protection-ef-theme-label">
                 {mp.exifFrameTheme}
-              </label>
+              </span>
             </div>
             <div className="st-row-ctrl st-row-control">
               <select
@@ -590,7 +590,7 @@ export function MediaProtectionSection(props: {
                 <option value="ink">{mp.exifFrameThemeInk}</option>
               </select>
               <div
-                aria-label={mp.exifFrameTheme}
+                aria-labelledby="protection-ef-theme-label"
                 className="psb-mat-swatches"
                 data-psb="protection-exif-theme-cards"
                 role="radiogroup"

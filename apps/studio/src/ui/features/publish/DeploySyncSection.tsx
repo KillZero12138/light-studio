@@ -191,8 +191,9 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
                 />
               </div>
               <div className="pub-sync-field">
-                <label htmlFor={`${uid}-cf-env`}>{copy.fields.cfEnvironment}</label>
+                <span id={`${uid}-cf-env-label`}>{copy.fields.cfEnvironment}</span>
                 <Select
+                  ariaHidden
                   className="pub-sync-sr-mirror"
                   disabled={props.readOnly || props.syncing}
                   id={`${uid}-cf-env`}
@@ -205,10 +206,11 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
                     { value: 'production', label: copy.fields.cfEnvProd },
                     { value: 'preview', label: copy.fields.cfEnvPreview },
                   ]}
+                  tabIndex={-1}
                   value={props.form.cfEnvironment}
                 />
                 <div
-                  aria-label={copy.fields.cfEnvironment}
+                  aria-labelledby={`${uid}-cf-env-label`}
                   className="pub-sync-seg"
                   role="radiogroup"
                 >
@@ -283,8 +285,9 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
                 />
               </div>
               <div className="pub-sync-field">
-                <label htmlFor={`${uid}-gh-dir`}>{copy.fields.ghPublishDir}</label>
+                <span id={`${uid}-gh-dir-label`}>{copy.fields.ghPublishDir}</span>
                 <Select
+                  ariaHidden
                   className="pub-sync-sr-mirror"
                   disabled={props.readOnly || props.syncing}
                   id={`${uid}-gh-dir`}
@@ -297,10 +300,11 @@ export function DeploySyncView(props: DeploySyncViewProps): ReactElement {
                     { value: '/', label: copy.fields.ghDirRoot },
                     { value: '/docs', label: copy.fields.ghDirDocs },
                   ]}
+                  tabIndex={-1}
                   value={props.form.ghPublishDir}
                 />
                 <div
-                  aria-label={copy.fields.ghPublishDir}
+                  aria-labelledby={`${uid}-gh-dir-label`}
                   className="pub-sync-seg"
                   role="radiogroup"
                 >

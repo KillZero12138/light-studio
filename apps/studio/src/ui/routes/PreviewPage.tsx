@@ -533,7 +533,6 @@ export function PreviewPage(props: PreviewPageProps): ReactElement {
                 aria-controls="publish-rail"
                 aria-expanded={!railCollapsed}
                 aria-label={railCollapsed ? copy.toggleRailOpen : copy.toggleRailClose}
-                aria-pressed={railCollapsed}
                 className="pane-fold-btn"
                 data-psb="preview-toggle-rail"
                 onClick={() => {

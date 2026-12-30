@@ -379,10 +379,13 @@ export function PublishPanel(props: PublishPanelProps): ReactElement {
         );
         setAction(resolved);
         if (resolved.status === 'done') {
+          task.current = null;
           setCheckExport(initialCheckExportState);
           setExportState(initialExportState);
           setRollbackState(initialRollbackState);
           setPublishEpoch((n) => n + 1);
+        } else if (resolved.status === 'failed') {
+          task.current = null;
         }
       })
       .catch(() => {
@@ -405,19 +408,22 @@ export function PublishPanel(props: PublishPanelProps): ReactElement {
         if (id === null) current.events.push(event);
         else {
           setAction((previous) => reducePublishEvent(previous, id, event));
-          if (event.type === 'task.done' && event.taskId === id && event.ok) {
-            setCheckExport(initialCheckExportState);
-            setExportState(initialExportState);
-            setRollbackState(initialRollbackState);
-            setPublishEpoch((n) => n + 1);
+          if (event.type === 'task.done' && event.taskId === id) {
+            task.current = null;
+            if (event.ok) {
+              setCheckExport(initialCheckExportState);
+              setExportState(initialExportState);
+              setRollbackState(initialRollbackState);
+              setPublishEpoch((n) => n + 1);
+            }
           }
         }
       },
       {
         onStatusChange: (nextStatus) => {
-          const wasReconnecting = prevStatus === 'reconnecting';
+          const wasOffline = prevStatus === 'reconnecting' || prevStatus === 'disconnected';
           prevStatus = nextStatus;
-          if (!alive || !wasReconnecting || nextStatus !== 'connected') {
+          if (!alive || !wasOffline || nextStatus !== 'connected') {
             return;
           }
           const activeId = task.current?.id ?? null;

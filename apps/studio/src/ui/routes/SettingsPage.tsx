@@ -7,7 +7,7 @@
  */
 import '../styles/culling-protection.css';
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
-import type { ChangeEvent, ReactElement } from 'react';
+import type { ChangeEvent, KeyboardEvent, ReactElement } from 'react';
 import {
   CheckIcon,
   Checkbox,
@@ -963,11 +963,22 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   }, [props.client]);
 
   const lastRestoreRevisionRef = useRef(props.restoreRevision);
+  const draftRevRef = useRef(0);
+  const themeRevRef = useRef(0);
+  const nonThemeDirtyRef = useRef(false);
+  const markDraftEdited = (isTheme = false): void => {
+    draftRevRef.current += 1;
+    if (isTheme) {
+      themeRevRef.current += 1;
+    }
+  };
   useEffect(() => {
     if (props.restoreRevision === lastRestoreRevisionRef.current) {
       return;
     }
     lastRestoreRevisionRef.current = props.restoreRevision;
+    draftRevRef.current += 1;
+    themeRevRef.current += 1;
     setEditedName(null);
     setEditedAuthor(null);
     setEditedBasePath(null);
@@ -1116,6 +1127,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
     themeDirtyCount;
 
   useEffect(() => {
+    nonThemeDirtyRef.current =
+      siteDirty || paramsDirty || defaultLightboxDirty || localeSwitcherDirty || protectionDirty;
+  }, [defaultLightboxDirty, localeSwitcherDirty, paramsDirty, protectionDirty, siteDirty]);
+
+  useEffect(() => {
     if (dirtyCount === 0 || typeof window === 'undefined') {
       return;
     }
@@ -1158,11 +1174,13 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   };
 
   const isV1 = props.schemaVersion === 1;
+  const isSavingAny = status === 'saving' || reapplyingProtection || themeStatus === 'saving';
 
   const handleDiscard = (): void => {
-    if (readOnly || status === 'saving' || reapplyingProtection) {
+    if (readOnly || isSavingAny) {
       return;
     }
+    markDraftEdited(true);
     setEditedName(null);
     setEditedAuthor(null);
     setEditedBasePath(null);
@@ -1182,7 +1200,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   };
 
   const handleSave = (): void => {
-    if (readOnly || isV1 || status === 'saving' || reapplyingProtection || dirtyCount === 0) {
+    if (readOnly || isV1 || isSavingAny || dirtyCount === 0) {
       return;
     }
     if (hasValidationError) {
@@ -1191,59 +1209,108 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
       return;
     }
     const savingTheme = themeDirty && props.schemaVersion !== 1 && editedTheme !== null;
+    const sentSiteDirty = siteDirty;
+    const sentLocalesDirty = localesDirty;
+    const sentFooterDirty = footerDirty;
+    const sentFooterLinksDirty = footerLinksDirty;
+    const sentParamsDirty = paramsDirty;
+    const sentDefaultLightboxDirty = defaultLightboxDirty;
+    const sentLocaleSwitcherDirty = localeSwitcherDirty;
+    const sentProtectionDirty = protectionDirty;
+    const sentEditedName = editedName;
+    const sentEditedAuthor = editedAuthor;
+    const sentEditedBasePath = editedBasePath;
+    const sentEditedLocales = editedLocales;
+    const sentEditedSourceLocale = editedSourceLocale;
+    const sentEditedFooter = editedFooter;
+    const sentEditedFooterLinks = editedFooterLinks;
+    const sentEditedParamsEnabled = editedParamsEnabled;
+    const sentEditedDefaultLightbox = editedDefaultLightbox;
+    const sentEditedLocaleSwitcher = editedLocaleSwitcher;
+    const sentEditedProtection = editedProtection;
+    const sentEditedTheme = editedTheme;
+    const startRev = draftRevRef.current;
+    const startThemeRev = themeRevRef.current;
+
     setStatus('saving');
     setFailureKind(undefined);
 
+    const includeSiteCore = sentSiteDirty || !savingTheme;
     const sitePatch: Record<string, unknown> = {};
-    if (siteDirty || !savingTheme) {
+    if (includeSiteCore) {
       sitePatch['name'] = trimmedName;
       sitePatch['author'] = trimmedAuthor;
       sitePatch['basePath'] = basePath;
-      if (localesDirty) {
+      if (sentLocalesDirty) {
         sitePatch['locales'] = [...currentLocales];
         sitePatch['sourceLocale'] = currentSourceLocale;
       }
-      if (footerDirty) {
+      if (sentFooterDirty) {
         sitePatch['footer'] = cleanFooterForSave(currentFooter);
       }
-      if (footerLinksDirty) {
+      if (sentFooterLinksDirty) {
         sitePatch['footerLinks'] = cleanFooterLinksForSave(currentFooterLinks);
       }
     }
-    if (savingTheme && editedTheme !== null) {
-      sitePatch['theme'] = editedTheme;
+    if (savingTheme && sentEditedTheme !== null) {
+      sitePatch['theme'] = sentEditedTheme;
     }
 
     const patch: Record<string, unknown> = { site: sitePatch };
-    if (paramsDirty || defaultLightboxDirty || localeSwitcherDirty || protectionDirty) {
+    if (
+      sentParamsDirty ||
+      sentDefaultLightboxDirty ||
+      sentLocaleSwitcherDirty ||
+      sentProtectionDirty
+    ) {
       patch['settings'] = {
         params: { enabled: currentParamsEnabled },
-        ...(defaultLightboxDirty ? { defaultLightbox: currentDefaultLightbox } : {}),
-        ...(localeSwitcherDirty ? { localeSwitcher: currentLocaleSwitcher } : {}),
-        ...(protectionDirty
+        ...(sentDefaultLightboxDirty ? { defaultLightbox: currentDefaultLightbox } : {}),
+        ...(sentLocaleSwitcherDirty ? { localeSwitcher: currentLocaleSwitcher } : {}),
+        ...(sentProtectionDirty
           ? { mediaProtection: normalizeMediaProtection(currentProtection) }
           : {}),
       };
     }
 
-    const savedDefaultLightbox = defaultLightboxDirty ? currentDefaultLightbox : null;
-    const savedLocaleSwitcher = localeSwitcherDirty ? currentLocaleSwitcher : null;
-    const savedProtection = protectionDirty ? normalizeMediaProtection(currentProtection) : null;
+    const savedDefaultLightbox = sentDefaultLightboxDirty ? currentDefaultLightbox : null;
+    const savedLocaleSwitcher = sentLocaleSwitcherDirty ? currentLocaleSwitcher : null;
+    const savedProtection = sentProtectionDirty
+      ? normalizeMediaProtection(currentProtection)
+      : null;
     void props.onSave(patch).then((outcome) => {
       if (outcome.ok) {
-        setEditedName(null);
-        setEditedAuthor(null);
-        setEditedBasePath(null);
-        setEditedLocales(null);
-        setEditedSourceLocale(null);
-        setEditedFooter(null);
-        setEditedFooterLinks(null);
-        setEditedParamsEnabled(null);
-        setEditedDefaultLightbox(null);
-        setEditedLocaleSwitcher(null);
-        setEditedProtection(null);
-        setEditedTheme(null);
-        setStatus('saved');
+        if (includeSiteCore) {
+          setEditedName((prev) => (prev === sentEditedName ? null : prev));
+          setEditedAuthor((prev) => (prev === sentEditedAuthor ? null : prev));
+          setEditedBasePath((prev) => (prev === sentEditedBasePath ? null : prev));
+          if (sentLocalesDirty) {
+            setEditedLocales((prev) => (prev === sentEditedLocales ? null : prev));
+            setEditedSourceLocale((prev) => (prev === sentEditedSourceLocale ? null : prev));
+          }
+          if (sentFooterDirty) {
+            setEditedFooter((prev) => (prev === sentEditedFooter ? null : prev));
+          }
+          if (sentFooterLinksDirty) {
+            setEditedFooterLinks((prev) => (prev === sentEditedFooterLinks ? null : prev));
+          }
+        }
+        if (sentParamsDirty) {
+          setEditedParamsEnabled((prev) => (prev === sentEditedParamsEnabled ? null : prev));
+        }
+        if (sentDefaultLightboxDirty) {
+          setEditedDefaultLightbox((prev) => (prev === sentEditedDefaultLightbox ? null : prev));
+        }
+        if (sentLocaleSwitcherDirty) {
+          setEditedLocaleSwitcher((prev) => (prev === sentEditedLocaleSwitcher ? null : prev));
+        }
+        if (sentProtectionDirty) {
+          setEditedProtection((prev) => (prev === sentEditedProtection ? null : prev));
+        }
+        if (savingTheme) {
+          setEditedTheme((prev) => (prev === sentEditedTheme ? null : prev));
+        }
+        setStatus(draftRevRef.current === startRev ? 'saved' : 'idle');
         setFailureKind(undefined);
         if (savedDefaultLightbox !== null) {
           setLoadedDefaultLightbox(savedDefaultLightbox);
@@ -1255,7 +1322,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
           setLoadedMediaProtection(savedProtection);
         }
         if (savingTheme) {
-          setThemeStatus('saved');
+          setThemeStatus(themeRevRef.current === startThemeRev ? 'saved' : 'idle');
           setThemeFailureKind(undefined);
         }
       } else {
@@ -1266,7 +1333,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   };
 
   const handleSaveAndReapplyProtection = async (): Promise<void> => {
-    if (readOnly || reapplyingProtection || status === 'saving' || props.schemaVersion === 1) {
+    if (readOnly || isSavingAny || props.schemaVersion === 1) {
       return;
     }
     setReapplyError(null);
@@ -1279,26 +1346,49 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
     }
     setReapplyingProtection(true);
     const normalized = normalizeMediaProtection(currentProtection);
+    const sentSiteDirty = siteDirty;
+    const sentLocalesDirty = localesDirty;
+    const sentFooterDirty = footerDirty;
+    const sentFooterLinksDirty = footerLinksDirty;
+    const sentParamsDirty = paramsDirty;
+    const sentDefaultLightboxDirty = defaultLightboxDirty;
+    const sentLocaleSwitcherDirty = localeSwitcherDirty;
+    const sentProtectionDirty = protectionDirty;
+    const sentDefaultLightboxValue = currentDefaultLightbox;
+    const sentLocaleSwitcherValue = currentLocaleSwitcher;
+    const sentEditedName = editedName;
+    const sentEditedAuthor = editedAuthor;
+    const sentEditedBasePath = editedBasePath;
+    const sentEditedLocales = editedLocales;
+    const sentEditedSourceLocale = editedSourceLocale;
+    const sentEditedFooter = editedFooter;
+    const sentEditedFooterLinks = editedFooterLinks;
+    const sentEditedParamsEnabled = editedParamsEnabled;
+    const sentEditedDefaultLightbox = editedDefaultLightbox;
+    const sentEditedLocaleSwitcher = editedLocaleSwitcher;
+    const sentEditedProtection = editedProtection;
+    const startRev = draftRevRef.current;
+
     if (
-      protectionDirty ||
-      paramsDirty ||
-      defaultLightboxDirty ||
-      localeSwitcherDirty ||
-      siteDirty
+      sentProtectionDirty ||
+      sentParamsDirty ||
+      sentDefaultLightboxDirty ||
+      sentLocaleSwitcherDirty ||
+      sentSiteDirty
     ) {
       const sitePatch: Record<string, unknown> = {};
-      if (siteDirty) {
+      if (sentSiteDirty) {
         sitePatch['name'] = trimmedName;
         sitePatch['author'] = trimmedAuthor;
         sitePatch['basePath'] = basePath;
-        if (localesDirty) {
+        if (sentLocalesDirty) {
           sitePatch['locales'] = [...currentLocales];
           sitePatch['sourceLocale'] = currentSourceLocale;
         }
-        if (footerDirty) {
+        if (sentFooterDirty) {
           sitePatch['footer'] = cleanFooterForSave(currentFooter);
         }
-        if (footerLinksDirty) {
+        if (sentFooterLinksDirty) {
           sitePatch['footerLinks'] = cleanFooterLinksForSave(currentFooterLinks);
         }
       }
@@ -1306,8 +1396,8 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
         ...(Object.keys(sitePatch).length > 0 ? { site: sitePatch } : {}),
         settings: {
           params: { enabled: currentParamsEnabled },
-          ...(defaultLightboxDirty ? { defaultLightbox: currentDefaultLightbox } : {}),
-          ...(localeSwitcherDirty ? { localeSwitcher: currentLocaleSwitcher } : {}),
+          ...(sentDefaultLightboxDirty ? { defaultLightbox: sentDefaultLightboxValue } : {}),
+          ...(sentLocaleSwitcherDirty ? { localeSwitcher: sentLocaleSwitcherValue } : {}),
           mediaProtection: normalized,
         },
       });
@@ -1317,26 +1407,38 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
         return;
       }
       setLoadedMediaProtection(normalized);
-      if (defaultLightboxDirty) {
-        setLoadedDefaultLightbox(currentDefaultLightbox);
+      if (sentDefaultLightboxDirty) {
+        setLoadedDefaultLightbox(sentDefaultLightboxValue);
       }
-      if (localeSwitcherDirty) {
-        setLoadedLocaleSwitcher(currentLocaleSwitcher);
+      if (sentLocaleSwitcherDirty) {
+        setLoadedLocaleSwitcher(sentLocaleSwitcherValue);
       }
-      setEditedProtection(null);
-      setEditedParamsEnabled(null);
-      setEditedDefaultLightbox(null);
-      setEditedLocaleSwitcher(null);
-      if (siteDirty) {
-        setEditedName(null);
-        setEditedAuthor(null);
-        setEditedBasePath(null);
-        setEditedLocales(null);
-        setEditedSourceLocale(null);
-        setEditedFooter(null);
-        setEditedFooterLinks(null);
+      setEditedProtection((prev) => (prev === sentEditedProtection ? null : prev));
+      if (sentParamsDirty) {
+        setEditedParamsEnabled((prev) => (prev === sentEditedParamsEnabled ? null : prev));
       }
-      setStatus('saved');
+      if (sentDefaultLightboxDirty) {
+        setEditedDefaultLightbox((prev) => (prev === sentEditedDefaultLightbox ? null : prev));
+      }
+      if (sentLocaleSwitcherDirty) {
+        setEditedLocaleSwitcher((prev) => (prev === sentEditedLocaleSwitcher ? null : prev));
+      }
+      if (sentSiteDirty) {
+        setEditedName((prev) => (prev === sentEditedName ? null : prev));
+        setEditedAuthor((prev) => (prev === sentEditedAuthor ? null : prev));
+        setEditedBasePath((prev) => (prev === sentEditedBasePath ? null : prev));
+        if (sentLocalesDirty) {
+          setEditedLocales((prev) => (prev === sentEditedLocales ? null : prev));
+          setEditedSourceLocale((prev) => (prev === sentEditedSourceLocale ? null : prev));
+        }
+        if (sentFooterDirty) {
+          setEditedFooter((prev) => (prev === sentEditedFooter ? null : prev));
+        }
+        if (sentFooterLinksDirty) {
+          setEditedFooterLinks((prev) => (prev === sentEditedFooterLinks ? null : prev));
+        }
+      }
+      setStatus(draftRevRef.current === startRev ? 'saved' : 'idle');
     }
 
     if (props.client !== undefined) {
@@ -1359,23 +1461,26 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
   };
 
   const handleSaveTheme = (): void => {
-    if (readOnly || props.schemaVersion === 1 || !themeDirty || editedTheme === null) {
+    if (
+      readOnly ||
+      props.schemaVersion === 1 ||
+      isSavingAny ||
+      !themeDirty ||
+      editedTheme === null
+    ) {
       return;
     }
+    const sentEditedTheme = editedTheme;
+    const startThemeRev = themeRevRef.current;
     setThemeStatus('saving');
     setThemeFailureKind(undefined);
-    void props.onSave({ site: { theme: editedTheme } }).then((outcome) => {
+    void props.onSave({ site: { theme: sentEditedTheme } }).then((outcome) => {
       if (outcome.ok) {
-        setEditedTheme(null);
-        setThemeStatus('saved');
+        setEditedTheme((prev) => (prev === sentEditedTheme ? null : prev));
+        const themeUnchanged = themeRevRef.current === startThemeRev;
+        setThemeStatus(themeUnchanged ? 'saved' : 'idle');
         setThemeFailureKind(undefined);
-        if (
-          !siteDirty &&
-          !paramsDirty &&
-          !defaultLightboxDirty &&
-          !localeSwitcherDirty &&
-          !protectionDirty
-        ) {
+        if (themeUnchanged && !nonThemeDirtyRef.current) {
           setStatus('saved');
           setFailureKind(undefined);
         }
@@ -1545,6 +1650,37 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
     saveBarText = interpolate(copy.unsavedCount, { count: dirtyCount });
   }
 
+  const handleSettingsTabKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    const prevKey = navHorizontal ? 'ArrowLeft' : 'ArrowUp';
+    const nextKey = navHorizontal ? 'ArrowRight' : 'ArrowDown';
+    const currentIndex = visibleTabs.indexOf(activeTab);
+    if (currentIndex < 0) {
+      return;
+    }
+    let nextIndex = -1;
+    if (event.key === nextKey) {
+      nextIndex = (currentIndex + 1) % visibleTabs.length;
+    } else if (event.key === prevKey) {
+      nextIndex = (currentIndex - 1 + visibleTabs.length) % visibleTabs.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = visibleTabs.length - 1;
+    }
+    if (nextIndex < 0) {
+      return;
+    }
+    const targetTab = visibleTabs[nextIndex];
+    if (targetTab === undefined) {
+      return;
+    }
+    event.preventDefault();
+    jumpToChapter(targetTab);
+    if (typeof document !== 'undefined') {
+      document.getElementById(`settings-tab-${targetTab}`)?.focus();
+    }
+  };
+
   return (
     <div
       className="settings-layout"
@@ -1553,55 +1689,71 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
     >
       <nav aria-label={copy.navAria} className="settings-nav" id="settings-nav">
         <div className="settings-nav-head">{copy.navTitle}</div>
-        <div
-          {...settingsNavFluid.railProps}
-          aria-label={copy.navAria}
-          aria-orientation="vertical"
-          className="settings-nav-list"
-          role="tablist"
-        >
+        <div {...settingsNavFluid.railProps} className="settings-nav-list">
           {settingsNavFluid.indicator}
-          <div className="settings-nav-group-label" role="presentation">
+          <div className="settings-nav-group-label" id="settings-group-app">
             {copy.scopeApp}
           </div>
-          <button
-            aria-selected={activeTab === 'app'}
-            className="settings-nav-btn"
-            data-psb="settings-tab-app"
-            onClick={() => {
-              jumpToChapter('app');
-            }}
-            role="tab"
-            type="button"
+          <div
+            aria-labelledby="settings-group-app"
+            aria-orientation={navHorizontal ? 'horizontal' : 'vertical'}
+            className="settings-nav-group-tabs"
+            onKeyDown={handleSettingsTabKeyDown}
+            role="tablist"
           >
-            <NavTabIcon tab="app" />
-            <span className="settings-nav-label">{copy.tabs.app}</span>
-          </button>
+            <button
+              aria-controls="set-sec-app"
+              aria-selected={activeTab === 'app'}
+              className="settings-nav-btn"
+              data-psb="settings-tab-app"
+              id="settings-tab-app"
+              onClick={() => {
+                jumpToChapter('app');
+              }}
+              role="tab"
+              tabIndex={activeTab === 'app' ? 0 : -1}
+              type="button"
+            >
+              <NavTabIcon tab="app" />
+              <span className="settings-nav-label">{copy.tabs.app}</span>
+            </button>
+          </div>
 
           <div className="settings-nav-divider" role="separator" />
 
-          <div className="settings-nav-group-label" role="presentation">
+          <div className="settings-nav-group-label" id="settings-group-site">
             {copy.scopeSite}
           </div>
-          {siteTabs.map((key) => (
-            <button
-              aria-selected={activeTab === key}
-              className="settings-nav-btn"
-              data-psb={`settings-tab-${key}`}
-              key={key}
-              onClick={() => {
-                jumpToChapter(key);
-              }}
-              role="tab"
-              type="button"
-            >
-              <NavTabIcon tab={key} />
-              <span className="settings-nav-label">{tabLabel(key, copy)}</span>
-              {key === 'history' && allCommits.length > 0 ? (
-                <span className="settings-nav-cnt num">{allCommits.length}</span>
-              ) : null}
-            </button>
-          ))}
+          <div
+            aria-labelledby="settings-group-site"
+            aria-orientation={navHorizontal ? 'horizontal' : 'vertical'}
+            className="settings-nav-group-tabs"
+            onKeyDown={handleSettingsTabKeyDown}
+            role="tablist"
+          >
+            {siteTabs.map((key) => (
+              <button
+                aria-controls={`set-sec-${key}`}
+                aria-selected={activeTab === key}
+                className="settings-nav-btn"
+                data-psb={`settings-tab-${key}`}
+                id={`settings-tab-${key}`}
+                key={key}
+                onClick={() => {
+                  jumpToChapter(key);
+                }}
+                role="tab"
+                tabIndex={activeTab === key ? 0 : -1}
+                type="button"
+              >
+                <NavTabIcon tab={key} />
+                <span className="settings-nav-label">{tabLabel(key, copy)}</span>
+                {key === 'history' && allCommits.length > 0 ? (
+                  <span className="settings-nav-cnt num">{allCommits.length}</span>
+                ) : null}
+              </button>
+            ))}
+          </div>
         </div>
       </nav>
 
@@ -1611,7 +1763,6 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
             <button
               aria-expanded={!navCollapsed}
               aria-label={navCollapsed ? copy.foldNavOpen : copy.foldNavClose}
-              aria-pressed={navCollapsed}
               className="pane-fold-btn"
               data-psb="settings-toggle-nav"
               onClick={() => {
@@ -1642,9 +1793,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
             <button
               className="btn btn-sm btn-with-icon"
               data-psb="settings-discard"
-              disabled={
-                readOnly || isV1 || status === 'saving' || reapplyingProtection || dirtyCount === 0
-              }
+              disabled={readOnly || isV1 || isSavingAny || dirtyCount === 0}
               hidden={dirtyCount === 0 || readOnly}
               onClick={handleDiscard}
               type="button"
@@ -1656,14 +1805,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
               className="btn btn-primary btn-sm btn-with-icon"
               data-psb="settings-save"
               data-testid="settings-save"
-              disabled={
-                readOnly ||
-                isV1 ||
-                status === 'saving' ||
-                reapplyingProtection ||
-                dirtyCount === 0 ||
-                hasValidationError
-              }
+              disabled={readOnly || isV1 || isSavingAny || dirtyCount === 0 || hasValidationError}
               onClick={handleSave}
               type="button"
             >
@@ -1687,12 +1829,13 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
 
               <div className="st-row">
                 <div className="st-row-info">
-                  <label className="st-row-label" htmlFor="settings-workbench-theme">
+                  <span className="st-row-label" id="settings-workbench-theme-label">
                     {copy.themeLabel}
-                  </label>
+                  </span>
                 </div>
                 <div className="st-row-ctrl st-row-control">
                   <Select
+                    ariaHidden
                     className="st-sr-mirror"
                     dataPsb="settings-workbench-theme"
                     id="settings-workbench-theme"
@@ -1703,10 +1846,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                       { value: 'dark', label: copy.themeDark },
                       { value: 'light', label: copy.themeLight },
                     ]}
+                    tabIndex={-1}
                     value={effectiveTheme}
                   />
                   <div
-                    aria-label={copy.themeLabel}
+                    aria-labelledby="settings-workbench-theme-label"
                     className="st-theme-swatches"
                     data-psb="settings-workbench-theme-cards"
                     role="radiogroup"
@@ -1805,10 +1949,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     aria-invalid={nameEmpty}
                     className="field-input"
                     data-testid="settings-site-name"
-                    disabled={readOnly || isV1 || status === 'saving' || reapplyingProtection}
+                    disabled={readOnly || isV1 || isSavingAny}
                     id="settings-site-name"
                     onChange={(event) => {
                       clearFeedback();
+                      markDraftEdited();
                       setEditedName(event.target.value);
                     }}
                     value={name}
@@ -1831,10 +1976,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <input
                     className="field-input"
                     data-testid="settings-site-author"
-                    disabled={readOnly || isV1 || status === 'saving' || reapplyingProtection}
+                    disabled={readOnly || isV1 || isSavingAny}
                     id="settings-site-author"
                     onChange={(event) => {
                       clearFeedback();
+                      markDraftEdited();
                       setEditedAuthor(event.target.value);
                     }}
                     value={author}
@@ -1854,10 +2000,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     aria-invalid={basePathError !== null}
                     className="field-input num"
                     data-testid="settings-base-path"
-                    disabled={readOnly || isV1 || status === 'saving' || reapplyingProtection}
+                    disabled={readOnly || isV1 || isSavingAny}
                     id="settings-base-path"
                     onChange={(event) => {
                       clearFeedback();
+                      markDraftEdited();
                       setEditedBasePath(event.target.value);
                     }}
                     placeholder="/photo"
@@ -1901,10 +2048,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                 <>
                   <div className="st-theme-wrap" data-psb="settings-facts">
                     <SiteLocalesEditor
-                      disabled={readOnly || status === 'saving'}
+                      disabled={readOnly || isSavingAny}
                       locales={currentLocales}
                       onChange={(next) => {
                         clearFeedback();
+                        markDraftEdited();
                         setEditedLocales(next.locales);
                         setEditedSourceLocale(next.sourceLocale);
                       }}
@@ -1976,10 +2124,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                     <input
                       className="field-input"
                       data-psb="settings-footer-input"
-                      disabled={readOnly || status === 'saving' || props.schemaVersion === 1}
+                      disabled={readOnly || isSavingAny || props.schemaVersion === 1}
                       id="settings-site-footer"
                       onChange={(event) => {
                         clearFeedback();
+                        markDraftEdited();
                         setEditedFooter({
                           ...currentFooter,
                           [footerActiveLoc]: event.target.value,
@@ -2000,12 +2149,13 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <div className="st-row-ctrl st-row-control">
                     <SiteFooterLinksEditor
                       activeLocale={footerActiveLoc}
-                      disabled={readOnly || status === 'saving'}
+                      disabled={readOnly || isSavingAny}
                       items={currentFooterLinks}
                       locales={currentLocales}
                       onActiveLocaleChange={setActiveFooterLocale}
                       onChange={(next) => {
                         clearFeedback();
+                        markDraftEdited();
                         setEditedFooterLinks(next);
                       }}
                       sourceLocale={currentSourceLocale}
@@ -2039,10 +2189,11 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                             className="psb-locale-mode-btn"
                             data-psb={`settings-locale-switcher-option-${mode}`}
                             data-value={mode}
-                            disabled={readOnly || status === 'saving'}
+                            disabled={readOnly || isSavingAny}
                             key={mode}
                             onClick={() => {
                               clearFeedback();
+                              markDraftEdited();
                               setEditedLocaleSwitcher(mode);
                             }}
                             type="button"
@@ -2073,9 +2224,10 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                         className="st-switch"
                         data-psb="settings-default-lightbox-switch"
                         data-testid="settings-default-lightbox-switch"
-                        disabled={readOnly || status === 'saving'}
+                        disabled={readOnly || isSavingAny}
                         onClick={() => {
                           clearFeedback();
+                          markDraftEdited();
                           setEditedDefaultLightbox(!currentDefaultLightbox);
                         }}
                         role="switch"
@@ -2095,9 +2247,10 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                           aria-label={copy.paramsLabel}
                           className="st-switch"
                           data-psb="settings-params-switch"
-                          disabled={readOnly || status === 'saving'}
+                          disabled={readOnly || isSavingAny}
                           onClick={() => {
                             clearFeedback();
+                            markDraftEdited();
                             setEditedParamsEnabled(!currentParamsEnabled);
                           }}
                           role="switch"
@@ -2118,13 +2271,9 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
 
               <div className="st-theme-wrap" data-psb="settings-theme-card">
                 <SiteThemePanel
-                  disabled={
-                    readOnly ||
-                    props.schemaVersion === 1 ||
-                    status === 'saving' ||
-                    themeStatus === 'saving'
-                  }
+                  disabled={readOnly || props.schemaVersion === 1 || isSavingAny}
                   onChange={(next) => {
+                    markDraftEdited(true);
                     setEditedTheme(next);
                     clearFeedback();
                     if (themeStatus !== 'idle') {
@@ -2139,13 +2288,7 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                   <button
                     className="btn btn-sm"
                     data-psb="settings-theme-save"
-                    disabled={
-                      readOnly ||
-                      props.schemaVersion === 1 ||
-                      !themeDirty ||
-                      status === 'saving' ||
-                      themeStatus === 'saving'
-                    }
+                    disabled={readOnly || props.schemaVersion === 1 || !themeDirty || isSavingAny}
                     onClick={handleSaveTheme}
                     type="button"
                   >
@@ -2188,9 +2331,10 @@ export function SettingsPage(props: SettingsPageProps): ReactElement {
                 </header>
 
                 <MediaProtectionSection
-                  disabled={readOnly || status === 'saving' || reapplyingProtection}
+                  disabled={readOnly || isSavingAny}
                   onChange={(next) => {
                     clearFeedback();
+                    markDraftEdited();
                     setReapplySummary(null);
                     setReapplyError(null);
                     setEditedProtection(next);

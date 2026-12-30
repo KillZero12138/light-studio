@@ -105,6 +105,12 @@
   gap: 2px;
 }
 
+.settings-layout .settings-nav-group-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .settings-layout .settings-nav-group-label {
   padding: 12px 12px 4px;
   font-size: 12px;
@@ -1487,6 +1493,11 @@
   }
 
   .settings-layout .settings-nav-list {
+    flex-direction: row;
+    gap: 6px;
+  }
+
+  .settings-layout .settings-nav-group-tabs {
     flex-direction: row;
     gap: 6px;
   }

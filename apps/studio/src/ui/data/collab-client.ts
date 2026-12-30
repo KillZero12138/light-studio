@@ -7,6 +7,7 @@
  * - 统一解包 `StudioEnvelope`（`{ ok: true, value }` / `{ ok: false, errorKind, ... }`）。
  */
 
+import { emitIfSessionExpired, readStoredTokenSafely } from './session-expired.js';
 import type { ApiFailure, ApiResult, LockSnapshotView } from './types.js';
 
 const TOKEN_STORAGE_KEY = 'psb.studio.token';
@@ -94,17 +95,6 @@ export interface CollabClient {
   ): Promise<ApiResult<{ readonly broadcasted: boolean; readonly type: string }>>;
 }
 
-function readStoredToken(): string | undefined {
-  if (typeof sessionStorage === 'undefined') {
-    return undefined;
-  }
-  try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function readJson(response: Response): Promise<unknown> {
   try {
     return await response.json();
@@ -139,7 +129,7 @@ export function createCollabClient(options: CollabClientOptions = {}): CollabCli
 
   async function request<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
     const headers = new Headers(init?.headers);
-    const token = options.token ?? readStoredToken();
+    const token = options.token ?? readStoredTokenSafely(TOKEN_STORAGE_KEY);
     if (token !== undefined) {
       headers.set('x-psb-token', token);
     }
@@ -150,20 +140,7 @@ export function createCollabClient(options: CollabClientOptions = {}): CollabCli
       return failure('env');
     }
     const body: unknown = await readJson(response);
-    if (
-      response.status === 401 &&
-      typeof window !== 'undefined' &&
-      typeof body === 'object' &&
-      body !== null
-    ) {
-      const rec = body as {
-        readonly reason?: unknown;
-        readonly precondition?: { readonly reason?: unknown };
-      };
-      if (rec.precondition?.reason === 'session' || rec.reason === 'session') {
-        window.dispatchEvent(new Event('psb:session-expired'));
-      }
-    }
+    emitIfSessionExpired(response.status, body);
     if (isEnvelope<T>(body)) {
       return body;
     }

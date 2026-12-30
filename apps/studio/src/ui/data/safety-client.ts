@@ -7,6 +7,7 @@
  * - 不修改 `client.ts` / `types.ts`，保持 R2-A / R2-B 并行隔离。
  */
 
+import { emitIfSessionExpired, readStoredTokenSafely } from './session-expired.js';
 import type { ApiFailure, ApiResult, ErrorKind, ImportScanPayload } from './types.js';
 
 const TOKEN_STORAGE_KEY = 'psb.studio.token';
@@ -158,17 +159,6 @@ export interface SafetyClientOptions {
   readonly token?: string;
 }
 
-function readStoredToken(): string | undefined {
-  if (typeof sessionStorage === 'undefined') {
-    return undefined;
-  }
-  try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function statusToErrorKind(status: number): ErrorKind {
   if (status === 401 || status === 403 || status === 429) {
     return 'precondition';
@@ -231,7 +221,7 @@ export function createSafetyClient(options: SafetyClientOptions = {}): SafetyCli
   ): Promise<ApiResult<T>> {
     const method = init?.method ?? 'GET';
     const headers = new Headers();
-    const token = options.token ?? readStoredToken();
+    const token = options.token ?? readStoredTokenSafely(TOKEN_STORAGE_KEY);
     if (token !== undefined && token.length > 0) {
       headers.set('x-psb-token', token);
     }
@@ -250,17 +240,7 @@ export function createSafetyClient(options: SafetyClientOptions = {}): SafetyCli
       return { ok: false, errorKind: 'env' };
     }
     const parsed = await readJson(response);
-    if (
-      response.status === 401 &&
-      typeof window !== 'undefined' &&
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      'precondition' in parsed &&
-      typeof (parsed as { precondition?: unknown }).precondition === 'object' &&
-      (parsed as { precondition?: { reason?: unknown } }).precondition?.reason === 'session'
-    ) {
-      window.dispatchEvent(new CustomEvent('psb:session-expired'));
-    }
+    emitIfSessionExpired(response.status, parsed);
     if (isEnvelope<T>(parsed)) {
       return parsed;
     }

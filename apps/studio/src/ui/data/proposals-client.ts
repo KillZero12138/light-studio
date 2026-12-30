@@ -5,6 +5,8 @@
  * - 固定携带 `credentials: 'same-origin'` 并按 Studio 信封约定解包。
  */
 
+import { emitIfSessionExpired, readStoredTokenSafely } from './session-expired.js';
+
 export type SafetyTierView = 'auto' | 'tiered' | 'staging';
 
 export interface AiPolicyConfigView {
@@ -112,13 +114,6 @@ export interface ProposalsClientOptions {
 
 const TOKEN_STORAGE_KEY = 'psb.studio.token';
 
-function readStoredToken(): string | undefined {
-  if (typeof sessionStorage === 'undefined') {
-    return undefined;
-  }
-  return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? undefined;
-}
-
 function isEnvelope<T>(body: unknown): body is ProposalsApiResult<T> {
   return typeof body === 'object' && body !== null && 'ok' in body && typeof body.ok === 'boolean';
 }
@@ -137,7 +132,7 @@ export function createProposalsClient(options: ProposalsClientOptions = {}): Pro
   const doFetch = options.fetchImpl ?? fetch;
 
   function resolveToken(): string | undefined {
-    return options.token ?? readStoredToken();
+    return options.token ?? readStoredTokenSafely(TOKEN_STORAGE_KEY);
   }
 
   async function request<T>(path: string, init?: RequestInit): Promise<ProposalsApiResult<T>> {
@@ -158,6 +153,7 @@ export function createProposalsClient(options: ProposalsClientOptions = {}): Pro
     } catch {
       body = null;
     }
+    emitIfSessionExpired(response.status, body);
     if (isEnvelope<T>(body)) {
       return body;
     }

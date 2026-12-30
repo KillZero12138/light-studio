@@ -7,6 +7,7 @@
  * - 统一解包 `StudioEnvelope`（`{ ok: true, value }` / `{ ok: false, errorKind }`）。
  */
 
+import { emitIfSessionExpired, readStoredTokenSafely } from './session-expired.js';
 import type { ApiFailure, ApiResult } from './types.js';
 
 export type SafetyTierView = 'auto' | 'tiered' | 'staging';
@@ -120,17 +121,6 @@ export interface OnboardingClient {
 
 const TOKEN_STORAGE_KEY = 'psb.studio.token';
 
-function readStoredToken(): string | undefined {
-  if (typeof sessionStorage === 'undefined') {
-    return undefined;
-  }
-  try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function readJsonSafe(response: Response): Promise<unknown> {
   try {
     return (await response.json()) as unknown;
@@ -172,36 +162,12 @@ function parseContentDispositionFilename(header: string | null): string | undefi
   return undefined;
 }
 
-function emitIfSessionExpired(status: number, body: unknown): void {
-  if (
-    status !== 401 ||
-    typeof window === 'undefined' ||
-    typeof body !== 'object' ||
-    body === null
-  ) {
-    return;
-  }
-  const candidate = body as {
-    readonly ok?: unknown;
-    readonly errorKind?: unknown;
-    readonly reason?: unknown;
-    readonly precondition?: { readonly reason?: unknown };
-  };
-  if (
-    candidate.ok === false &&
-    candidate.errorKind === 'precondition' &&
-    (candidate.reason === 'session' || candidate.precondition?.reason === 'session')
-  ) {
-    window.dispatchEvent(new CustomEvent('psb:session-expired'));
-  }
-}
-
 export function createOnboardingClient(options: OnboardingClientOptions = {}): OnboardingClient {
   const doFetch = options.fetchImpl ?? fetch;
 
   function buildHeaders(extra?: Record<string, string>): Headers {
     const headers = new Headers(extra);
-    const activeToken = options.token ?? readStoredToken();
+    const activeToken = options.token ?? readStoredTokenSafely(TOKEN_STORAGE_KEY);
     if (activeToken !== undefined) {
       headers.set('x-psb-token', activeToken);
     }

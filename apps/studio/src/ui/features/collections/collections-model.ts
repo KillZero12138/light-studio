@@ -251,3 +251,54 @@ export function moveWorkInList(
   next[swapIndex] = a;
   return next;
 }
+
+export interface PendingExpandRequest {
+  readonly seq: number;
+  readonly parentId: string;
+}
+
+/** 生成下一次提交后待展开父合集请求（递增 seq 确保 StrictMode 不重复触发）。 */
+export function queuePendingExpand(
+  previous: PendingExpandRequest | null,
+  parentId: string,
+): PendingExpandRequest | null {
+  if (parentId === '') {
+    return previous;
+  }
+  return { seq: (previous?.seq ?? 0) + 1, parentId };
+}
+
+/** 在切换 opSaving 结束并清空弹窗状态之前，解析本次移动需要展开的目标父合集。 */
+export function resolveReparentExpandTarget(input: {
+  readonly reparentModalOpen: boolean;
+  readonly submittedReparentTarget: string | null;
+  readonly reparentDraft: string;
+}): string | null {
+  if (!input.reparentModalOpen) {
+    return null;
+  }
+  const expandTarget = input.submittedReparentTarget ?? input.reparentDraft;
+  return expandTarget === '' ? null : expandTarget;
+}
+
+/** 若待展开父合集处于折叠状态，按受控回调或本地状态展开一次。 */
+export function flushPendingExpand(input: {
+  readonly pendingExpand: PendingExpandRequest | null;
+  readonly flushedSeq: number;
+  readonly collapsedIds: ReadonlySet<string>;
+  readonly onToggleCollapse?: (parentId: string) => void;
+  readonly onExpandLocal: (parentId: string) => void;
+}): number {
+  const { pendingExpand } = input;
+  if (pendingExpand === null || pendingExpand.seq === input.flushedSeq) {
+    return input.flushedSeq;
+  }
+  if (pendingExpand.parentId !== '' && input.collapsedIds.has(pendingExpand.parentId)) {
+    if (input.onToggleCollapse !== undefined) {
+      input.onToggleCollapse(pendingExpand.parentId);
+    } else {
+      input.onExpandLocal(pendingExpand.parentId);
+    }
+  }
+  return pendingExpand.seq;
+}

@@ -297,8 +297,8 @@ const DEPLOY_SYNC_COPY: Readonly<Record<Locale, DeploySyncCopy>> = {
       ossBucket: '儲存桶名稱',
       ossPrefix: '子目錄前綴（可選）',
       ossCustomDomain: '自訂網域（建議填寫）',
-      ossAkId: '访问密钥编号（AccessKey ID）',
-      ossAkSecret: '访问密钥（AccessKey Secret）',
+      ossAkId: '存取金鑰編號（AccessKey ID）',
+      ossAkSecret: '存取金鑰（AccessKey Secret）',
       customDomainOptional: '自訂網域（可選）',
     },
     vault: {
@@ -434,8 +434,8 @@ const DEPLOY_SYNC_COPY: Readonly<Record<Locale, DeploySyncCopy>> = {
       ossBucket: 'Bucket name',
       ossPrefix: 'Key prefix (optional)',
       ossCustomDomain: 'Custom domain (recommended)',
-      ossAkId: '访问密钥编号（AccessKey ID）',
-      ossAkSecret: '访问密钥（AccessKey Secret）',
+      ossAkId: 'AccessKey ID',
+      ossAkSecret: 'AccessKey Secret',
       customDomainOptional: 'Custom domain (optional)',
     },
     vault: {
@@ -572,8 +572,8 @@ const DEPLOY_SYNC_COPY: Readonly<Record<Locale, DeploySyncCopy>> = {
       ossBucket: 'バケット名',
       ossPrefix: 'パスプレフィックス（任意）',
       ossCustomDomain: 'カスタムドメイン（推奨）',
-      ossAkId: '访问密钥编号（AccessKey ID）',
-      ossAkSecret: '访问密钥（AccessKey Secret）',
+      ossAkId: 'アクセスキー ID（AccessKey ID）',
+      ossAkSecret: 'アクセスキーシークレット（AccessKey Secret）',
       customDomainOptional: 'カスタムドメイン（任意）',
     },
     vault: {

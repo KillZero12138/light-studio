@@ -13,6 +13,7 @@ import {
   CheckIcon,
   CircleIcon,
   CloseIcon,
+  ESCAPE_LAYER_PRIORITY,
   EditIcon,
   FocusTargetIcon,
   GridIcon,
@@ -25,6 +26,7 @@ import {
   StarIcon,
   TrashIcon,
   ZoomInIcon,
+  useEscapeLayer,
   useFluidTabIndicator,
 } from '@psb/ui-kit';
 
@@ -724,21 +726,11 @@ export function MediaHostPage(props: MediaHostPageProps): ReactElement {
     }
   }, [batchMetaOpen]);
 
-  useEffect(() => {
-    if (trashTarget === null || typeof window === 'undefined') {
-      return;
+  useEscapeLayer(trashTarget !== null, ESCAPE_LAYER_PRIORITY.modal, () => {
+    if (trashTarget !== null && !trashTarget.deleting) {
+      setTrashTarget(null);
     }
-    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
-      if (event.key === 'Escape' && !trashTarget.deleting) {
-        event.preventDefault();
-        setTrashTarget(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [trashTarget]);
+  });
 
   const canRevealInFolder =
     runtimeMode === 'desktop' &&

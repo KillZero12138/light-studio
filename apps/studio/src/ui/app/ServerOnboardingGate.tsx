@@ -4,8 +4,8 @@
  */
 import '../styles/onboarding.css';
 
-import { useId, useState } from 'react';
-import type { ChangeEvent, DragEvent, FormEvent, ReactElement } from 'react';
+import { useId, useRef, useState } from 'react';
+import type { ChangeEvent, DragEvent, FormEvent, KeyboardEvent, ReactElement } from 'react';
 import {
   BrandMark,
   FieldGroup,
@@ -51,6 +51,8 @@ export function ServerOnboardingGate(props: ServerOnboardingGateProps): ReactEle
   const restoreCopy = messages.settings;
   const extraCopy = getOnboardingCopy(lang);
   const fileInputId = useId();
+  const createTabRef = useRef<HTMLButtonElement | null>(null);
+  const restoreTabRef = useRef<HTMLButtonElement | null>(null);
 
   const [theme, setTheme] = useState<OnboardingTheme>(() => readOnboardingTheme());
   const [tab, setTab] = useState<OnboardingTab>(
@@ -86,6 +88,26 @@ export function ServerOnboardingGate(props: ServerOnboardingGateProps): ReactEle
     }
     setTab(next);
     setErrorText(null);
+  };
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (submitting) {
+      return;
+    }
+    let next: OnboardingTab | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      next = tab === 'create' ? 'restore' : 'create';
+    } else if (event.key === 'Home') {
+      next = 'create';
+    } else if (event.key === 'End') {
+      next = 'restore';
+    }
+    if (next === null) {
+      return;
+    }
+    event.preventDefault();
+    switchTab(next);
+    (next === 'create' ? createTabRef.current : restoreTabRef.current)?.focus();
   };
 
   const handleCreateSubmit = (event: FormEvent<HTMLFormElement>): void => {
@@ -239,31 +261,44 @@ export function ServerOnboardingGate(props: ServerOnboardingGateProps): ReactEle
         </div>
         <SurfaceCard title={text.title}>
           <div className="psb-onboarding-body">
-            <div className="psb-auth-mode-tabs" role="tablist">
+            <div
+              aria-orientation="horizontal"
+              className="psb-auth-mode-tabs"
+              onKeyDown={handleTabKeyDown}
+              role="tablist"
+            >
               <button
+                aria-controls="onboarding-panel-create"
                 aria-selected={tab === 'create'}
                 className="psb-button psb-button--secondary psb-mode-tab"
                 data-active={tab === 'create' ? 'true' : 'false'}
                 data-psb="onboarding-tab-create"
                 disabled={submitting}
+                id="onboarding-tab-create"
                 onClick={() => {
                   switchTab('create');
                 }}
+                ref={createTabRef}
                 role="tab"
+                tabIndex={tab === 'create' ? 0 : -1}
                 type="button"
               >
                 {text.tabCreate}
               </button>
               <button
+                aria-controls="onboarding-panel-restore"
                 aria-selected={tab === 'restore'}
                 className="psb-button psb-button--secondary psb-mode-tab"
                 data-active={tab === 'restore' ? 'true' : 'false'}
                 data-psb="onboarding-tab-restore"
                 disabled={submitting}
+                id="onboarding-tab-restore"
                 onClick={() => {
                   switchTab('restore');
                 }}
+                ref={restoreTabRef}
                 role="tab"
+                tabIndex={tab === 'restore' ? 0 : -1}
                 type="button"
               >
                 {text.tabRestore}
@@ -277,7 +312,13 @@ export function ServerOnboardingGate(props: ServerOnboardingGateProps): ReactEle
             )}
 
             {tab === 'create' ? (
-              <form className="psb-auth-form" onSubmit={handleCreateSubmit}>
+              <form
+                aria-labelledby="onboarding-tab-create"
+                className="psb-auth-form"
+                id="onboarding-panel-create"
+                onSubmit={handleCreateSubmit}
+                role="tabpanel"
+              >
                 <div className="psb-auth-two-cols">
                   <FieldGroup
                     htmlFor="psb-onboarding-site-name"
@@ -340,7 +381,13 @@ export function ServerOnboardingGate(props: ServerOnboardingGateProps): ReactEle
                 </button>
               </form>
             ) : (
-              <form className="psb-auth-form" onSubmit={handleRestoreSubmit}>
+              <form
+                aria-labelledby="onboarding-tab-restore"
+                className="psb-auth-form"
+                id="onboarding-panel-restore"
+                onSubmit={handleRestoreSubmit}
+                role="tabpanel"
+              >
                 <FieldGroup htmlFor={fileInputId} label={text.restoreFileLabel} required>
                   <div
                     className={dragActive ? 'psb-onb-dropzone is-dragover' : 'psb-onb-dropzone'}

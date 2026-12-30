@@ -84,7 +84,6 @@ import { resolveLocaleSwitcher, toDiagnosisViews, toProblemViews } from '../data
 import { RuntimeProvider } from '../data/runtime-context.js';
 import type { RuntimeContextValue } from '../data/runtime-context.js';
 import type {
-  ApiResult,
   AppDiagnostic,
   AuthModeView,
   ErrorKind,
@@ -109,6 +108,7 @@ import { TemplateLibraryPage } from '../features/template-library/TemplateLibrar
 import { TopbarPortal } from '../features/page-editor/TopbarPortal.js';
 import { WorkRouteDispatcher } from '../features/work-editor/WorkRouteDispatcher.js';
 import { createProposalsClient } from '../data/proposals-client.js';
+import { isSessionExpiredBody } from '../data/session-expired.js';
 import { MediaHostPage } from '../routes/MediaHostPage.js';
 import { NavigationPage } from '../routes/NavigationPage.js';
 import { PreviewPage } from '../routes/PreviewPage.js';
@@ -214,14 +214,7 @@ function navigateHash(hash: string): void {
 }
 
 function isSessionExpiredFailure(result: unknown): boolean {
-  if (typeof result !== 'object' || result === null) {
-    return false;
-  }
-  const candidate = result as Partial<ApiResult<unknown>>;
-  if (candidate.ok !== false || candidate.errorKind !== 'precondition') {
-    return false;
-  }
-  return candidate.precondition?.reason === 'session' || candidate.reason === 'session';
+  return isSessionExpiredBody(result);
 }
 
 const AUTH_EXEMPT_METHODS = new Set<keyof StudioClient>([
@@ -653,6 +646,7 @@ export function StudioApp(props: StudioAppProps): ReactElement {
       }
       const next = readCurrentRoute();
       setRoute(next);
+      setProposalsDrawerOpen(false);
       if (next.page === 'pages' && next.pageId !== null) {
         setLastPageId(next.pageId);
       } else if (next.page !== 'pages') {
@@ -1173,6 +1167,9 @@ export function StudioApp(props: StudioAppProps): ReactElement {
         if (!isEventForBuildTask(event, current?.id ?? null)) {
           return;
         }
+        if (event.type === 'task.done' || event.type === 'preview.ready') {
+          buildTaskRef.current = null;
+        }
         setBuild((previous) => reduceBuildEvent(previous, event));
       },
       {
@@ -1183,7 +1180,10 @@ export function StudioApp(props: StudioAppProps): ReactElement {
           const prevStatus = prevSseStatusRef.current;
           prevSseStatusRef.current = nextStatus;
           setSseStatus(nextStatus);
-          if (prevStatus === 'reconnecting' && nextStatus === 'connected') {
+          if (
+            (prevStatus === 'reconnecting' || prevStatus === 'disconnected') &&
+            nextStatus === 'connected'
+          ) {
             void fetchSnapshot();
             const activeBuildId = buildTaskRef.current?.id ?? null;
             if (activeBuildId !== null && typeof client.taskStatus === 'function') {
@@ -1429,13 +1429,20 @@ export function StudioApp(props: StudioAppProps): ReactElement {
         const id = result.value.taskId;
         started.id = id;
         const buffered = started.events.splice(0);
-        setBuild(
-          buffered.reduce<BuildViewState>(
-            (state, event) =>
-              isEventForBuildTask(event, id) ? reduceBuildEvent(state, event) : state,
-            queued,
-          ),
+        const resolved = buffered.reduce<BuildViewState>(
+          (state, event) =>
+            isEventForBuildTask(event, id) ? reduceBuildEvent(state, event) : state,
+          queued,
         );
+        if (
+          buildTaskRef.current === started &&
+          (resolved.status === 'done' ||
+            resolved.status === 'failed' ||
+            buffered.some((event) => event.type === 'task.done' && event.taskId === id))
+        ) {
+          buildTaskRef.current = null;
+        }
+        setBuild(resolved);
         refreshPreview();
       })
       .catch(() => {
@@ -2181,7 +2188,10 @@ export function StudioApp(props: StudioAppProps): ReactElement {
                   collections={snapshot.data.collections ?? []}
                   onClose={() => setCommandPaletteOpen(false)}
                   onNavigate={(hash) => {
-                    setProposalsDrawerOpen(false);
+                    if (typeof window !== 'undefined' && window.location.hash === hash) {
+                      setProposalsDrawerOpen(false);
+                      return;
+                    }
                     navigateHash(hash);
                   }}
                   onOpenProposals={() => setProposalsDrawerOpen(true)}

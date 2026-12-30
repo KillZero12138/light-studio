@@ -48,8 +48,15 @@ import type {
 import { u3Copy } from '../library/u3-copy.js';
 import { useSafeAssetImageUrl } from '../library/use-safe-image.js';
 import { focalPointToObjectPosition } from '../media/media-adjustments-model.js';
-import { descendantIds, filterVisibleTreeRows, workLabel } from './collections-model.js';
-import type { CollectionTreeRow } from './collections-model.js';
+import {
+  descendantIds,
+  filterVisibleTreeRows,
+  flushPendingExpand,
+  queuePendingExpand,
+  resolveReparentExpandTarget,
+  workLabel,
+} from './collections-model.js';
+import type { CollectionTreeRow, PendingExpandRequest } from './collections-model.js';
 
 const UNASSIGNED_COLLECTION_ID = '__unassigned__';
 
@@ -527,31 +534,37 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
     readonly side: 'before' | 'after';
   } | null>(null);
 
-  const expandParentIfCollapsed = (parentId: string): void => {
-    if (parentId === '' || !collapsedIds.has(parentId)) {
-      return;
-    }
-    if (props.onToggleCollapse !== undefined) {
-      props.onToggleCollapse(parentId);
-      return;
-    }
-    setLocalCollapsed((prev) => {
-      if (!prev.has(parentId)) {
-        return prev;
+  const [pendingExpand, setPendingExpand] = useState<PendingExpandRequest | null>(null);
+  const expandParentIfCollapsedRef = useRef<(parentId: string) => void>(() => undefined);
+  useEffect(() => {
+    expandParentIfCollapsedRef.current = (parentId: string): void => {
+      if (parentId === '' || !collapsedIds.has(parentId)) {
+        return;
       }
-      const next = new Set(prev);
-      next.delete(parentId);
-      return next;
-    });
-  };
+      if (props.onToggleCollapse !== undefined) {
+        props.onToggleCollapse(parentId);
+        return;
+      }
+      setLocalCollapsed((prev) => {
+        if (!prev.has(parentId)) {
+          return prev;
+        }
+        const next = new Set(prev);
+        next.delete(parentId);
+        return next;
+      });
+    };
+  });
 
-  // 检测异步提交结束并自动收起弹窗（禁止在 effect 内同步 setState）
+  // 检测异步提交结束并自动收起弹窗；待展开父级先入队为 state，避免清弹窗后再读陈旧 ref
   const [prevCreating, setPrevCreating] = useState(props.creating);
   if (prevCreating !== props.creating) {
     setPrevCreating(props.creating);
     if (prevCreating && !props.creating && props.createError === null) {
       setCreateModalOpen(false);
-      expandParentIfCollapsed(props.createParentId);
+      if (props.createParentId !== '') {
+        setPendingExpand((prev) => queuePendingExpand(prev, props.createParentId));
+      }
     }
   }
 
@@ -562,14 +575,31 @@ export function CollectionsView(props: CollectionsViewProps): ReactElement {
       if (props.outcome?.kind === 'saved') {
         setRenameModalOpen(false);
         setReparentModalOpen(false);
-        const expandTarget = submittedReparentTarget ?? props.reparentDraft;
-        if (reparentModalOpen && expandTarget !== '') {
-          expandParentIfCollapsed(expandTarget);
+        const expandTarget = resolveReparentExpandTarget({
+          reparentModalOpen,
+          submittedReparentTarget,
+          reparentDraft: props.reparentDraft,
+        });
+        if (expandTarget !== null) {
+          setPendingExpand((prev) => queuePendingExpand(prev, expandTarget));
         }
       }
       setSubmittedReparentTarget(null);
     }
   }
+
+  const flushedExpandSeqRef = useRef(0);
+  useEffect(() => {
+    flushedExpandSeqRef.current = flushPendingExpand({
+      pendingExpand,
+      flushedSeq: flushedExpandSeqRef.current,
+      collapsedIds,
+      ...(props.onToggleCollapse !== undefined ? { onToggleCollapse: props.onToggleCollapse } : {}),
+      onExpandLocal: (parentId) => {
+        expandParentIfCollapsedRef.current(parentId);
+      },
+    });
+  }, [collapsedIds, pendingExpand, props.onToggleCollapse]);
 
   const currentSelectedId = props.selected?.id ?? null;
   const [prevSelectedId, setPrevSelectedId] = useState<string | null>(currentSelectedId);
@@ -2865,16 +2895,18 @@ function DeleteCollectionDialog(props: {
               <span>{extra.deletePromoteOption}</span>
             </label>
             {otherTargets.length > 0 ? (
-              <label className="del-col-radio">
-                <input
-                  checked={strategyKind === 'reparent'}
-                  disabled={props.readOnly || running}
-                  name="del-col-child-strategy"
-                  onChange={() => setStrategyKind('reparent')}
-                  type="radio"
-                  value="reparent"
-                />
-                <span>{extra.deleteReparentOption}</span>
+              <div className="del-col-radio-row">
+                <label className="del-col-radio">
+                  <input
+                    checked={strategyKind === 'reparent'}
+                    disabled={props.readOnly || running}
+                    name="del-col-child-strategy"
+                    onChange={() => setStrategyKind('reparent')}
+                    type="radio"
+                    value="reparent"
+                  />
+                  <span>{extra.deleteReparentOption}</span>
+                </label>
                 <Select
                   className="del-col-target-select"
                   disabled={props.readOnly || running || strategyKind !== 'reparent'}
@@ -2887,7 +2919,7 @@ function DeleteCollectionDialog(props: {
                   size="sm"
                   value={resolvedTargetId}
                 />
-              </label>
+              </div>
             ) : null}
             <label className="del-col-radio">
               <input
@@ -2957,6 +2989,7 @@ function NativeModalDialog(props: {
     if (element === null) {
       return;
     }
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!element.open && typeof element.showModal === 'function') {
       try {
         element.showModal();
@@ -2964,6 +2997,18 @@ function NativeModalDialog(props: {
         // 测试环境若未完全实现 showModal，保持挂载降级
       }
     }
+    return () => {
+      if (element.open && typeof element.close === 'function') {
+        try {
+          element.close();
+        } catch {
+          // 忽略测试环境或已卸载节点关闭异常
+        }
+      }
+      if (opener !== null && opener.isConnected) {
+        opener.focus();
+      }
+    };
   }, [props.open]);
 
   if (!props.open || typeof document === 'undefined') {

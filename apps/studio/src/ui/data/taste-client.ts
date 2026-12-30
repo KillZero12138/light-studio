@@ -7,6 +7,7 @@
  * - 统一解包 `StudioEnvelope`（`{ ok: true, value }` / `{ ok: false, errorKind }`）。
  */
 
+import { emitIfSessionExpired, readStoredTokenSafely } from './session-expired.js';
 import type { ApiFailure, ApiResult } from './types.js';
 
 export type TasteSpacingPreferenceView = 'airy' | 'dense' | 'spacious';
@@ -50,17 +51,6 @@ export interface TasteClient {
 
 const TOKEN_STORAGE_KEY = 'psb.studio.token';
 
-function readStoredToken(): string | undefined {
-  if (typeof sessionStorage === 'undefined') {
-    return undefined;
-  }
-  try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 async function readJsonSafe(response: Response): Promise<unknown> {
   try {
     return (await response.json()) as unknown;
@@ -92,7 +82,7 @@ export function createTasteClient(options: TasteClientOptions = {}): TasteClient
 
   function buildHeaders(extra?: Record<string, string>): Headers {
     const headers = new Headers(extra);
-    const activeToken = options.token ?? readStoredToken();
+    const activeToken = options.token ?? readStoredTokenSafely(TOKEN_STORAGE_KEY);
     if (activeToken !== undefined) {
       headers.set('x-psb-token', activeToken);
     }
@@ -116,6 +106,7 @@ export function createTasteClient(options: TasteClientOptions = {}): TasteClient
       return failure('env');
     }
     const body = await readJsonSafe(response);
+    emitIfSessionExpired(response.status, body);
     if (isEnvelope<T>(body)) {
       return body;
     }

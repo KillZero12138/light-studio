@@ -11,6 +11,7 @@
  *   删除；界面单测的数据源在 tests/unit/studio/ui/client-fixture.ts）。
  */
 import type { BuildEvent } from './build-events.js';
+import { emitIfSessionExpired, readStoredTokenSafely } from './session-expired.js';
 import type {
   BlockManifestView,
   CompositionView,
@@ -444,14 +445,7 @@ const TOKEN_STORAGE_KEY = 'psb.studio.token';
 
 export function createHttpClient(options: HttpClientOptions = {}): StudioClient {
   const doFetch = options.fetchImpl ?? fetch;
-  let token: string | undefined = options.token ?? readStoredToken();
-
-  function readStoredToken(): string | undefined {
-    if (typeof sessionStorage === 'undefined') {
-      return undefined;
-    }
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? undefined;
-  }
+  let token: string | undefined = options.token ?? readStoredTokenSafely(TOKEN_STORAGE_KEY);
 
   async function request<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
     const headers = new Headers(init?.headers);
@@ -895,17 +889,8 @@ export function createHttpClient(options: HttpClientOptions = {}): StudioClient 
             if (response.status === 401 || response.status === 403) {
               if (response.status === 401) {
                 try {
-                  const errBody = (await response.json()) as {
-                    readonly precondition?: { readonly reason?: string };
-                    readonly reason?: string;
-                  };
-                  if (
-                    (errBody?.precondition?.reason === 'session' ||
-                      errBody?.reason === 'session') &&
-                    typeof window !== 'undefined'
-                  ) {
-                    window.dispatchEvent(new Event('psb:session-expired'));
-                  }
+                  const errBody: unknown = await response.json();
+                  emitIfSessionExpired(response.status, errBody);
                 } catch {
                   // ignore non-JSON 401 bodies
                 }

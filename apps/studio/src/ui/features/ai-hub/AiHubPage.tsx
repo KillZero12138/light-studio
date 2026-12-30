@@ -1358,8 +1358,9 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
           <div className="psb-ai-tokens" data-psb="ai-tokens-panel">
             <div className="psb-ai-form-grid">
               <div className="psb-ai-field">
-                <label htmlFor="ai-token-scope">{copy.tokenScopeLabel}</label>
+                <span id="ai-token-scope-label">{copy.tokenScopeLabel}</span>
                 <Select
+                  ariaHidden
                   className="psb-ai-sr-mirror"
                   dataPsb="ai-token-scope-select"
                   disabled={readOnly || tokenBusy}
@@ -1371,10 +1372,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                     { value: 'read-only', label: copy.tokenScopeReadOnly },
                     { value: 'read-write', label: copy.tokenScopeReadWrite },
                   ]}
+                  tabIndex={-1}
                   value={tokenScope}
                 />
                 <div
-                  aria-label={copy.tokenScopeLabel}
+                  aria-labelledby="ai-token-scope-label"
                   className="psb-ai-seg-strip"
                   role="radiogroup"
                 >
@@ -1405,8 +1407,9 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                 </div>
               </div>
               <div className="psb-ai-field">
-                <label htmlFor="ai-token-expiry">{copy.tokenExpiryLabel}</label>
+                <span id="ai-token-expiry-label">{copy.tokenExpiryLabel}</span>
                 <Select
+                  ariaHidden
                   className="psb-ai-sr-mirror"
                   dataPsb="ai-token-expiry-select"
                   disabled={readOnly || tokenBusy}
@@ -1425,10 +1428,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                             ? copy.tokenExpiry30d
                             : copy.tokenExpiry90d,
                   }))}
+                  tabIndex={-1}
                   value={tokenExpiryPreset}
                 />
                 <div
-                  aria-label={copy.tokenExpiryLabel}
+                  aria-labelledby="ai-token-expiry-label"
                   className="psb-ai-seg-strip"
                   role="radiogroup"
                 >
@@ -1904,8 +1908,9 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
 
           <div className="psb-ai-taste-grid">
             <div className="psb-ai-field">
-              <label htmlFor="taste-spacing">{copy.tasteSpacingLabel}</label>
+              <span id="taste-spacing-label">{copy.tasteSpacingLabel}</span>
               <Select
+                ariaHidden
                 className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-spacing"
                 disabled={readOnly || tasteStatus === 'saving'}
@@ -1919,10 +1924,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                   value: opt,
                   label: copy.tasteSpacingOptions[opt],
                 }))}
+                tabIndex={-1}
                 value={tasteSpacing}
               />
               <div
-                aria-label={copy.tasteSpacingLabel}
+                aria-labelledby="taste-spacing-label"
                 className="psb-ai-specimen-grid"
                 data-psb="ai-taste-spacing-cards"
                 role="radiogroup"
@@ -1955,8 +1961,9 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
             </div>
 
             <div className="psb-ai-field">
-              <label htmlFor="taste-tone">{copy.tasteToneLabel}</label>
+              <span id="taste-tone-label">{copy.tasteToneLabel}</span>
               <Select
+                ariaHidden
                 className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-tone"
                 disabled={readOnly || tasteStatus === 'saving'}
@@ -1970,10 +1977,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                   value: opt,
                   label: copy.tasteToneOptions[opt],
                 }))}
+                tabIndex={-1}
                 value={tasteTone}
               />
               <div
-                aria-label={copy.tasteToneLabel}
+                aria-labelledby="taste-tone-label"
                 className="psb-ai-specimen-grid"
                 data-psb="ai-taste-tone-cards"
                 role="radiogroup"
@@ -2006,8 +2014,9 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
             </div>
 
             <div className="psb-ai-field">
-              <label htmlFor="taste-voice">{copy.tasteVoiceLabel}</label>
+              <span id="taste-voice-label">{copy.tasteVoiceLabel}</span>
               <Select
+                ariaHidden
                 className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-voice"
                 disabled={readOnly || tasteStatus === 'saving'}
@@ -2021,10 +2030,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                   value: opt,
                   label: copy.tasteVoiceOptions[opt],
                 }))}
+                tabIndex={-1}
                 value={tasteVoice}
               />
               <div
-                aria-label={copy.tasteVoiceLabel}
+                aria-labelledby="taste-voice-label"
                 className="psb-ai-specimen-grid"
                 data-psb="ai-taste-voice-cards"
                 role="radiogroup"
@@ -2057,8 +2067,9 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
             </div>
 
             <div className="psb-ai-field">
-              <label htmlFor="taste-watermark">{copy.tasteWatermarkLabel}</label>
+              <span id="taste-watermark-label">{copy.tasteWatermarkLabel}</span>
               <Select
+                ariaHidden
                 className="psb-ai-sr-mirror"
                 dataPsb="ai-taste-watermark"
                 disabled={readOnly || tasteStatus === 'saving'}
@@ -2072,10 +2083,11 @@ export function AiHubPage(props: AiHubPageProps): ReactElement {
                   value: opt,
                   label: copy.tasteWatermarkOptions[opt],
                 }))}
+                tabIndex={-1}
                 value={tasteWatermark}
               />
               <div
-                aria-label={copy.tasteWatermarkLabel}
+                aria-labelledby="taste-watermark-label"
                 className="psb-ai-specimen-grid"
                 data-psb="ai-taste-watermark-cards"
                 role="radiogroup"

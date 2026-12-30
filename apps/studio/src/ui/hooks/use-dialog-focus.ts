@@ -9,9 +9,36 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+function isInExternalSelectPopup(node: Element | null, root: HTMLElement): boolean {
+  if (node === null || root.contains(node)) {
+    return false;
+  }
+  return node.closest('[data-psb-select-popup="true"], [role="listbox"]') !== null;
+}
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('disabled')) {
+    return false;
+  }
+  if (el.hidden || el.closest('[hidden], [inert]') !== null) {
+    return false;
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    let cursor: HTMLElement | null = el;
+    while (cursor !== null) {
+      const style = window.getComputedStyle(cursor);
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return false;
+      }
+      cursor = cursor.parentElement;
+    }
+  }
+  return true;
+}
+
 function focusableElementsIn(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => el.getAttribute('aria-hidden') !== 'true' && !el.hasAttribute('disabled'),
+    isElementVisible,
   );
 }
 
@@ -45,6 +72,10 @@ export function useDialogFocus(containerRef: RefObject<HTMLElement | null>, acti
       if (root === null) {
         return;
       }
+      const current = document.activeElement;
+      if (current instanceof Element && isInExternalSelectPopup(current, root)) {
+        return;
+      }
       const focusables = focusableElementsIn(root);
       if (focusables.length === 0) {
         event.preventDefault();
@@ -53,7 +84,6 @@ export function useDialogFocus(containerRef: RefObject<HTMLElement | null>, acti
       }
       const first = focusables[0]!;
       const last = focusables[focusables.length - 1]!;
-      const current = document.activeElement;
       if (event.shiftKey) {
         if (current === first || !root.contains(current)) {
           event.preventDefault();

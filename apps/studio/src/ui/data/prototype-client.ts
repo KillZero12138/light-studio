@@ -4,6 +4,8 @@
  * - 提供清单、读写、检查、自动修复、转正、加入首页与预览 URL 构造。
  */
 
+import { emitIfSessionExpired, readStoredTokenSafely } from './session-expired.js';
+
 export type PrototypeStatusView = 'draft' | 'ready' | 'staged' | 'promoted';
 export type PrototypeTargetPageKindView = 'home' | 'gallery' | 'about' | 'detail-preset' | 'custom';
 export type PrototypeVerdictView = 'green' | 'yellow' | 'red';
@@ -153,13 +155,6 @@ export interface PrototypeClientOptions {
 
 const TOKEN_STORAGE_KEY = 'psb.studio.token';
 
-function readStoredToken(): string | undefined {
-  if (typeof sessionStorage === 'undefined') {
-    return undefined;
-  }
-  return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? undefined;
-}
-
 function isEnvelope<T>(body: unknown): body is PrototypeApiResult<T> {
   return typeof body === 'object' && body !== null && 'ok' in body && typeof body.ok === 'boolean';
 }
@@ -174,7 +169,7 @@ export function createPrototypeClient(options: PrototypeClientOptions = {}): Pro
   const doFetch = options.fetchImpl ?? fetch;
 
   function resolveToken(): string | undefined {
-    return options.token ?? readStoredToken();
+    return options.token ?? readStoredTokenSafely(TOKEN_STORAGE_KEY);
   }
 
   async function request<T>(path: string, init?: RequestInit): Promise<PrototypeApiResult<T>> {
@@ -195,6 +190,7 @@ export function createPrototypeClient(options: PrototypeClientOptions = {}): Pro
     } catch {
       body = null;
     }
+    emitIfSessionExpired(response.status, body);
     if (isEnvelope<T>(body)) {
       return body;
     }
