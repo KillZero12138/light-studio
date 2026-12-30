@@ -150,7 +150,7 @@ export async function resolveGitIndexLockPath(
       { env: queryEnv },
     );
     if (resolved.exitCode === 0 && resolved.stdout.trim() !== '') {
-      return resolved.stdout.trim();
+      return resolve(resolved.stdout.trim());
     }
   } catch {
     // 回退到默认路径，避免锁预检掩盖后续主错误。

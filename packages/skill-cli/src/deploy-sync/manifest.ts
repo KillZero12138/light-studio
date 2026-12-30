@@ -597,7 +597,9 @@ export function validateDeploySyncTarget(
   if (!OSS_BUCKET_RE.test(bucket.value!)) {
     return { ok: false, error: `非法的 OSS 存储桶名称：${bucket.value!}` };
   }
-  const prefix = checkCleanText('prefix', rec['prefix'], false, 120);
+  const rawOssPrefix =
+    typeof rec['prefix'] === 'string' ? rec['prefix'].replaceAll('\\', '/') : rec['prefix'];
+  const prefix = checkCleanText('prefix', rawOssPrefix, false, 120);
   if (!prefix.ok) return prefix;
   if (prefix.value !== undefined && prefix.value.includes('..')) {
     return { ok: false, error: 'prefix 不能包含 ..' };

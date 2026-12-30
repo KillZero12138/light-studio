@@ -213,13 +213,21 @@ function tryLoadOptionalPlaywright(): PlaywrightChromiumLike | null {
   return null;
 }
 
-export function findLocalHeadlessBrowser(
+export function findLocalHeadlessBrowsers(
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
-): LocalBrowserCandidate | null {
+): LocalBrowserCandidate[] {
+  const candidates: LocalBrowserCandidate[] = [];
+  const seenPaths = new Set<string>();
+  const pushCdp = (executablePath: string): void => {
+    const key = platform === 'win32' ? executablePath.toLowerCase() : executablePath;
+    if (seenPaths.has(key)) return;
+    seenPaths.add(key);
+    candidates.push({ kind: 'cdp', executablePath });
+  };
   for (const executablePath of candidateBrowserPaths(env, platform)) {
     if (existsSync(executablePath)) {
-      return { kind: 'cdp', executablePath };
+      pushCdp(executablePath);
     }
   }
   const pwChromium = tryLoadOptionalPlaywright();
@@ -228,17 +236,24 @@ export function findLocalHeadlessBrowser(
       try {
         const exe = pwChromium.executablePath();
         if (typeof exe === 'string' && exe.length > 0 && existsSync(exe)) {
-          return { kind: 'cdp', executablePath: exe };
+          pushCdp(exe);
         }
       } catch {
         // 若浏览器未下载到本地缓存则回退 launch 检测。
       }
     }
     if (typeof pwChromium.launch === 'function') {
-      return { kind: 'playwright', chromium: pwChromium };
+      candidates.push({ kind: 'playwright', chromium: pwChromium });
     }
   }
-  return null;
+  return candidates;
+}
+
+export function findLocalHeadlessBrowser(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): LocalBrowserCandidate | null {
+  return findLocalHeadlessBrowsers(env, platform)[0] ?? null;
 }
 
 function normalizeCaptureRequest(request: VisualCaptureRequest): {
@@ -1271,14 +1286,40 @@ export function resolveVisualCaptureProvider(
     }
   }
 
-  const localBrowser = findLocalHeadlessBrowser(env);
-  if (localBrowser !== null) {
+  const localBrowsers = findLocalHeadlessBrowsers(env);
+  if (localBrowsers.length > 0) {
     return {
       backend: 'headless-chromium',
-      capture: (request) =>
-        localBrowser.kind === 'cdp'
-          ? captureWithCdpBinary(localBrowser.executablePath, request)
-          : captureWithPlaywrightFallback(localBrowser.chromium, request),
+      capture: async (request) => {
+        const targetError = validateCaptureTarget(request);
+        if (targetError !== null) {
+          return {
+            available: false,
+            backend: 'headless-chromium',
+            viewports: [],
+            reason: targetError,
+          };
+        }
+        let lastResult: Awaited<ReturnType<VisualCaptureProvider['capture']>> | null = null;
+        for (const candidate of localBrowsers) {
+          const result =
+            candidate.kind === 'cdp'
+              ? await captureWithCdpBinary(candidate.executablePath, request)
+              : await captureWithPlaywrightFallback(candidate.chromium, request);
+          if (result.available) {
+            return result;
+          }
+          lastResult = result;
+        }
+        return (
+          lastResult ?? {
+            available: false,
+            backend: 'unavailable',
+            viewports: [],
+            reason: 'no-capture-backend',
+          }
+        );
+      },
     };
   }
 
