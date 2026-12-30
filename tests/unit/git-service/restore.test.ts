@@ -7,7 +7,9 @@ import {
   APP_GIT_IDENTITY,
   GitServiceError,
   createGitService,
+  formatCommitMessage,
   gitAdd,
+  gitCommit,
   gitInit,
   gitLog,
   gitRestoreCommitForward,
@@ -321,5 +323,83 @@ describe('gitRestoreCommitForward', () => {
     expect(commitRes.exitCode).toBe(0);
     expect(await readFile(marker, 'utf8').catch(() => null)).toBeNull();
     await rm(hooksDir, { recursive: true, force: true });
+  });
+
+  it('detects index.lock inside a linked worktree gitdir for both gitCommit and gitRestoreCommitForward', async () => {
+    const mainRoot = await initRepo('worktree-main');
+    await writeFile(join(mainRoot, 'a.txt'), 'v1\n', 'utf8');
+    const c1 = await rawCommit(mainRoot, 'feat: v1');
+
+    const wtRoot = await makeOutsideRepoDir('git-restore-worktree-linked');
+    await rm(wtRoot, { recursive: true, force: true });
+    dirs.push(wtRoot);
+    const addWt = await runGit(mainRoot, ['worktree', 'add', '-b', 'wt-branch', wtRoot, c1]);
+    expect(addWt.exitCode).toBe(0);
+
+    const wtLockRes = await runGit(wtRoot, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-path',
+      'index.lock',
+    ]);
+    expect(wtLockRes.exitCode).toBe(0);
+    const wtLockPath = wtLockRes.stdout.trim();
+    expect(wtLockPath).not.toBe(join(wtRoot, '.git', 'index.lock'));
+    await writeFile(wtLockPath, 'held', 'utf8');
+
+    const restoreOutcome = await gitRestoreCommitForward(wtRoot, c1, APP_GIT_IDENTITY);
+    expect(restoreOutcome.ok).toBe(false);
+    if (!restoreOutcome.ok) {
+      expect(restoreOutcome.reason).toBe('index-lock');
+    }
+
+    const commitOutcome = await gitCommit(wtRoot, {
+      message: formatCommitMessage({
+        command: 'save',
+        summary: 'blocked by worktree index.lock',
+      }),
+      identity: APP_GIT_IDENTITY,
+    });
+    expect(commitOutcome.ok).toBe(false);
+    if (!commitOutcome.ok) {
+      expect(commitOutcome.diagnostics[0]?.code).toBe('git.lock_conflict');
+    }
+
+    await rm(wtLockPath, { force: true });
+  });
+
+  it('chunks large allowedPaths lists when syncing indexed files during dirty forward restore', async () => {
+    const root = await initRepo('chunk-ls-files');
+    await writeFile(join(root, 'base.txt'), 'v1\n', 'utf8');
+    const c1 = await rawCommit(root, 'feat: v1');
+
+    await writeFile(join(root, 'base.txt'), 'v2\n', 'utf8');
+    await rawCommit(root, 'feat: v2');
+
+    const manyDir = join(root, 'notes');
+    await mkdir(manyDir, { recursive: true });
+    const count = 220;
+    const prefix = 'n'.repeat(60);
+    await Promise.all(
+      Array.from({ length: count }, (_, idx) =>
+        writeFile(join(manyDir, `${prefix}-${String(idx).padStart(3, '0')}.txt`), `item-${idx}\n`),
+      ),
+    );
+    await writeFile(join(root, 'base.txt'), 'dirty\n', 'utf8');
+
+    const outcome = await gitRestoreCommitForward(root, c1, APP_GIT_IDENTITY);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.snapshotCommitId).not.toBeNull();
+    const snapTree = await runGit(root, [
+      'ls-tree',
+      '-r',
+      '--name-only',
+      outcome.snapshotCommitId!,
+    ]);
+    const snapFiles = snapTree.stdout.trim().split('\n').filter(Boolean);
+    expect(snapFiles).toHaveLength(count + 1);
+    expect(await readFile(join(root, 'base.txt'), 'utf8')).toBe('v1\n');
+    expect((await gitStatus(root)).ok).toBe(true);
   });
 });

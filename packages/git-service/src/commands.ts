@@ -15,7 +15,7 @@ import { indexLockConflictDiagnostic } from './diagnostics.js';
 import { GitServiceError } from './errors.js';
 import { resolveCommitIdentity, type CommitIdentity } from './identity.js';
 import { verifyOwnRepository } from './repo-guard.js';
-import { gitIndexLockPath, runGit, throwForFailure } from './run.js';
+import { resolveGitIndexLockPath, runGit, throwForFailure } from './run.js';
 import type { CommitEntry, CommitResult, GitStatus, Result } from './types.js';
 
 /**
@@ -183,7 +183,7 @@ export async function gitCommit(
   assertCommitMessage(input.message);
   await ensureOwnRepository(root, ['commit']);
 
-  const lockPath = gitIndexLockPath(root);
+  const lockPath = await resolveGitIndexLockPath(root);
   if (existsSync(lockPath)) {
     return { ok: false, diagnostics: [indexLockConflictDiagnostic(lockPath)] };
   }

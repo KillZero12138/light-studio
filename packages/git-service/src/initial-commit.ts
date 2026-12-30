@@ -515,7 +515,7 @@ async function holdCandidateRefs(
   const git = resolveGitExecutable({ ...process.env, ...(env ?? {}) });
   const child = spawn(
     git.command,
-    ['-c', 'core.quotepath=false', 'update-ref', '--no-deref', '--stdin'],
+    ['-c', 'core.quotepath=false', '-c', 'core.hooksPath=', 'update-ref', '--no-deref', '--stdin'],
     {
       cwd: root,
       env: { ...sanitizeGitEnv(process.env), ...(env ?? {}) },
@@ -653,7 +653,7 @@ async function promoteInitialCommit(
 ): Promise<PromotionOutcome> {
   const env = input.env;
   const git = resolveGitExecutable({ ...process.env, ...(env ?? {}) });
-  const argv: string[] = ['-c', 'core.quotepath=false'];
+  const argv: string[] = ['-c', 'core.quotepath=false', '-c', 'core.hooksPath='];
   for (const [key, value] of [
     ['user.name', input.identity.name],
     ['user.email', input.identity.email],

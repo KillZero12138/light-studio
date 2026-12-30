@@ -15,7 +15,17 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { mkdir, open, readFile, stat, type FileHandle } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import {
+  copyFile,
+  link,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  stat,
+  type FileHandle,
+} from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { dirname, resolve } from 'node:path';
 
@@ -389,6 +399,63 @@ async function readSessionMutexFile(file: string): Promise<SessionMutexReadState
   return { kind: 'valid', record };
 }
 
+async function restoreSessionMutexTombstone(
+  tombstone: string,
+  mutexFile: string,
+): Promise<boolean> {
+  try {
+    await link(tombstone, mutexFile);
+    return true;
+  } catch (error) {
+    const code = errnoCode(error);
+    if (code === 'EEXIST') {
+      return true;
+    }
+    if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'ENOSYS') {
+      return false;
+    }
+  }
+  try {
+    await copyFile(tombstone, mutexFile, fsConstants.COPYFILE_EXCL);
+    return true;
+  } catch (error) {
+    return errnoCode(error) === 'EEXIST';
+  }
+}
+
+type TombstoneReclaimResult = 'removed' | 'kept' | 'absent' | 'transient';
+
+async function tryReclaimSessionMutex(
+  mutexFile: string,
+  shouldReclaim: (moved: SessionMutexReadState) => boolean,
+): Promise<TombstoneReclaimResult> {
+  const tombstone = `${mutexFile}.reclaim-${process.pid}-${randomBytes(6).toString('hex')}`;
+  try {
+    await rename(mutexFile, tombstone);
+  } catch (error) {
+    const code = errnoCode(error);
+    if (code === 'ENOENT') return 'absent';
+    if (code !== null && TRANSIENT_FS_CODES.has(code)) return 'transient';
+    return 'kept';
+  }
+
+  let removeTombstone = false;
+  try {
+    const moved = await readSessionMutexFile(tombstone);
+    if (shouldReclaim(moved)) {
+      removeTombstone = true;
+      return 'removed';
+    }
+    // 移走后发现不是预期可回收项（例如竞态下刚被新进程换成存活锁）：原样放回且绝不覆盖他人新锁。
+    removeTombstone = await restoreSessionMutexTombstone(tombstone, mutexFile);
+    return 'kept';
+  } finally {
+    if (removeTombstone) {
+      await unlinkWithRetry(tombstone, { maxAttempts: 8, retryDelayMs: 50 }).catch(() => undefined);
+    }
+  }
+}
+
 async function releaseSessionWriteMutex(file: string, expectedToken: string): Promise<void> {
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const current = await readSessionMutexFile(file);
@@ -398,7 +465,14 @@ async function releaseSessionWriteMutex(file: string, expectedToken: string): Pr
       continue;
     }
     if (current.kind === 'valid' && current.record.token === expectedToken) {
-      await unlinkWithRetry(file, { maxAttempts: 8, retryDelayMs: 50 });
+      const outcome = await tryReclaimSessionMutex(
+        file,
+        (moved) => moved.kind === 'valid' && moved.record.token === expectedToken,
+      );
+      if (outcome === 'transient') {
+        await defaultSleep(25);
+        continue;
+      }
     }
     return;
   }
@@ -497,10 +571,13 @@ export async function withSessionWriteMutex<T>(
         const expired = now() - contender.record.acquiredAtMs >= staleMs;
         if ((deadLocal || expired) && staleReclaims < 5) {
           staleReclaims += 1;
-          const recheck = await readSessionMutexFile(mutexFile);
-          if (recheck.kind === 'valid' && recheck.record.token === contender.record.token) {
-            await unlinkWithRetry(mutexFile).catch(() => undefined);
-          }
+          await tryReclaimSessionMutex(mutexFile, (moved) => {
+            if (moved.kind !== 'valid') return false;
+            if (moved.record.token === contender.record.token) return true;
+            const movedDeadLocal = moved.record.host === localHost && !isPidAlive(moved.record.pid);
+            const movedExpired = now() - moved.record.acquiredAtMs >= staleMs;
+            return movedDeadLocal || movedExpired;
+          });
           continue;
         }
         if (now() >= deadline) {
@@ -517,10 +594,11 @@ export async function withSessionWriteMutex<T>(
           contender.mtimeMs === null ? 0 : Math.max(Date.now(), now()) - contender.mtimeMs;
         if (ageMs >= corruptGraceMs && staleReclaims < 5) {
           staleReclaims += 1;
-          const recheck = await readSessionMutexFile(mutexFile);
-          if (recheck.kind === 'empty' || recheck.kind === 'corrupt') {
-            await unlinkWithRetry(mutexFile).catch(() => undefined);
-          }
+          await tryReclaimSessionMutex(mutexFile, (moved) => {
+            if (moved.kind !== 'empty' && moved.kind !== 'corrupt') return false;
+            if (moved.mtimeMs === null) return false;
+            return Math.max(Date.now(), now()) - moved.mtimeMs >= corruptGraceMs;
+          });
           continue;
         }
         if (now() >= deadline) {

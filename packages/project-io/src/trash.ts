@@ -31,8 +31,8 @@
  * 是 `errorKind: 'precondition'`（无诊断 code），所以这里返回可判别的 union，不伪造 code。
  */
 
-import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
+import { lstat, mkdir, readFile, readdir, realpath } from 'node:fs/promises';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import type { Asset } from '@psb/core-schema';
 
 import { errorMessage, renameWithRetry, unlinkWithRetry, writeTextAtomic } from './atomic.js';
@@ -44,10 +44,12 @@ import {
   pagesDirPath,
   projectFilePath,
   trashContentEntityPath,
+  trashDirPath,
   trashManifestPath,
   worksDirPath,
 } from './paths.js';
 import { ID_PATTERN } from './project.js';
+import { isPathWithinRoot } from './project-blocks.js';
 import { readProjectDocument, writeProject, writeProjectV2 } from './project-file.js';
 
 /** 删除实体的类别（ADR-0038 manifest 的 `kind`；ADR-0118 扩展 `asset`）。 */
@@ -208,9 +210,227 @@ function idIsShaped(id: string): boolean {
   return ID_PATTERN.test(id);
 }
 
+function isAbsentError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function samePath(left: string, right: string): boolean {
+  const a = resolve(left);
+  const b = resolve(right);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isStrictlyWithin(parent: string, candidate: string): boolean {
+  return isPathWithinRoot(parent, candidate) && !samePath(parent, candidate);
+}
+
+async function assertNoSymlinkChain(root: string, segments: readonly string[]): Promise<boolean> {
+  let current = root;
+  for (const segment of segments) {
+    current = join(current, segment);
+    try {
+      const info = await lstat(current);
+      if (info.isSymbolicLink()) {
+        return false;
+      }
+    } catch (error) {
+      if (isAbsentError(error)) {
+        return true;
+      }
+      throw error;
+    }
+  }
+  return true;
+}
+
+type PathFenceResult = { readonly ok: true } | { readonly ok: false; readonly detail: string };
+
+async function checkTrashManifestSafe(root: string): Promise<PathFenceResult> {
+  try {
+    if (!(await assertNoSymlinkChain(root, ['.trash', 'manifest.json']))) {
+      return { ok: false, detail: 'path-escape: symlink in trash manifest path chain' };
+    }
+    const projectReal = await realpath(root);
+    const trashRoot = trashDirPath(root);
+    try {
+      const rootInfo = await lstat(trashRoot);
+      if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+        return { ok: false, detail: 'path-escape: .trash is not a regular directory' };
+      }
+      const trashRootReal = await realpath(trashRoot);
+      if (!isStrictlyWithin(projectReal, trashRootReal)) {
+        return { ok: false, detail: 'path-escape: .trash escapes project root' };
+      }
+      const manifestAbs = trashManifestPath(root);
+      try {
+        const manifestInfo = await lstat(manifestAbs);
+        if (manifestInfo.isSymbolicLink() || !manifestInfo.isFile()) {
+          return { ok: false, detail: 'path-escape: trash manifest is not a regular file' };
+        }
+        const manifestReal = await realpath(manifestAbs);
+        if (
+          !isStrictlyWithin(trashRootReal, manifestReal) ||
+          basename(manifestReal) !== 'manifest.json'
+        ) {
+          return { ok: false, detail: 'path-escape: trash manifest escapes .trash fence' };
+        }
+      } catch (error) {
+        if (!isAbsentError(error)) throw error;
+      }
+    } catch (error) {
+      if (!isAbsentError(error)) throw error;
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, detail: errorMessage(error) };
+  }
+}
+
+async function checkSourceFileSafe(
+  root: string,
+  subDir: 'works' | 'pages',
+  fileName: string,
+): Promise<PathFenceResult> {
+  try {
+    if (!(await assertNoSymlinkChain(root, ['content', subDir, fileName]))) {
+      return { ok: false, detail: 'path-escape: symlink in source content path chain' };
+    }
+    const projectReal = await realpath(root);
+    const dirAbs = subDir === 'works' ? worksDirPath(root) : pagesDirPath(root);
+    try {
+      const dirInfo = await lstat(dirAbs);
+      if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+        return { ok: false, detail: 'path-escape: source content dir is not a regular directory' };
+      }
+      const dirReal = await realpath(dirAbs);
+      if (!isStrictlyWithin(projectReal, dirReal)) {
+        return { ok: false, detail: 'path-escape: source content dir escapes project root' };
+      }
+      const fileAbs = join(dirAbs, fileName);
+      try {
+        const fileInfo = await lstat(fileAbs);
+        if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
+          return { ok: false, detail: 'path-escape: source content file is not a regular file' };
+        }
+        const fileReal = await realpath(fileAbs);
+        if (!isStrictlyWithin(dirReal, fileReal) || basename(fileReal) !== fileName) {
+          return { ok: false, detail: 'path-escape: source content file escapes content dir' };
+        }
+      } catch (error) {
+        if (!isAbsentError(error)) throw error;
+      }
+    } catch (error) {
+      if (!isAbsentError(error)) throw error;
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, detail: errorMessage(error) };
+  }
+}
+
+async function checkTrashPathContainment(
+  root: string,
+  entityDir: 'works' | 'collections' | 'pages',
+  fileName: string,
+): Promise<PathFenceResult> {
+  try {
+    if (!(await assertNoSymlinkChain(root, ['.trash', 'content', entityDir, fileName]))) {
+      return { ok: false, detail: 'path-escape: symlink in trash content path chain' };
+    }
+    const projectReal = await realpath(root);
+    const trashRoot = trashDirPath(root);
+    const contentRoot = join(trashRoot, 'content');
+    const entityRoot = trashContentEntityPath(root, entityDir);
+    const targetFile = join(entityRoot, fileName);
+
+    let trashRootReal: string;
+    try {
+      const info = await lstat(trashRoot);
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        return { ok: false, detail: 'path-escape: .trash is not a regular directory' };
+      }
+      trashRootReal = await realpath(trashRoot);
+      if (!isStrictlyWithin(projectReal, trashRootReal)) {
+        return { ok: false, detail: 'path-escape: .trash escapes project root' };
+      }
+    } catch (error) {
+      if (isAbsentError(error)) return { ok: true };
+      throw error;
+    }
+
+    try {
+      const contentInfo = await lstat(contentRoot);
+      if (contentInfo.isSymbolicLink() || !contentInfo.isDirectory()) {
+        return { ok: false, detail: 'path-escape: .trash/content is not a regular directory' };
+      }
+      const contentReal = await realpath(contentRoot);
+      if (!isStrictlyWithin(trashRootReal, contentReal)) {
+        return { ok: false, detail: 'path-escape: .trash/content escapes .trash fence' };
+      }
+    } catch (error) {
+      if (isAbsentError(error)) return { ok: true };
+      throw error;
+    }
+
+    let entityReal: string;
+    try {
+      const entityInfo = await lstat(entityRoot);
+      if (entityInfo.isSymbolicLink() || !entityInfo.isDirectory()) {
+        return { ok: false, detail: 'path-escape: trash entity dir is not a regular directory' };
+      }
+      entityReal = await realpath(entityRoot);
+      if (!isStrictlyWithin(trashRootReal, entityReal)) {
+        return { ok: false, detail: 'path-escape: trash entity dir escapes .trash fence' };
+      }
+    } catch (error) {
+      if (isAbsentError(error)) return { ok: true };
+      throw error;
+    }
+
+    try {
+      const targetInfo = await lstat(targetFile);
+      if (targetInfo.isSymbolicLink() || !targetInfo.isFile()) {
+        return { ok: false, detail: 'path-escape: trash target path is not a regular file' };
+      }
+      const targetReal = await realpath(targetFile);
+      if (!isStrictlyWithin(entityReal, targetReal) || basename(targetReal) !== fileName) {
+        return { ok: false, detail: 'path-escape: trash target escapes .trash/content fence' };
+      }
+    } catch (error) {
+      if (!isAbsentError(error)) throw error;
+    }
+
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, detail: errorMessage(error) };
+  }
+}
+
+async function ensureTrashContentTargetSafe(
+  root: string,
+  entityDir: 'works' | 'collections' | 'pages',
+  fileName: string,
+): Promise<PathFenceResult> {
+  const precheck = await checkTrashPathContainment(root, entityDir, fileName);
+  if (!precheck.ok) {
+    return precheck;
+  }
+  try {
+    await mkdir(trashContentEntityPath(root, entityDir), { recursive: true });
+  } catch (error) {
+    return { ok: false, detail: errorMessage(error) };
+  }
+  return checkTrashPathContainment(root, entityDir, fileName);
+}
+
 async function fileExists(path: string): Promise<boolean> {
   try {
-    return (await stat(path)).isFile();
+    const info = await lstat(path);
+    return !info.isSymbolicLink() && info.isFile();
   } catch {
     return false;
   }
@@ -263,6 +483,10 @@ export async function ensureTrashGitignoreLine(root: string): Promise<boolean> {
  * 无去向、不报错；删除路径上遇到损坏则拒绝删除（见 `appendTrashManifest`）。
  */
 export async function readTrashManifest(root: string): Promise<TrashManifestEntry[] | null> {
+  const fence = await checkTrashManifestSafe(root);
+  if (!fence.ok) {
+    return null;
+  }
   let text: string;
   try {
     text = await readFile(trashManifestPath(root), 'utf8');
@@ -343,6 +567,10 @@ async function ensureManifestHealthy(
 > {
   const manifestPath = trashManifestPath(root);
   const manifestRel = toPosix(relative(root, manifestPath));
+  const fence = await checkTrashManifestSafe(root);
+  if (!fence.ok) {
+    return { ok: false, path: manifestRel, detail: fence.detail };
+  }
   let existing: TrashManifestEntry[] | null;
   try {
     existing = await readTrashManifest(root);
@@ -392,6 +620,10 @@ export async function moveWorkToTrash(root: string, input: TrashInput): Promise<
   }
   const sourceFile = join(worksDirPath(root), `${input.id}.md`);
   const sourceRelative = toPosix(relative(root, sourceFile));
+  const sourceFence = await checkSourceFileSafe(root, 'works', `${input.id}.md`);
+  if (!sourceFence.ok) {
+    return { ok: false, reason: 'unreadable', path: sourceRelative, detail: sourceFence.detail };
+  }
   if (!(await fileExists(sourceFile))) {
     return { ok: false, reason: 'not-found', path: sourceRelative };
   }
@@ -457,6 +689,14 @@ export async function moveWorkToTrash(root: string, input: TrashInput): Promise<
   const prevCollections =
     owningCollections.length > 0 ? await readOptionalFileUtf8(collectionsFile) : null;
 
+  const trashDir = trashContentEntityPath(root, 'works');
+  const targetFile = join(trashDir, `${input.id}.md`);
+  const trashRelative = toPosix(relative(root, targetFile));
+  const trashPrecheck = await checkTrashPathContainment(root, 'works', `${input.id}.md`);
+  if (!trashPrecheck.ok) {
+    return { ok: false, reason: 'unreadable', path: trashRelative, detail: trashPrecheck.detail };
+  }
+
   let gitignoreChanged: boolean;
   try {
     gitignoreChanged = await ensureTrashGitignoreLine(root);
@@ -468,10 +708,11 @@ export async function moveWorkToTrash(root: string, input: TrashInput): Promise<
     changedPaths.push(GITIGNORE_FILE_NAME);
   }
 
-  const trashDir = trashContentEntityPath(root, 'works');
-  const targetFile = join(trashDir, `${input.id}.md`);
+  const trashFence = await ensureTrashContentTargetSafe(root, 'works', `${input.id}.md`);
+  if (!trashFence.ok) {
+    return { ok: false, reason: 'unreadable', path: trashRelative, detail: trashFence.detail };
+  }
   try {
-    await mkdir(trashDir, { recursive: true });
     await renameWithRetry(sourceFile, targetFile);
   } catch (error) {
     return { ok: false, reason: 'unreadable', path: sourceRelative, ...detail(error) };
@@ -500,7 +741,6 @@ export async function moveWorkToTrash(root: string, input: TrashInput): Promise<
     changedPaths.push(toPosix(relative(root, collectionsFile)));
   }
 
-  const trashRelative = toPosix(relative(root, targetFile));
   const references: TrashReferences = {
     collectionIds: sortedUnique(owningCollections.map((entry) => entry.id)),
     pageIds: [],
@@ -599,6 +839,19 @@ export async function moveCollectionToTrash(
   }
   const prevCollections = await readOptionalFileUtf8(collectionsFile);
 
+  const trashDir = trashContentEntityPath(root, 'collections');
+  const snapshotFile = join(trashDir, `${input.id}.json`);
+  const snapshotRelative = toPosix(relative(root, snapshotFile));
+  const trashPrecheck = await checkTrashPathContainment(root, 'collections', `${input.id}.json`);
+  if (!trashPrecheck.ok) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: snapshotRelative,
+      detail: trashPrecheck.detail,
+    };
+  }
+
   let gitignoreChanged: boolean;
   try {
     gitignoreChanged = await ensureTrashGitignoreLine(root);
@@ -610,11 +863,17 @@ export async function moveCollectionToTrash(
     changedPaths.push(GITIGNORE_FILE_NAME);
   }
 
-  const trashDir = trashContentEntityPath(root, 'collections');
-  const snapshotFile = join(trashDir, `${input.id}.json`);
   const prevSnapshot = await readOptionalFileUtf8(snapshotFile);
+  const trashFence = await ensureTrashContentTargetSafe(root, 'collections', `${input.id}.json`);
+  if (!trashFence.ok) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      path: snapshotRelative,
+      detail: trashFence.detail,
+    };
+  }
   try {
-    await mkdir(trashDir, { recursive: true });
     await writeTextAtomic(snapshotFile, canonicalJson(target.raw));
   } catch (error) {
     return { ok: false, reason: 'unreadable', path: collectionsRelative, ...detail(error) };
@@ -691,6 +950,10 @@ export async function movePageToTrash(root: string, input: TrashInput): Promise<
   }
   const sourceFile = join(pagesDirPath(root), `${input.id}.md`);
   const sourceRelative = toPosix(relative(root, sourceFile));
+  const sourceFence = await checkSourceFileSafe(root, 'pages', `${input.id}.md`);
+  if (!sourceFence.ok) {
+    return { ok: false, reason: 'unreadable', path: sourceRelative, detail: sourceFence.detail };
+  }
   if (!(await fileExists(sourceFile))) {
     return { ok: false, reason: 'not-found', path: sourceRelative };
   }
@@ -742,6 +1005,14 @@ export async function movePageToTrash(root: string, input: TrashInput): Promise<
   const projectFile = projectFilePath(root);
   const prevProject = navigationSlots.length > 0 ? await readOptionalFileUtf8(projectFile) : null;
 
+  const trashDir = trashContentEntityPath(root, 'pages');
+  const targetFile = join(trashDir, `${input.id}.md`);
+  const trashRelative = toPosix(relative(root, targetFile));
+  const trashPrecheck = await checkTrashPathContainment(root, 'pages', `${input.id}.md`);
+  if (!trashPrecheck.ok) {
+    return { ok: false, reason: 'unreadable', path: trashRelative, detail: trashPrecheck.detail };
+  }
+
   let gitignoreChanged: boolean;
   try {
     gitignoreChanged = await ensureTrashGitignoreLine(root);
@@ -753,10 +1024,11 @@ export async function movePageToTrash(root: string, input: TrashInput): Promise<
     changedPaths.push(GITIGNORE_FILE_NAME);
   }
 
-  const trashDir = trashContentEntityPath(root, 'pages');
-  const targetFile = join(trashDir, `${input.id}.md`);
+  const trashFence = await ensureTrashContentTargetSafe(root, 'pages', `${input.id}.md`);
+  if (!trashFence.ok) {
+    return { ok: false, reason: 'unreadable', path: trashRelative, detail: trashFence.detail };
+  }
   try {
-    await mkdir(trashDir, { recursive: true });
     await renameWithRetry(sourceFile, targetFile);
   } catch (error) {
     return { ok: false, reason: 'unreadable', path: sourceRelative, ...detail(error) };

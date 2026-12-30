@@ -392,5 +392,14 @@ describe('E1 site-runtime configurable 4-mode locale switcher', () => {
     expect(NEUTRAL_CHROME_CSS).toContain('position:sticky');
     expect(NEUTRAL_CHROME_CSS).toContain('text-decoration:none');
     expect(NEUTRAL_CHROME_CSS).toContain('body>.psb-neutral-footer:empty{display:none}');
+    expect(NEUTRAL_CHROME_CSS).toContain(
+      'body>.psb-neutral-header .psb-brand{display:inline-flex;align-items:center;gap:.55rem;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;',
+    );
+    expect(NEUTRAL_CHROME_CSS).toContain(
+      'body>.psb-neutral-header .psb-brand-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    );
+    expect(NEUTRAL_CHROME_CSS).toContain(
+      'body>.psb-neutral-header .psb-brand{font-size:.95rem;min-width:0;max-width:100%;flex-shrink:1}',
+    );
   });
 });

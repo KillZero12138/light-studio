@@ -20,7 +20,8 @@ vi.mock('../../../packages/git-service/node_modules/execa/index.js', () => ({
   execa: execaMock,
 }));
 
-import { GitServiceError, probeGit } from '../../../packages/git-service/src/index.js';
+import * as gitServiceExports from '../../../packages/git-service/src/index.js';
+import { GitServiceError, probeGit, runGit } from '../../../packages/git-service/src/index.js';
 
 const createdDirs: string[] = [];
 
@@ -107,5 +108,27 @@ describe('probeGit 共享 execa 辅助函数与错误区分', () => {
     expect(gitError.reason).toBe('git-failed');
     expect(gitError.message).toContain('git 子进程启动失败');
     expect(gitError.command).toEqual(['--exec-path']);
+  });
+
+  it('runGit 支持 skipDefaultConfig 与 stripFinalNewline，且公共出口未泄露内部辅助函数', async () => {
+    execaMock.mockResolvedValueOnce({ stdout: 'ok\n', stderr: '', exitCode: 0 });
+    await runGit(process.cwd(), ['status']);
+    expect(execaMock.mock.calls[0]?.[1]).toEqual([
+      '-c',
+      'core.quotepath=false',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'core.sshCommand=false',
+      '-c',
+      'core.hooksPath=',
+      '-c',
+      'diff.external=',
+      'status',
+    ]);
+    expect(execaMock.mock.calls[0]?.[2]).toMatchObject({ stripFinalNewline: false });
+
+    expect('runGitExeca' in gitServiceExports).toBe(false);
+    expect('resolveGitIndexLockPath' in gitServiceExports).toBe(false);
   });
 });

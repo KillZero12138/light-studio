@@ -7,8 +7,9 @@
  * 所以它们在候选阶段照常运行。没有任何命令层替身。
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import type * as ChildProcessModule from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -16,13 +17,297 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+type RefTxnMode =
+  | { readonly kind: 'committed-stall'; readonly syncDir: string }
+  | {
+      readonly kind: 'committed-stall-with-index-lock';
+      readonly syncDir: string;
+      readonly gitDir: string;
+    }
+  | { readonly kind: 'committed-delete-ref'; readonly syncDir: string; readonly refPath: string }
+  | { readonly kind: 'prepared-delay'; readonly delayMs: number }
+  | { readonly kind: 'prepared-stall'; readonly syncDir: string }
+  | { readonly kind: 'prepared-reject'; readonly message: string };
+
+const refTxnControl = vi.hoisted(() => ({
+  mode: null as RefTxnMode | null,
+  observedHooksDisabled: [] as boolean[],
+  cleanups: [] as Array<() => Promise<void>>,
+}));
+
+function watchForRelease(syncDir: string, onRelease: () => void): () => void {
+  const releaseFile = join(syncDir, 'release');
+  if (existsSync(releaseFile)) {
+    onRelease();
+    return () => undefined;
+  }
+  const timer = setInterval(() => {
+    if (existsSync(releaseFile)) {
+      clearInterval(timer);
+      onRelease();
+    }
+  }, 20);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+vi.mock('node:child_process', async (original) => {
+  const actual = await original<typeof ChildProcessModule>();
+  const wrapPromoteRefTxn = (
+    realChild: ChildProcessModule.ChildProcess,
+    mode: RefTxnMode,
+  ): ChildProcessModule.ChildProcess => {
+    const emitter = new EventEmitter();
+    const proxyStdin = new PassThrough();
+    const proxyStdout = new PassThrough();
+    const proxyStderr = new PassThrough();
+    let released = false;
+    let stopWatching: (() => void) | null = null;
+    let pendingRealExit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+    let exitEmitted = false;
+    let realStdoutBuf = '';
+    let stdinBuf = '';
+    let commitSent = false;
+    let prepareTriggered = false;
+    let afterCommitTriggered = false;
+
+    const emitExitOnce = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (exitEmitted) return;
+      exitEmitted = true;
+      stopWatching?.();
+      stopWatching = null;
+      proxyStdout.end();
+      proxyStderr.end();
+      emitter.emit('exit', code, signal);
+    };
+
+    const waitReleaseThenExit = (onReleaseAction?: () => void): void => {
+      if (released) return;
+      stopWatching = watchForRelease((mode as { readonly syncDir: string }).syncDir, () => {
+        if (released) return;
+        released = true;
+        onReleaseAction?.();
+        if (pendingRealExit !== null) {
+          emitExitOnce(pendingRealExit.code, pendingRealExit.signal);
+        } else {
+          try {
+            realChild.stdin?.write('abort\n');
+            realChild.stdin?.end();
+          } catch {
+            // ignore closed stdin
+          }
+          const killTimer = setTimeout(() => {
+            if (realChild.exitCode === null) realChild.kill();
+          }, 1_000);
+          killTimer.unref?.();
+          realChild.once('exit', (code, signal) => {
+            clearTimeout(killTimer);
+            emitExitOnce(code, signal);
+          });
+        }
+      });
+    };
+
+    refTxnControl.cleanups.push(async () => {
+      stopWatching?.();
+      stopWatching = null;
+      if (realChild.exitCode === null) {
+        try {
+          realChild.stdin?.write('abort\n');
+          realChild.stdin?.end();
+        } catch {
+          // ignore
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            realChild.kill();
+            resolve();
+          }, 1_000);
+          realChild.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      if (!exitEmitted) {
+        emitExitOnce(realChild.exitCode, realChild.signalCode);
+      }
+    });
+
+    realChild.stderr?.on('data', (chunk: Buffer | string) => {
+      proxyStderr.write(chunk);
+    });
+    realChild.stdin?.on('error', () => undefined);
+
+    realChild.stdout?.on('data', (chunk: Buffer | string) => {
+      const text = String(chunk);
+      realStdoutBuf += text;
+      if (mode.kind === 'prepared-delay' && realStdoutBuf.includes('prepare: ok')) {
+        if (!prepareTriggered) {
+          prepareTriggered = true;
+          const delayed = realStdoutBuf;
+          realStdoutBuf = '';
+          const timer = setTimeout(() => {
+            proxyStdout.write(delayed);
+          }, mode.delayMs);
+          timer.unref?.();
+        }
+        return;
+      }
+      if (mode.kind === 'prepared-stall' && realStdoutBuf.includes('prepare: ok')) {
+        if (!prepareTriggered) {
+          prepareTriggered = true;
+          writeFileSync(join(mode.syncDir, 'ready'), 'ready', 'utf8');
+          waitReleaseThenExit();
+        }
+        return;
+      }
+      if (mode.kind === 'prepared-reject' && realStdoutBuf.includes('prepare: ok')) {
+        if (!prepareTriggered) {
+          prepareTriggered = true;
+          try {
+            realChild.stdin?.write('abort\n');
+            realChild.stdin?.end();
+          } catch {
+            // ignore
+          }
+          proxyStderr.write(`${mode.message}\n`);
+          realChild.once('exit', () => emitExitOnce(1, null));
+        }
+        return;
+      }
+      proxyStdout.write(chunk);
+    });
+
+    realChild.once('error', (error) => {
+      stopWatching?.();
+      emitter.emit('error', error);
+    });
+
+    realChild.once('exit', (code, signal) => {
+      pendingRealExit = { code, signal };
+      if (mode.kind === 'prepared-reject' && prepareTriggered) {
+        emitExitOnce(1, null);
+        return;
+      }
+      if (
+        commitSent &&
+        !afterCommitTriggered &&
+        (mode.kind === 'committed-stall' ||
+          mode.kind === 'committed-stall-with-index-lock' ||
+          mode.kind === 'committed-delete-ref')
+      ) {
+        afterCommitTriggered = true;
+        if (mode.kind === 'committed-stall-with-index-lock') {
+          writeFileSync(
+            join(mode.gitDir, 'index.lock'),
+            'held by audit until ref deletion',
+            'utf8',
+          );
+        } else if (mode.kind === 'committed-delete-ref') {
+          rmSync(mode.refPath, { force: true });
+        }
+        writeFileSync(join(mode.syncDir, 'ready'), 'ready', 'utf8');
+        waitReleaseThenExit(() => {
+          if (mode.kind === 'committed-stall-with-index-lock') {
+            rmSync(join(mode.gitDir, 'index.lock'), { force: true });
+          }
+        });
+        return;
+      }
+      if (
+        (mode.kind === 'prepared-stall' ||
+          mode.kind === 'committed-stall' ||
+          mode.kind === 'committed-stall-with-index-lock' ||
+          mode.kind === 'committed-delete-ref') &&
+        (prepareTriggered || afterCommitTriggered) &&
+        !released
+      ) {
+        return;
+      }
+      emitExitOnce(code, signal);
+    });
+
+    proxyStdin.on('data', (chunk: Buffer | string) => {
+      const text = String(chunk);
+      stdinBuf += text;
+      if (/\bcommit\r?\n/u.test(stdinBuf)) {
+        commitSent = true;
+      }
+      if (mode.kind === 'prepared-reject' && /\babort\r?\n/u.test(stdinBuf)) {
+        return;
+      }
+      try {
+        realChild.stdin?.write(chunk);
+      } catch {
+        // ignore closed stdin
+      }
+    });
+    proxyStdin.on('end', () => {
+      try {
+        realChild.stdin?.end();
+      } catch {
+        // ignore
+      }
+    });
+
+    const proxy = Object.assign(emitter, {
+      stdin: proxyStdin,
+      stdout: proxyStdout,
+      stderr: proxyStderr,
+      kill: (signal?: NodeJS.Signals | number) => {
+        if (
+          (mode.kind === 'prepared-stall' ||
+            mode.kind === 'committed-stall' ||
+            mode.kind === 'committed-stall-with-index-lock' ||
+            mode.kind === 'committed-delete-ref') &&
+          !released
+        ) {
+          return true;
+        }
+        return realChild.kill(signal);
+      },
+    });
+    return proxy as unknown as ChildProcessModule.ChildProcess;
+  };
+
+  return {
+    ...actual,
+    spawn: ((...args: Parameters<typeof actual.spawn>) => {
+      const cmdArgs = Array.isArray(args[1]) ? args[1].map(String) : [];
+      const isRefTxn = cmdArgs.includes('update-ref') && cmdArgs.includes('--stdin');
+      if (isRefTxn) {
+        let hasHooksDisabled = false;
+        for (let i = 0; i < cmdArgs.length - 1; i += 1) {
+          if (cmdArgs[i] === '-c' && cmdArgs[i + 1] === 'core.hooksPath=') {
+            hasHooksDisabled = true;
+            break;
+          }
+        }
+        refTxnControl.observedHooksDisabled.push(hasHooksDisabled);
+      }
+      const realChild = actual.spawn(...args);
+      if (isRefTxn && cmdArgs.includes('-m') && refTxnControl.mode !== null) {
+        const mode = refTxnControl.mode;
+        refTxnControl.mode = null;
+        return wrapPromoteRefTxn(realChild, mode);
+      }
+      return realChild;
+    }) as typeof actual.spawn,
+  };
+});
+
+import { spawn, spawnSync } from 'node:child_process';
 
 import {
   formatCommitMessage,
@@ -55,9 +340,15 @@ let hookReadyFailure = '';
 beforeEach(() => {
   scene = new TestScene();
   hookReadyFailure = '';
+  refTxnControl.mode = null;
+  refTxnControl.observedHooksDisabled.length = 0;
 });
 
 afterEach(async () => {
+  refTxnControl.mode = null;
+  for (const cleanup of refTxnControl.cleanups.splice(0)) {
+    await cleanup();
+  }
   const pids = hookPids();
   const dirs = created.splice(0);
   // r110：Promise 收口不等于 Hook 退出。助手先等在飞 Promise，再收迟到 PID、
@@ -810,19 +1101,7 @@ describe('gitCreateInitialCommit', () => {
     const { paths, expected } = site(repo.root);
     const sync = join(repo.base, 'ref-sync');
     mkdirSync(sync);
-    repo.env['PSB_REF_SYNC'] = sync;
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = committed || exit 0',
-        'case "$(git rev-parse --absolute-git-dir 2>/dev/null)" in *psb-init-*) exit 0;; esac',
-        'touch "$PSB_REF_SYNC/ready"',
-        'while test ! -f "$PSB_REF_SYNC/release"; do sleep 0.02; done',
-        'exit 0',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = { kind: 'committed-stall', syncDir: sync };
 
     const pending = createInitial(repo.root, {
       message: MESSAGE,
@@ -858,19 +1137,7 @@ describe('gitCreateInitialCommit', () => {
 
     const sync = join(repo.base, 'ref-sync-owner');
     mkdirSync(sync);
-    repo.env['PSB_REF_SYNC'] = sync;
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = committed || exit 0',
-        'case "$(git rev-parse --absolute-git-dir 2>/dev/null)" in *psb-init-*) exit 0;; esac',
-        'touch "$PSB_REF_SYNC/ready"',
-        'while test ! -f "$PSB_REF_SYNC/release"; do sleep 0.02; done',
-        'exit 0',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = { kind: 'committed-stall', syncDir: sync };
 
     const pending = createInitial(repo.root, {
       message: MESSAGE,
@@ -912,22 +1179,11 @@ describe('gitCreateInitialCommit', () => {
 
     const sync = join(repo.base, 'ref-sync-index-lock');
     mkdirSync(sync);
-    repo.env['PSB_REF_SYNC'] = sync;
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = committed || exit 0',
-        'case "$(git rev-parse --absolute-git-dir 2>/dev/null)" in *psb-init-*) exit 0;; esac',
-        'dir=$(git rev-parse --absolute-git-dir) || exit 0',
-        'printf "held by audit until ref deletion" > "$dir/index.lock"',
-        'touch "$PSB_REF_SYNC/ready"',
-        'while test ! -f "$PSB_REF_SYNC/release"; do sleep 0.02; done',
-        'rm -f "$dir/index.lock"',
-        'exit 0',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = {
+      kind: 'committed-stall-with-index-lock',
+      syncDir: sync,
+      gitDir: join(repo.root, '.git'),
+    };
 
     const pending = createInitial(repo.root, {
       message: MESSAGE,
@@ -1028,17 +1284,7 @@ describe('gitCreateInitialCommit', () => {
   it('prepared 钩子延迟但在预算内放行：收到本次 prepare: ok 后正常提交一笔', async () => {
     const repo = makeRepo();
     const { paths, expected } = site(repo.root);
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = prepared || exit 0',
-        'case "$(git rev-parse --absolute-git-dir 2>/dev/null)" in *psb-init-*) exit 0;; esac',
-        'sleep 0.6',
-        'exit 0',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = { kind: 'prepared-delay', delayMs: 600 };
 
     const result = await createInitial(repo.root, {
       message: MESSAGE,
@@ -1061,19 +1307,7 @@ describe('gitCreateInitialCommit', () => {
     const { paths, expected } = site(repo.root);
     const sync = join(repo.base, 'ref-sync-prepared');
     mkdirSync(sync);
-    repo.env['PSB_REF_SYNC'] = sync;
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = prepared || exit 0',
-        'case "$(git rev-parse --absolute-git-dir 2>/dev/null)" in *psb-init-*) exit 0;; esac',
-        'touch "$PSB_REF_SYNC/ready"',
-        'while test ! -f "$PSB_REF_SYNC/release"; do sleep 0.02; done',
-        'exit 0',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = { kind: 'prepared-stall', syncDir: sync };
 
     const pending = createInitial(repo.root, {
       message: MESSAGE,
@@ -1104,19 +1338,7 @@ describe('gitCreateInitialCommit', () => {
 
     const sync = join(repo.base, 'ref-sync-prepared-owner');
     mkdirSync(sync);
-    repo.env['PSB_REF_SYNC'] = sync;
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = prepared || exit 0',
-        'case "$(git rev-parse --absolute-git-dir 2>/dev/null)" in *psb-init-*) exit 0;; esac',
-        'touch "$PSB_REF_SYNC/ready"',
-        'while test ! -f "$PSB_REF_SYNC/release"; do sleep 0.02; done',
-        'exit 0',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = { kind: 'prepared-stall', syncDir: sync };
 
     const pending = createInitial(repo.root, {
       message: MESSAGE,
@@ -1149,20 +1371,11 @@ describe('gitCreateInitialCommit', () => {
 
     const sync = join(repo.base, 'ref-sync-deleted');
     mkdirSync(sync);
-    repo.env['PSB_REF_SYNC'] = sync;
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = committed || exit 0',
-        'case "$(pwd -P 2>/dev/null)" in */psb-initial-commit-*/repo) ;; *) exit 0;; esac',
-        'rm .git/refs/heads/master || exit 0',
-        'touch "$PSB_REF_SYNC/ready"',
-        'while test ! -f "$PSB_REF_SYNC/release"; do sleep 0.02; done',
-        'exit 0',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = {
+      kind: 'committed-delete-ref',
+      syncDir: sync,
+      refPath: join(repo.root, '.git', 'refs', 'heads', 'master'),
+    };
 
     const pending = createInitial(repo.root, {
       message: MESSAGE,
@@ -1191,17 +1404,10 @@ describe('gitCreateInitialCommit', () => {
   it('prepare 阶段钩子拒绝提交：Git 正常失败且引用未写入，按未提交收尾', async () => {
     const repo = makeRepo();
     const { paths, expected } = site(repo.root);
-    await useHook(
-      repo,
-      'reference-transaction',
-      [
-        'test "$1" = prepared || exit 0',
-        'test -z "$GIT_DIR" || exit 0',
-        'printf "audit rejects prepared transaction\\n" >&2',
-        'exit 1',
-        '',
-      ].join('\n'),
-    );
+    refTxnControl.mode = {
+      kind: 'prepared-reject',
+      message: 'audit rejects prepared transaction',
+    };
 
     const result = await createInitial(repo.root, {
       message: MESSAGE,
@@ -1216,6 +1422,42 @@ describe('gitCreateInitialCommit', () => {
     expect(await headOf(repo)).toBeNull();
     expect(await git(repo, ['for-each-ref', 'refs/heads'])).toBe('');
     expect(existsSync(join(repo.root, 'project.json'))).toBe(true);
+  });
+
+  it('ABG-05：转正与索引引用锁禁用 core.hooksPath，仓库 reference-transaction 钩子绝不在真实 .git 目录执行', async () => {
+    const repo = makeRepo();
+    const { paths, expected } = site(repo.root);
+    const logFile = join(repo.base, 'ref-txn-gitdirs.txt').replaceAll('\\', '/');
+    await useHook(
+      repo,
+      'reference-transaction',
+      [
+        'dir=$(git rev-parse --absolute-git-dir 2>/dev/null || echo unknown)',
+        `printf "%s\\n" "$dir" >> "${logFile}"`,
+        'case "$dir" in *psb-init-*) exit 0;; esac',
+        'printf "should never run on real .git\\n" >&2',
+        'exit 1',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await createInitial(repo.root, {
+      message: MESSAGE,
+      paths,
+      expectedBlobs: expected,
+      identity: IDENTITY,
+      env: repo.env,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(refTxnControl.observedHooksDisabled.length).toBeGreaterThan(0);
+    expect(refTxnControl.observedHooksDisabled.every(Boolean)).toBe(true);
+    if (existsSync(logFile)) {
+      const recorded = readFileSync(logFile, 'utf8')
+        .split(/\r?\n/u)
+        .filter((line) => line !== '');
+      expect(recorded.every((line) => line.includes('psb-init-'))).toBe(true);
+    }
   });
 
   it('空路径清单或缺内容 ID 是编程错误', async () => {

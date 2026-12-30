@@ -39,6 +39,10 @@ export interface RunGitOptions {
   input?: string;
   /** 仅限隔离候选提交（ADR-0089 / D-261）允许运行仓库本地钩子；默认关闭。 */
   allowHooks?: boolean;
+  /** 跳过默认 `-c` 安全参数与仓库 `GIT_CEILING_DIRECTORIES`（仅供 `probeGit` 等无仓库命令使用）。 */
+  skipDefaultConfig?: boolean;
+  /** 是否剥离输出末尾换行符（默认 `false`）。 */
+  stripFinalNewline?: boolean;
 }
 
 /** 应用私有 Git 的解析结果。`bundled` 只用于文案/诊断，不改变调用方式。 */
@@ -133,6 +137,27 @@ export function gitIndexLockPath(root: string): string {
   return join(root, '.git', 'index.lock');
 }
 
+/** 通过 `git rev-parse --path-format=absolute --git-path index.lock` 解析真实索引锁路径（兼容链接工作树）。 */
+export async function resolveGitIndexLockPath(
+  root: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<string> {
+  const queryEnv: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: '0', ...env };
+  try {
+    const resolved = await runGit(
+      root,
+      ['rev-parse', '--path-format=absolute', '--git-path', 'index.lock'],
+      { env: queryEnv },
+    );
+    if (resolved.exitCode === 0 && resolved.stdout.trim() !== '') {
+      return resolved.stdout.trim();
+    }
+  } catch {
+    // 回退到默认路径，避免锁预检掩盖后续主错误。
+  }
+  return gitIndexLockPath(root);
+}
+
 /**
  * 跑一条 git 子命令，返回原始 stdout / stderr / 退出码。
  *
@@ -145,30 +170,34 @@ export async function runGit(
   options: RunGitOptions = {},
 ): Promise<GitRunResult> {
   const argv: string[] = [];
-  // 必须放在子命令之前：`-c` 是 git 的全局选项。
-  argv.push(
-    '-c',
-    'core.quotepath=false',
-    '-c',
-    'core.fsmonitor=false',
-    '-c',
-    'core.sshCommand=false',
-    ...(options.allowHooks === true ? [] : ['-c', 'core.hooksPath=']),
-    '-c',
-    'diff.external=',
-  );
+  if (options.skipDefaultConfig !== true) {
+    // 必须放在子命令之前：`-c` 是 git 的全局选项。
+    argv.push(
+      '-c',
+      'core.quotepath=false',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'core.sshCommand=false',
+      ...(options.allowHooks === true ? [] : ['-c', 'core.hooksPath=']),
+      '-c',
+      'diff.external=',
+    );
+  }
   for (const [key, value] of options.define ?? []) argv.push('-c', `${key}=${value}`);
   argv.push(...args);
 
   const git = resolveGitExecutable({ ...process.env, ...options.env });
-  const resolvedRoot = realpathOrResolve(root);
-  const ceiling = dirname(resolvedRoot);
-  const ceilingEnv: NodeJS.ProcessEnv =
-    ceiling !== resolvedRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
+  let ceilingEnv: NodeJS.ProcessEnv = {};
+  if (options.skipDefaultConfig !== true) {
+    const resolvedRoot = realpathOrResolve(root);
+    const ceiling = dirname(resolvedRoot);
+    ceilingEnv = ceiling !== resolvedRoot ? { GIT_CEILING_DIRECTORIES: ceiling } : {};
+  }
 
   try {
     const result = await execa(git.command, argv, {
-      cwd: root,
+      ...(options.skipDefaultConfig === true ? {} : { cwd: root }),
       // 数组参数 + 关掉 shell：路径里的空格、引号、`&` 都不会被解释。
       shell: false,
       reject: false,
@@ -177,7 +206,7 @@ export async function runGit(
       extendEnv: false,
       env: { ...sanitizeGitEnv(process.env), ...ceilingEnv, ...options.env },
       windowsHide: true,
-      stripFinalNewline: false,
+      stripFinalNewline: options.stripFinalNewline ?? false,
       ...(options.input === undefined ? {} : { input: options.input }),
     });
 
@@ -207,36 +236,6 @@ export function throwForFailure(args: readonly string[], result: GitRunResult): 
   });
 }
 
-async function runGitExeca(
-  git: ResolvedGit,
-  args: readonly string[],
-  childEnv: NodeJS.ProcessEnv,
-): Promise<GitRunResult> {
-  try {
-    const result = await execa(git.command, args, {
-      shell: false,
-      reject: false,
-      extendEnv: false,
-      env: childEnv,
-      windowsHide: true,
-      stripFinalNewline: true,
-    });
-    return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode ?? 0 };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new GitServiceError(
-        'git-not-found',
-        git.bundled ? `随包 Git 不可用：${git.command}` : 'PATH 上找不到 git 可执行文件',
-        { command: [...args], cause: error },
-      );
-    }
-    throw new GitServiceError('git-failed', `git 子进程启动失败: ${String(error)}`, {
-      command: [...args],
-      cause: error,
-    });
-  }
-}
-
 /**
  * 探测 git 是否可用（packages.md §5.4 `probeGit`）。
  *
@@ -247,17 +246,20 @@ async function runGitExeca(
  * 不返回 exe 路径，是因为 `execa` 不暴露解析结果，用 `where` 会引入 shell 依赖。
  */
 export async function probeGit(env?: NodeJS.ProcessEnv): Promise<Result<GitInfo>> {
-  const git = resolveGitExecutable({ ...process.env, ...env });
-  const childEnv = { ...sanitizeGitEnv(process.env), ...env };
+  const probeOptions: RunGitOptions = {
+    skipDefaultConfig: true,
+    stripFinalNewline: true,
+    ...(env === undefined ? {} : { env }),
+  };
 
-  const version = await runGitExeca(git, ['--version'], childEnv);
+  const version = await runGit(process.cwd(), ['--version'], probeOptions);
 
   const matched = /^git version (\S+)/.exec(version.stdout.trim());
   if (version.exitCode !== 0 || matched === null) {
     throw throwForFailure(['--version'], version);
   }
 
-  const execPath = await runGitExeca(git, ['--exec-path'], childEnv);
+  const execPath = await runGit(process.cwd(), ['--exec-path'], probeOptions);
   const execPathValue = execPath.exitCode === 0 ? execPath.stdout.trim() : '';
 
   return {

@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { GitServiceError } from './errors.js';
 import { APP_GIT_IDENTITY, resolveCommitIdentity, type CommitIdentity } from './identity.js';
 import { verifyOwnRepository } from './repo-guard.js';
-import { gitIndexLockPath, runGit, throwForFailure } from './run.js';
+import { resolveGitIndexLockPath, runGit, throwForFailure } from './run.js';
 
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,64}$/iu;
 const DEFAULT_MAX_DIFF_BYTES = 256 * 1024;
@@ -136,6 +136,62 @@ function truncateUtf8Safe(
   return { text: bytes.subarray(0, end).toString('utf8'), truncated: true };
 }
 
+const MAX_LS_FILES_CHUNK_CHARS = 12_000;
+const MAX_LS_FILES_CHUNK_ITEMS = 200;
+
+function chunkPathsByBudget(paths: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  let current: string[] = [];
+  let currentChars = 0;
+  for (const path of paths) {
+    const cost = path.length + 3;
+    if (
+      current.length > 0 &&
+      (current.length >= MAX_LS_FILES_CHUNK_ITEMS || currentChars + cost > MAX_LS_FILES_CHUNK_CHARS)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(path);
+    currentChars += cost;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+async function rollbackFailedRestore(
+  root: string,
+  parentHead: string,
+  restoredCommitId: string,
+  resetTree: boolean,
+): Promise<string[]> {
+  const issues: string[] = [];
+  const rollbackHead = await runGit(root, ['update-ref', 'HEAD', parentHead, restoredCommitId]);
+  if (rollbackHead.exitCode !== 0) {
+    issues.push(
+      `rollback HEAD failed: ${rollbackHead.stderr.trim() || `exit ${String(rollbackHead.exitCode)}`}`,
+    );
+    return issues;
+  }
+  if (!resetTree) {
+    return issues;
+  }
+  const mergeBack = await runGit(root, ['read-tree', '-m', '-u', restoredCommitId, parentHead]);
+  if (mergeBack.exitCode === 0) {
+    return issues;
+  }
+  const mergeErr = mergeBack.stderr.trim() || `exit ${String(mergeBack.exitCode)}`;
+  const resetBack = await runGit(root, ['read-tree', '--reset', '-u', parentHead]);
+  if (resetBack.exitCode !== 0) {
+    const resetErr = resetBack.stderr.trim() || `exit ${String(resetBack.exitCode)}`;
+    issues.push(`rollback tree failed: ${mergeErr}; reset fallback failed: ${resetErr}`);
+  }
+  return issues;
+}
+
 function isValidCommitHash(value: string): boolean {
   return typeof value === 'string' && COMMIT_HASH_PATTERN.test(value);
 }
@@ -231,7 +287,7 @@ export async function gitRestoreCommitForward(
     };
   }
 
-  const lockPath = gitIndexLockPath(root);
+  const lockPath = await resolveGitIndexLockPath(root);
   if (existsSync(lockPath)) {
     return { ok: false, reason: 'index-lock', detail: lockPath };
   }
@@ -364,14 +420,17 @@ export async function gitRestoreCommitForward(
           parentHead = snapshotCommitId;
 
           // 同步允许路径进真实索引（避免 read-tree -m -u 拒绝覆盖未暂存修改，同时不触碰排除路径的既有暂存）。
-          const lsIndexed = await runGit(root, ['ls-files', '-z', '--', ...allowedPaths], {
-            env: { GIT_OPTIONAL_LOCKS: '0' },
-          });
-          const indexedSet = new Set(
-            lsIndexed.exitCode === 0
-              ? lsIndexed.stdout.split('\u0000').filter((item) => item !== '')
-              : [],
-          );
+          const indexedSet = new Set<string>();
+          for (const pathChunk of chunkPathsByBudget(allowedPaths)) {
+            const lsIndexed = await runGit(root, ['ls-files', '-z', '--', ...pathChunk], {
+              env: { GIT_OPTIONAL_LOCKS: '0' },
+            });
+            if (lsIndexed.exitCode === 0) {
+              for (const item of lsIndexed.stdout.split('\u0000')) {
+                if (item !== '') indexedSet.add(item);
+              }
+            }
+          }
           const syncPaths = allowedPaths.filter(
             (rel) => indexedSet.has(rel) || existsSync(join(root, ...rel.split('/'))),
           );
@@ -428,11 +487,13 @@ export async function gitRestoreCommitForward(
   // 两树合并同步索引与工作区：删除新版新增文件、恢复旧版删除文件、保留 .gitignore 忽略文件零改动。
   const readTree = await runGit(root, ['read-tree', '-m', '-u', parentHead, restoredCommitId]);
   if (readTree.exitCode !== 0) {
-    await runGit(root, ['update-ref', 'HEAD', parentHead, restoredCommitId]);
+    const rollbackIssues = await rollbackFailedRestore(root, parentHead, restoredCommitId, false);
+    const baseDetail = readTree.stderr.trim() || `read-tree exit ${String(readTree.exitCode)}`;
     return {
       ok: false,
       reason: 'git-failed',
-      detail: readTree.stderr.trim(),
+      detail:
+        rollbackIssues.length === 0 ? baseDetail : `${baseDetail} (${rollbackIssues.join('; ')})`,
       ...(snapshotCommitId === null ? {} : { snapshotCommitId }),
     };
   }
@@ -448,11 +509,14 @@ export async function gitRestoreCommitForward(
       input: missingTracked.stdout,
     });
     if (checkoutMissing.exitCode !== 0) {
-      await runGit(root, ['update-ref', 'HEAD', parentHead, restoredCommitId]);
+      const rollbackIssues = await rollbackFailedRestore(root, parentHead, restoredCommitId, true);
+      const baseDetail =
+        checkoutMissing.stderr.trim() || `checkout-index exit ${String(checkoutMissing.exitCode)}`;
       return {
         ok: false,
         reason: 'git-failed',
-        detail: checkoutMissing.stderr.trim(),
+        detail:
+          rollbackIssues.length === 0 ? baseDetail : `${baseDetail} (${rollbackIssues.join('; ')})`,
         ...(snapshotCommitId === null ? {} : { snapshotCommitId }),
       };
     }

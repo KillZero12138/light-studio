@@ -6,7 +6,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -589,5 +589,77 @@ describe('ensureTrashGitignoreLine（ADR-0038 §2.2 幂等补行）', () => {
       expect(outcome.reason).toBe('referenced-by-page');
       expect(outcome.references?.pageIds).toEqual([ULID_ALT]);
     }
+  });
+
+  it('ABG-13：.trash/content/* 为指向仓外的软链/联接时，拒绝删除作品、合集与页面且不触碰仓外目录', async () => {
+    const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+    // 1. works
+    const workRoot = await makeRoot('symlink-works');
+    const outsideWorks = await makeTempDir('outside-works', dirs);
+    await seedWork(workRoot, singleWorkFront(ULID));
+    await mkdir(join(workRoot, '.trash', 'content'), { recursive: true });
+    await symlink(outsideWorks, join(workRoot, '.trash', 'content', 'works'), symlinkType);
+
+    const workOutcome = await moveWorkToTrash(workRoot, { id: ULID, deletedAt: DELETED_AT });
+    expect(workOutcome.ok).toBe(false);
+    if (!workOutcome.ok) {
+      expect(workOutcome.reason).toBe('unreadable');
+      expect(workOutcome.detail).toContain('path-escape');
+    }
+    expect(existsSync(join(workRoot, 'content', 'works', `${ULID}.md`))).toBe(true);
+    expect(existsSync(join(outsideWorks, `${ULID}.md`))).toBe(false);
+    expect(existsSync(join(workRoot, '.gitignore'))).toBe(false);
+
+    // 2. collections
+    const colRoot = await makeRoot('symlink-collections');
+    const outsideCols = await makeTempDir('outside-cols', dirs);
+    await seedCollections(colRoot, [
+      { id: COLLECTION_ID, parentId: null, name: '精选', order: 0, workIds: [] },
+    ]);
+    await mkdir(join(colRoot, '.trash', 'content'), { recursive: true });
+    await symlink(outsideCols, join(colRoot, '.trash', 'content', 'collections'), symlinkType);
+
+    const colOutcome = await moveCollectionToTrash(colRoot, {
+      id: COLLECTION_ID,
+      deletedAt: DELETED_AT,
+    });
+    expect(colOutcome.ok).toBe(false);
+    if (!colOutcome.ok) {
+      expect(colOutcome.reason).toBe('unreadable');
+      expect(colOutcome.detail).toContain('path-escape');
+    }
+    expect(existsSync(join(outsideCols, `${COLLECTION_ID}.json`))).toBe(false);
+    expect(existsSync(join(colRoot, '.gitignore'))).toBe(false);
+
+    // 3. pages
+    const pageRoot = await makeRoot('symlink-pages');
+    const outsidePages = await makeTempDir('outside-pages', dirs);
+    await seedPage(pageRoot, pageFront(ULID_ALT));
+    await mkdir(join(pageRoot, '.trash', 'content'), { recursive: true });
+    await symlink(outsidePages, join(pageRoot, '.trash', 'content', 'pages'), symlinkType);
+
+    const pageOutcome = await movePageToTrash(pageRoot, { id: ULID_ALT, deletedAt: DELETED_AT });
+    expect(pageOutcome.ok).toBe(false);
+    if (!pageOutcome.ok) {
+      expect(pageOutcome.reason).toBe('unreadable');
+      expect(pageOutcome.detail).toContain('path-escape');
+    }
+    expect(existsSync(join(pageRoot, 'content', 'pages', `${ULID_ALT}.md`))).toBe(true);
+    expect(existsSync(join(outsidePages, `${ULID_ALT}.md`))).toBe(false);
+
+    // 4. .trash root itself as symlink
+    const trashRoot = await makeRoot('symlink-root');
+    const outsideTrash = await makeTempDir('outside-trash', dirs);
+    await seedWork(trashRoot, singleWorkFront(ULID));
+    await symlink(outsideTrash, join(trashRoot, '.trash'), symlinkType);
+    expect(await readTrashManifest(trashRoot)).toBeNull();
+    const rootOutcome = await moveWorkToTrash(trashRoot, { id: ULID, deletedAt: DELETED_AT });
+    expect(rootOutcome.ok).toBe(false);
+    if (!rootOutcome.ok) {
+      expect(rootOutcome.reason).toBe('unreadable');
+      expect(rootOutcome.detail).toContain('path-escape');
+    }
+    expect(existsSync(join(trashRoot, 'content', 'works', `${ULID}.md`))).toBe(true);
   });
 });
