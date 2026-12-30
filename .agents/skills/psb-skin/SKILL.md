@@ -28,7 +28,7 @@ version: 4
    - **第 2 层 · 跨族重映射（`remap-blocks`）**：把页面官方板块按 `pageKinds`、已绑定内容兼容度与同分类映射至目标风格族，保留 `instanceId`、`surface` 与 `clickAction`；目标族无替代块时保留原块并固定源族引用，同时如实回报 `keptBlocks` 列表。
    - **第 3 层 · 整站起手重装（`rebuild-starter`）**：套用 5 套官方起手搭配之一，保留全部既有 `works` 与非空 `collections`，把旧页面安全归档（`withdrawn: true`）。
    - **回切保障**：每次换风格写前均在 `.studio/last-style-swap.json` 保留逐字节恢复快照，可在 Studio 一键原子恢复。
-   - **安全分级提醒**：默认 `tiered` 模式下，跨族重映射或起手重装会自动进入 `.studio/ai-proposals/` 提案待人审核，绝不绕过把关。
+   - **执行入口提醒**：`remap-blocks` 与 `rebuild-starter` 目前仅在 Studio 界面执行（每次写前生成 `.studio/last-style-swap.json` 快照供一键原子恢复），暂未提供对应的 MCP 工具或 CLI 命令；仅五维 `SiteTheme` 外观微调可通过 MCP `psb_update_site_theme` / `psb_style_and_protection` 完成。
 4. **专属样式或交互的正确出口**：
    - 严禁下载远程字体、严禁修改官方随包板块原稿、严禁写污染其他板块的全局 CSS。
    - 若用户需要官方 597 块之外的专属造型或轻量交互，先交 `psb-prototype` 打磨原型画稿，再交 `psb-custom-block` 落盘到 `blocks/<板块名>/<版本>/`。

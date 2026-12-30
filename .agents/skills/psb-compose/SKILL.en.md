@@ -21,7 +21,7 @@ version: 4
 1. **Check schema & focus first**: Run `psb content show` or read `psb://site/overview` and `psb://studio/selection` to inspect `schemaVersion` and current pages; keep v1 projects read-only compatible without silent migration.
 2. **Propose order & use 4-layer block discovery**:
    - Present at least two ordering options, each summarized in one sentence ("what visitors see first, then next"); if the user has a plan, follow theirs.
-   - For v2, discover compatible official blocks via MCP `psb_discover_blocks` / `psb_inspect_block` (supports real site photo previews) or Studio's block/composition library; select only blocks compatible with the active style family and `pageKind` (or validated `blocks/` custom blocks).
+   - For v2, discover compatible official blocks via MCP `psb_discover_blocks` (metadata only) and `psb_inspect_block` (bundled 640px static thumbnails; `psb_preview_and_audit(target="block")` uses placeholder samples, and only `target="page"` renders real site photos), or use Studio's block/composition library; select only blocks compatible with the active style family and `pageKind` (or validated `blocks/` custom blocks).
 3. **Compositions, `surface`, and bindings**:
    - Installed compositions become independent block instances supporting reordering, variant swaps (preserving `instanceId`), `surface` settings (`tone`, `spacing`, `width`, `seam`), and `clickAction`; deletions can be undone.
    - Follow declared block parameter schemas; point missing assets or broken bindings directly to the binding slot. When saving user compositions, convert bindings into input slots without copying entity IDs or raw file paths. Hand copy edits to `psb-copy`.

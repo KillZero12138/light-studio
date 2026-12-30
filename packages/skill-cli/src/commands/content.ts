@@ -1139,7 +1139,7 @@ async function runHideOrRestore(
           typeof front === 'object' && front !== null && !Array.isArray(front)
             ? (front as Record<string, unknown>)['kind']
             : undefined;
-        if (kind === 'home') {
+        if (hide && kind === 'home') {
           return {
             failure: usageError({
               arg: '--id',

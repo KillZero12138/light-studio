@@ -372,7 +372,7 @@ async function assertV2Bytes(
 ): Promise<{ manifest: SiteManifestV2; files: string[] }> {
   const manifest = await readManifest(root, locale);
   expect(manifest.schemaVersion).toBe(2);
-  expect(manifest.renderContractVersion).toBe(3);
+  expect(manifest.renderContractVersion).toBe(4);
   expect(manifest.purpose).toBe('production');
   expect(manifest.locale).toBe(locale);
 

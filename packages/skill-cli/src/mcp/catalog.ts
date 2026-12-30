@@ -710,6 +710,39 @@ function formatVariantDetails(variants: readonly BlockVariant[]): InspectBlockRe
   }));
 }
 
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u;
+
+export function compareSemverDesc(a: string, b: string): number {
+  const ma = SEMVER_RE.exec(a);
+  const mb = SEMVER_RE.exec(b);
+  if (ma !== null && mb !== null) {
+    const majorDiff = Number(mb[1]) - Number(ma[1]);
+    if (majorDiff !== 0) return majorDiff;
+    const minorDiff = Number(mb[2]) - Number(ma[2]);
+    if (minorDiff !== 0) return minorDiff;
+    const patchDiff = Number(mb[3]) - Number(ma[3]);
+    if (patchDiff !== 0) return patchDiff;
+    const preA = ma[4];
+    const preB = mb[4];
+    if (preA === undefined && preB !== undefined) return -1;
+    if (preA !== undefined && preB === undefined) return 1;
+    if (preA !== undefined && preB !== undefined && preA !== preB) {
+      return preB.localeCompare(preA);
+    }
+    return 0;
+  }
+  if (ma !== null) return -1;
+  if (mb !== null) return 1;
+  return b.localeCompare(a);
+}
+
+export function pickLatestSemver(versions: readonly string[]): string | undefined {
+  if (versions.length === 0) {
+    return undefined;
+  }
+  return [...versions].sort(compareSemverDesc)[0];
+}
+
 /** L2 精确检查：加载完整板块变体契约（含 `paramsSchema` / `contentRequirements`）与 640px 双底色 WebP 预览图。 */
 export async function inspectBlockDetail(
   options: InspectBlockOptions,
@@ -725,11 +758,13 @@ export async function inspectBlockDetail(
       if (options.familyId !== undefined && familyCatalog.value.id !== options.familyId) {
         continue;
       }
-      const foundBlock = familyCatalog.value.blocks.find(
-        (entry) =>
-          entry.blockId === options.blockId &&
-          (options.version === undefined || entry.version === options.version),
-      );
+      const foundBlock = familyCatalog.value.blocks
+        .filter(
+          (entry) =>
+            entry.blockId === options.blockId &&
+            (options.version === undefined || entry.version === options.version),
+        )
+        .sort((a, b) => compareSemverDesc(a.version, b.version))[0];
       if (foundBlock === undefined) {
         continue;
       }
@@ -737,7 +772,10 @@ export async function inspectBlockDetail(
       const targetVariant =
         options.variantId === undefined
           ? manifest.variants[0]
-          : (manifest.variants.find((v) => v.id === options.variantId) ?? manifest.variants[0]);
+          : manifest.variants.find((v) => v.id === options.variantId);
+      if (options.variantId !== undefined && targetVariant === undefined) {
+        return null;
+      }
       const versionDir = join(familyRoot, 'blocks', foundBlock.blockId, foundBlock.version);
       const [darkWebpBase64, lightWebpBase64] = await Promise.all([
         readSafeBlockThumbWebp(
@@ -776,17 +814,21 @@ export async function inspectBlockDetail(
     const officialBlockIds = await collectOfficialBlockIds(familyRoots);
     const reader = createProjectBlocksReader(options.root);
     const catalog = await loadProjectBlocksCatalog(reader, { officialBlockIds });
-    const entry = catalog.blocks.find(
-      (item) =>
-        item.blockId === options.blockId &&
-        (options.version === undefined || item.version === options.version),
-    );
+    const entry = catalog.blocks
+      .filter(
+        (item) =>
+          item.blockId === options.blockId &&
+          (options.version === undefined || item.version === options.version),
+      )
+      .sort((a, b) => compareSemverDesc(a.version, b.version))[0];
     if (entry !== undefined) {
       const targetVariant =
         options.variantId === undefined
           ? entry.manifest.variants[0]
-          : (entry.manifest.variants.find((v) => v.id === options.variantId) ??
-            entry.manifest.variants[0]);
+          : entry.manifest.variants.find((v) => v.id === options.variantId);
+      if (options.variantId !== undefined && targetVariant === undefined) {
+        return null;
+      }
       const loaded = await loadProjectBlock(
         reader,
         {

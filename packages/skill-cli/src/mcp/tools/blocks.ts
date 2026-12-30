@@ -33,6 +33,7 @@ import {
 } from '@psb/project-io';
 import { renderBlockPage, type BlockOutputFile, type BlockRenderBundle } from '@psb/site-runtime';
 import {
+  BLOCK_RESOURCE_RENDER_CONTRACT_VERSION,
   MAX_CUSTOM_BLOCK_SCRIPT_BYTES,
   blockResourceView,
   buildThemeTokensCss,
@@ -74,6 +75,7 @@ import {
 import {
   discoverBlocks,
   inspectBlockDetail,
+  pickLatestSemver,
   resolveProductionStyleFamilyRoots,
   searchBlocksCatalog,
 } from '../catalog.js';
@@ -234,7 +236,12 @@ async function handleInspectBlock(
   });
 
   if (detail === null) {
-    return errorResult(`未找到目标板块：${blockId}`);
+    const variantArg = typeof args['variantId'] === 'string' ? args['variantId'].trim() : '';
+    return errorResult(
+      variantArg !== ''
+        ? `未找到目标板块或变体：${blockId} (${variantArg})`
+        : `未找到目标板块：${blockId}`,
+    );
   }
 
   const summary = {
@@ -381,10 +388,11 @@ async function handleCustomBlockStudio(
   let version = typeof args['version'] === 'string' ? args['version'].trim() : '';
   if (version === '') {
     const versions = (await reader.listDir(blockId)) ?? [];
-    if (versions.length === 0) {
+    const latest = pickLatestSemver(versions);
+    if (latest === undefined) {
       return errorResult(`未找到自定义板块目录：blocks/${blockId}`);
     }
-    version = versions[0]!;
+    version = latest;
   }
 
   const manifestBytes = await reader.readFile(`${blockId}/${version}/block.json`);
@@ -416,8 +424,10 @@ async function handleCustomBlockStudio(
   if (parsedManifest !== null && Array.isArray(parsedManifest['variants'])) {
     const variants = parsedManifest['variants'] as Array<Record<string, unknown>>;
     const chosenVariant =
-      (variantId === undefined ? variants[0] : variants.find((v) => v['id'] === variantId)) ??
-      variants[0];
+      variantId === undefined ? variants[0] : variants.find((v) => v['id'] === variantId);
+    if (variantId !== undefined && chosenVariant === undefined) {
+      return errorResult(`板块 ${blockId}@${version} 中找不到变体：${variantId}`);
+    }
     const files = chosenVariant?.['files'] as Record<string, { path?: string }> | undefined;
     if (typeof files?.['html']?.path === 'string') htmlPath = files['html'].path;
     if (typeof files?.['css']?.path === 'string') cssPath = files['css'].path;
@@ -1126,7 +1136,7 @@ async function handlePreviewAndAudit(
         let ver = versionArg;
         if (ver === undefined) {
           const versions = (await reader.listDir(blockId)) ?? [];
-          ver = versions[0];
+          ver = pickLatestSemver(versions);
         }
         if (ver !== undefined) {
           const resolvedVariantId = await resolveFirstVariantId(
@@ -1388,7 +1398,7 @@ async function handlePreviewAndAudit(
         resources: [loadedResource],
         assetFiles: sampleAssetFiles,
         toolVersion: deps.version,
-        renderContractVersion: 4,
+        renderContractVersion: BLOCK_RESOURCE_RENDER_CONTRACT_VERSION,
       });
 
       const resolved = resolvePageBlocks(targetPage, snapshot, {

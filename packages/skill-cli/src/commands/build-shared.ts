@@ -398,7 +398,20 @@ async function renderOne(
  * `extraFiles` 供 publish 把 `publish-record.json` 放进 **staging**：这样记录与产物
  * 同一次 rename 落地，不会出现「产物已换、记录还是旧版」的中间态。
  */
-export async function writeLocale(
+export interface StagedLocaleRecord {
+  readonly staging: string;
+  readonly target: string;
+  readonly locale: string;
+  readonly stamp: string;
+  readonly artifact: ArtifactRecord;
+}
+
+/**
+ * 仅把单个语言写入 `.staging/` 并做摘要与源快照核对，不触碰正式/预览目标目录。
+ * 多语言构建须先对全部语言完成 `stageLocale`，再统一调用 `promoteStagedLocales` 切换，
+ * 避免某一语言失败导致各语言版本新旧混杂。
+ */
+export async function stageLocale(
   ctx: CommandContext,
   options: {
     readonly root: string;
@@ -413,7 +426,7 @@ export async function writeLocale(
     readonly quiet: boolean;
     readonly extraFiles?: readonly { readonly path: string; readonly content: string }[];
   },
-): Promise<Attempt<ArtifactRecord>> {
+): Promise<Attempt<StagedLocaleRecord>> {
   const { root, distRoot, stamp, plan, preview, assetFiles, extraFiles } = options;
   const staging = join(distRoot, STAGING_DIR, `${plan.locale}-${plan.manifest.buildId}`);
   try {
@@ -487,17 +500,21 @@ export async function writeLocale(
     }
 
     const target = preview ? join(distRoot, PREVIEW_DIR, plan.locale) : join(distRoot, plan.locale);
-    await promote(distRoot, staging, target, plan.locale, stamp);
-
     return {
       ok: true,
       value: {
+        staging,
+        target,
         locale: plan.locale,
-        dir: toPosix(relative(root, target)),
-        pages: plan.manifest.pages.length,
-        warnings: totalWarnings(plan.manifest),
-        buildId: plan.manifest.buildId,
-        manifestDigest: sha256Hex(ENCODER.encode(serialized)),
+        stamp,
+        artifact: {
+          locale: plan.locale,
+          dir: toPosix(relative(root, target)),
+          pages: plan.manifest.pages.length,
+          warnings: totalWarnings(plan.manifest),
+          buildId: plan.manifest.buildId,
+          manifestDigest: sha256Hex(ENCODER.encode(serialized)),
+        },
       },
     };
   } catch (error) {
@@ -505,6 +522,99 @@ export async function writeLocale(
     note(ctx, false, `psb: 写 ${plan.locale} 的产物失败：${describe(error)}\n`);
     return { ok: false, failure: envFailure(error) };
   }
+}
+
+/** 清理一组已暂存但未晋升的 `.staging/` 目录。 */
+export async function cleanupStagedLocales(staged: readonly StagedLocaleRecord[]): Promise<void> {
+  for (const item of staged) {
+    await rm(item.staging, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * 批量晋升全部已暂存语言目录（两阶段交换 + 失败回滚）：
+ * 1. 先把所有已存在的旧目标目录迁入 `.trash/` 唯一备份位（任一失败则回滚已迁出的旧目录）；
+ * 2. 再把所有 staging 目录依次 rename 到目标位（任一失败则撤回已晋升新目录并恢复全部旧备份）；
+ * 3. 全部成功后才裁剪旧 `.trash/`，确保切换前或失败时旧备份始终完好无损。
+ */
+export async function promoteStagedLocales(
+  ctx: CommandContext,
+  distRoot: string,
+  staged: readonly StagedLocaleRecord[],
+): Promise<Attempt<null>> {
+  const movedBackups: Array<{ readonly target: string; readonly backup: string }> = [];
+  const promotedTargets: Array<{ readonly staging: string; readonly target: string }> = [];
+  let failingLocale = staged[0]?.locale ?? '';
+  try {
+    const trashRoot = join(distRoot, TRASH_DIR);
+    for (const item of staged) {
+      failingLocale = item.locale;
+      if (existsSync(item.target)) {
+        await mkdir(trashRoot, { recursive: true });
+        let backup = join(trashRoot, `${item.locale}-${item.stamp}`);
+        if (existsSync(backup)) {
+          backup = join(trashRoot, `${item.locale}-${item.stamp}-${item.artifact.buildId}`);
+        }
+        await renameWithRetry(item.target, backup);
+        movedBackups.push({ target: item.target, backup });
+      }
+    }
+    for (const item of staged) {
+      failingLocale = item.locale;
+      await mkdir(dirname(item.target), { recursive: true });
+      await renameWithRetry(item.staging, item.target);
+      promotedTargets.push({ staging: item.staging, target: item.target });
+    }
+  } catch (error) {
+    for (let i = promotedTargets.length - 1; i >= 0; i -= 1) {
+      const moved = promotedTargets[i]!;
+      if (existsSync(moved.target)) {
+        await renameWithRetry(moved.target, moved.staging).catch(async () => {
+          await rm(moved.target, { recursive: true, force: true }).catch(() => undefined);
+        });
+      }
+    }
+    for (let i = movedBackups.length - 1; i >= 0; i -= 1) {
+      const restored = movedBackups[i]!;
+      if (!existsSync(restored.target) && existsSync(restored.backup)) {
+        await renameWithRetry(restored.backup, restored.target).catch(() => undefined);
+      }
+    }
+    await cleanupStagedLocales(staged);
+    note(ctx, false, `psb: 写 ${failingLocale} 的产物失败：${describe(error)}\n`);
+    return { ok: false, failure: envFailure(error) };
+  }
+  for (const item of staged) {
+    await pruneTrash(distRoot, item.locale).catch(() => undefined);
+  }
+  return { ok: true, value: null };
+}
+
+export async function writeLocale(
+  ctx: CommandContext,
+  options: {
+    readonly root: string;
+    readonly distRoot: string;
+    readonly stamp: string;
+    readonly plan: WritableLocalePlan;
+    /** 项目里派生图的实际位置（`assets/public/<sha>/<w>.webp`），按 `assetId + w` 回查。 */
+    readonly assetFiles: Readonly<
+      Record<string, readonly ProjectLayers['assetFiles'][string][number][]>
+    >;
+    readonly preview: boolean;
+    readonly quiet: boolean;
+    readonly extraFiles?: readonly { readonly path: string; readonly content: string }[];
+  },
+): Promise<Attempt<ArtifactRecord>> {
+  const staged = await stageLocale(ctx, options);
+  if (!staged.ok) {
+    return staged;
+  }
+  const promoted = await promoteStagedLocales(ctx, options.distRoot, [staged.value]);
+  if (!promoted.ok) {
+    return promoted;
+  }
+  return { ok: true, value: staged.value.artifact };
 }
 
 /**
@@ -555,44 +665,6 @@ async function copyAssets(
       } else await copyFile(source, target);
     }
   }
-}
-
-/**
- * 两次 rename（build-output.md §6）：Windows 不能 rename 到非空目录，
- * 所以必须先把旧的挪进 `.trash/`，再把 staging 挪到正式位置。
- *
- * 两步 rename 都带**有界重试**：Windows 上「刚挪走 A、立刻把 B 挪到 A 的位置」会被
- * 杀毒软件 / 索引服务的瞬时句柄挡成 EPERM/EBUSY。这不是竞态条件可容忍的偶发——
- * 发布是最不该抖的操作，所以重试（50ms × 5），而不是把抖动暴露给用户。
- */
-async function promote(
-  distRoot: string,
-  staging: string,
-  target: string,
-  locale: string,
-  stamp: string,
-): Promise<void> {
-  let previous: string | null = null;
-  if (existsSync(target)) {
-    const trash = join(distRoot, TRASH_DIR, `${locale}-${stamp}`);
-    await mkdir(join(distRoot, TRASH_DIR), { recursive: true });
-    // 同名 trash 先让路：保留策略本来就只留最近 1 份，留着的必然是上一轮换下来的
-    // 旧产物，本轮的新 trash 一到它就该走。Windows 不允许 rename 到已存在的目录，
-    // 时间戳同毫秒（或测试的固定时钟）会让同名撞车变成确定性 EPERM。
-    if (existsSync(trash)) {
-      await rm(trash, { recursive: true, force: true });
-    }
-    await renameWithRetry(target, trash);
-    previous = trash;
-  }
-  try {
-    await mkdir(dirname(target), { recursive: true });
-    await renameWithRetry(staging, target);
-  } catch (error) {
-    if (previous !== null && !existsSync(target)) await renameWithRetry(previous, target);
-    throw error;
-  }
-  await pruneTrash(distRoot, locale).catch(() => undefined);
 }
 
 /** `.trash/` 只留最近 1 份（build-output.md §2）：够回滚一次，又不至于越攒越大。 */

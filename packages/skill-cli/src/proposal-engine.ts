@@ -95,9 +95,12 @@ import {
   commitChanges,
   createDiskRollbackTracker,
   ioFailureOf,
+  mergeMediaProtectionPatch,
+  nextNavigationOrder,
   pendingHistoryGate,
   syncPrimaryAndLocalized,
   syncSceneNotesAndLocalized,
+  validatePageParentHierarchy,
 } from './commands/content-shared.js';
 import { renderSingleAssetPublicVariants } from './commands/media-protection.js';
 import { runPublish } from './commands/publish.js';
@@ -141,7 +144,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function classifyWriteIntent(
   op: ProposalOperationKind | (string & {}),
   entityCount = 1,
-  options?: { readonly subOp?: string; readonly mode?: string },
+  options?: {
+    readonly subOp?: string;
+    readonly mode?: string;
+    readonly hasProjectBlock?: boolean;
+  },
 ): WriteIntentSize {
   if (entityCount >= 5) {
     return 'large';
@@ -159,6 +166,9 @@ export function classifyWriteIntent(
     return 'large';
   }
   if (op === 'update-page-blocks' || op === 'compose-page-blocks') {
+    if (options?.hasProjectBlock === true) {
+      return 'large';
+    }
     if (
       (options?.subOp === 'replace_at' ||
         options?.subOp === 'patch_params' ||
@@ -323,7 +333,11 @@ export interface OverlayValidationFailure {
 function applyLocalizedPatch(
   existing: Readonly<Record<string, string | undefined>> | undefined,
   incoming: unknown,
+  argName = 'localized',
 ): Record<string, string> {
+  if (!isRecord(incoming)) {
+    throw new ProposalInvalidPatchError(argName, 'object of locale -> string', typeof incoming);
+  }
   const base: Record<string, string> = {};
   if (existing !== undefined) {
     for (const [k, v] of Object.entries(existing)) {
@@ -332,14 +346,67 @@ function applyLocalizedPatch(
       }
     }
   }
-  if (isRecord(incoming)) {
-    for (const [loc, val] of Object.entries(incoming)) {
-      if (typeof val === 'string') {
-        base[loc] = val;
-      }
+  for (const [loc, val] of Object.entries(incoming)) {
+    if (typeof val !== 'string') {
+      throw new ProposalInvalidPatchError(`${argName}.${loc}`, 'string', typeof val);
     }
+    base[loc] = val;
   }
   return base;
+}
+
+function syncPagesInNavigationFromProjectNav(
+  state: MemorySiteState,
+  prevNav: readonly { readonly pageId: string }[],
+  nextNav: readonly { readonly pageId: string }[],
+): void {
+  const prevIds = new Set(prevNav.map((item) => item.pageId));
+  const nextIds = new Set(nextNav.map((item) => item.pageId));
+  for (const pageId of new Set([...prevIds, ...nextIds])) {
+    const entry = state.pages.get(pageId);
+    if (entry === undefined) continue;
+    const shouldBeInNav = nextIds.has(pageId);
+    if (entry.page.inNavigation !== shouldBeInNav) {
+      entry.page = { ...entry.page, inNavigation: shouldBeInNav };
+      state.touchedPageIds.add(pageId);
+    }
+  }
+}
+
+function isIncrementalProposalItem(item: ProposalItem): boolean {
+  if (
+    item.operation === 'update-site-theme' ||
+    item.operation === 'update-media-protection' ||
+    item.operation === 'update-copy-i18n'
+  ) {
+    return true;
+  }
+  if (
+    item.operation === 'update-page-blocks' &&
+    typeof item.patch?.['blockInstanceId'] === 'string'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasOverlappingStaleFullSnapshot(
+  selectedItems: readonly ProposalItem[],
+  allItems: readonly ProposalItem[],
+  allAppliedIds: ReadonlySet<string>,
+): boolean {
+  const touchedTargets = new Set(
+    selectedItems.map((item) => `${item.targetKind}:${item.targetId}`),
+  );
+  return allItems.some((item) => {
+    if (allAppliedIds.has(item.id) || item.status === 'discarded') {
+      return false;
+    }
+    if (!touchedTargets.has(`${item.targetKind}:${item.targetId}`)) {
+      return false;
+    }
+    return item.after !== undefined && !isIncrementalProposalItem(item);
+  });
 }
 
 async function readCurrentMemoryState(
@@ -487,12 +554,80 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
           `content/pages/${item.targetId}.md`,
         );
       }
-      if (isRecord(item.after) && 'layout' in item.after && 'kind' in item.after) {
+      // 优先走 blockInstanceId 增量合并，避免同页并发/分批提案用过期整页 after 快照覆盖先前的改动。
+      if (patch !== undefined && typeof patch['blockInstanceId'] === 'string') {
+        const instanceId = patch['blockInstanceId'];
+        const targetBlock = entry.page.layout.blocks.find((b) => b.instanceId === instanceId);
+        if (targetBlock === undefined) {
+          throw new ProposalInvalidPatchError(
+            'patch.blockInstanceId',
+            'existing block instanceId',
+            instanceId,
+          );
+        }
+        if (targetBlock.source === 'system') {
+          throw new ProposalInvalidPatchError(
+            'patch.blockInstanceId',
+            'non-system block instanceId',
+            `${instanceId} (system)`,
+          );
+        }
+        const pageHeadingPatch =
+          patch['pageHeading'] === 'auto' ||
+          patch['pageHeading'] === 'show' ||
+          patch['pageHeading'] === 'hide'
+            ? patch['pageHeading']
+            : undefined;
+        entry.page = {
+          ...entry.page,
+          layout: {
+            ...entry.page.layout,
+            blocks: entry.page.layout.blocks.map((block) => {
+              if (block.instanceId !== instanceId || block.source === 'system') {
+                return block;
+              }
+              const nextParams = isRecord(patch['params'])
+                ? { ...block.params, ...patch['params'] }
+                : block.params;
+              const nextBindings = isRecord(patch['bindings'])
+                ? { ...block.bindings, ...patch['bindings'] }
+                : block.bindings;
+              return {
+                ...block,
+                params: nextParams as typeof block.params,
+                bindings: nextBindings as typeof block.bindings,
+                ...(patch['surface'] !== undefined
+                  ? { surface: patch['surface'] as typeof block.surface }
+                  : {}),
+                ...(patch['clickAction'] !== undefined
+                  ? { clickAction: patch['clickAction'] as typeof block.clickAction }
+                  : {}),
+                ...(patch['blockLink'] !== undefined
+                  ? { blockLink: patch['blockLink'] as typeof block.blockLink }
+                  : {}),
+              };
+            }),
+            ...(pageHeadingPatch === undefined ? {} : { pageHeading: pageHeadingPatch }),
+          },
+        };
+        if (typeof patch['body'] === 'string') {
+          entry.body = patch['body'];
+        }
+      } else if (isRecord(item.after) && 'layout' in item.after && 'kind' in item.after) {
         const afterPage = structuredClone(item.after) as unknown as PageV2;
         if (typeof afterPage.id === 'string' && afterPage.id !== item.targetId) {
           throw new ProposalInvalidPatchError('page.id', item.targetId, afterPage.id);
         }
-        entry.page = afterPage;
+        if (typeof afterPage.kind === 'string' && afterPage.kind !== entry.page.kind) {
+          throw new ProposalInvalidPatchError('page.kind', entry.page.kind, afterPage.kind);
+        }
+        entry.page = {
+          ...entry.page,
+          layout: structuredClone(afterPage.layout),
+        };
+        if (typeof patch?.['body'] === 'string') {
+          entry.body = patch['body'];
+        }
       } else if (isRecord(item.after) && Array.isArray(item.after['blocks'])) {
         entry.page = {
           ...entry.page,
@@ -504,6 +639,9 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
               : {}),
           },
         };
+        if (typeof patch?.['body'] === 'string') {
+          entry.body = patch['body'];
+        }
       } else if (patch !== undefined) {
         if (isRecord(patch['layout'])) {
           entry.page = {
@@ -522,39 +660,6 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
               ...(isRecord(patch['chrome'])
                 ? { chrome: patch['chrome'] as unknown as PageV2['layout']['chrome'] }
                 : {}),
-            },
-          };
-        } else if (typeof patch['blockInstanceId'] === 'string') {
-          const instanceId = patch['blockInstanceId'];
-          entry.page = {
-            ...entry.page,
-            layout: {
-              ...entry.page.layout,
-              blocks: entry.page.layout.blocks.map((block) => {
-                if (block.instanceId !== instanceId || block.source === 'system') {
-                  return block;
-                }
-                const nextParams = isRecord(patch['params'])
-                  ? { ...block.params, ...patch['params'] }
-                  : block.params;
-                const nextBindings = isRecord(patch['bindings'])
-                  ? { ...block.bindings, ...patch['bindings'] }
-                  : block.bindings;
-                return {
-                  ...block,
-                  params: nextParams as typeof block.params,
-                  bindings: nextBindings as typeof block.bindings,
-                  ...(patch['surface'] !== undefined
-                    ? { surface: patch['surface'] as typeof block.surface }
-                    : {}),
-                  ...(patch['clickAction'] !== undefined
-                    ? { clickAction: patch['clickAction'] as typeof block.clickAction }
-                    : {}),
-                  ...(patch['blockLink'] !== undefined
-                    ? { blockLink: patch['blockLink'] as typeof block.blockLink }
-                    : {}),
-                };
-              }),
             },
           };
         }
@@ -608,11 +713,36 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
         state.touchedProject = true;
       }
       if (Array.isArray(patch?.['navigation'])) {
+        const prevNav = state.project.navigation;
+        const nextNav = structuredClone(patch['navigation']) as ProjectV2['navigation'];
         state.project = {
           ...state.project,
-          navigation: structuredClone(patch['navigation']) as ProjectV2['navigation'],
+          navigation: nextNav,
         };
         state.touchedProject = true;
+        syncPagesInNavigationFromProjectNav(state, prevNav, nextNav);
+      } else if (sourcePage !== undefined && typeof sourcePage.inNavigation === 'boolean') {
+        const inNavNow = state.project.navigation.some((nav) => nav.pageId === item.targetId);
+        if (sourcePage.inNavigation && !inNavNow) {
+          state.project = {
+            ...state.project,
+            navigation: [
+              ...state.project.navigation,
+              {
+                pageId: item.targetId,
+                label: { [state.project.site.sourceLocale]: sourcePage.title },
+                order: nextNavigationOrder(state.project.navigation),
+              },
+            ],
+          };
+          state.touchedProject = true;
+        } else if (!sourcePage.inNavigation && inNavNow) {
+          state.project = {
+            ...state.project,
+            navigation: state.project.navigation.filter((nav) => nav.pageId !== item.targetId),
+          };
+          state.touchedProject = true;
+        }
       }
       return;
     }
@@ -870,9 +1000,9 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
         if (typeof patch?.['author'] === 'string') {
           nextSite.author = patch['author'];
         }
-        if (isRecord(patch?.['footer'])) {
-          const mergedFooter = applyLocalizedPatch(nextSite.footer, patch['footer']);
-          for (const [loc, val] of Object.entries(patch['footer'])) {
+        if (patch?.['footer'] !== undefined) {
+          const mergedFooter = applyLocalizedPatch(nextSite.footer, patch['footer'], 'site.footer');
+          for (const [loc, val] of Object.entries(patch['footer'] as Record<string, unknown>)) {
             if (typeof val === 'string' && val.trim() === '') {
               delete mergedFooter[loc];
             }
@@ -916,9 +1046,26 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
             ProjectV2['settings']['localeSwitcher']
           >;
         }
+        const prevNav = state.project.navigation;
         let nextNav = state.project.navigation;
         if (Array.isArray(patch?.['navigation'])) {
           nextNav = structuredClone(patch['navigation']) as ProjectV2['navigation'];
+          const navOrders = nextNav.map((n) => n.order);
+          if (new Set(navOrders).size !== navOrders.length) {
+            throw new ProposalInvalidPatchError(
+              'navigation.order',
+              'unique order values',
+              navOrders.join(','),
+            );
+          }
+          const navPageIds = nextNav.map((n) => n.pageId);
+          if (new Set(navPageIds).size !== navPageIds.length) {
+            throw new ProposalInvalidPatchError(
+              'navigation.pageId',
+              'unique page ids',
+              navPageIds.join(','),
+            );
+          }
         }
         state.project = {
           ...state.project,
@@ -927,6 +1074,9 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
           navigation: nextNav,
         };
         state.touchedProject = true;
+        if (Array.isArray(patch?.['navigation'])) {
+          syncPagesInNavigationFromProjectNav(state, prevNav, nextNav);
+        }
         return;
       }
 
@@ -981,19 +1131,65 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
             nextPage.titleLocalized = synced.localized;
           }
         }
-        if (isRecord(patch?.['intro'])) {
-          nextPage = { ...nextPage, intro: applyLocalizedPatch(nextPage.intro, patch['intro']) };
+        if (patch?.['intro'] !== undefined) {
+          nextPage = {
+            ...nextPage,
+            intro: applyLocalizedPatch(nextPage.intro, patch['intro'], 'page.intro'),
+          };
         }
-        if (
-          isRecord(patch?.['blockText']) &&
-          typeof patch['blockText']['instanceId'] === 'string'
-        ) {
+        if (patch?.['blockText'] !== undefined) {
+          if (
+            !isRecord(patch['blockText']) ||
+            typeof patch['blockText']['instanceId'] !== 'string'
+          ) {
+            throw new ProposalInvalidPatchError(
+              'page.blockText',
+              'object with string instanceId',
+              typeof patch['blockText'],
+            );
+          }
           const targetInst = patch['blockText']['instanceId'];
           const inputName =
-            typeof patch['blockText']['inputName'] === 'string'
-              ? patch['blockText']['inputName']
-              : 'text';
+            patch['blockText']['inputName'] === undefined
+              ? 'text'
+              : typeof patch['blockText']['inputName'] === 'string'
+                ? patch['blockText']['inputName']
+                : (() => {
+                    throw new ProposalInvalidPatchError(
+                      'page.blockText.inputName',
+                      'string',
+                      typeof patch['blockText']['inputName'],
+                    );
+                  })();
           const valuePatch = patch['blockText']['value'];
+          const targetBlock = nextPage.layout.blocks.find((b) => b.instanceId === targetInst);
+          if (targetBlock === undefined) {
+            throw new ProposalInvalidPatchError(
+              'page.blockText.instanceId',
+              'existing block instanceId',
+              targetInst,
+            );
+          }
+          if (targetBlock.source === 'system') {
+            throw new ProposalInvalidPatchError(
+              'page.blockText.instanceId',
+              'non-system block instanceId',
+              `${targetInst} (system)`,
+            );
+          }
+          const prevBinding = targetBlock.bindings[inputName];
+          if (prevBinding !== undefined && prevBinding.type !== 'text') {
+            throw new ProposalInvalidPatchError(
+              `page.blockText.inputName (${inputName})`,
+              'text binding slot',
+              prevBinding.type,
+            );
+          }
+          const mergedTextValue = applyLocalizedPatch(
+            prevBinding?.type === 'text' ? prevBinding.value : {},
+            valuePatch,
+            'page.blockText.value',
+          );
           nextPage = {
             ...nextPage,
             layout: {
@@ -1002,16 +1198,13 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
                 if (block.instanceId !== targetInst || block.source === 'system') {
                   return block;
                 }
-                const prevBinding = block.bindings[inputName];
-                const prevVal =
-                  prevBinding?.type === 'text' ? prevBinding.value : ({} as Record<string, string>);
                 return {
                   ...block,
                   bindings: {
                     ...block.bindings,
                     [inputName]: {
                       type: 'text' as const,
-                      value: applyLocalizedPatch(prevVal, valuePatch),
+                      value: mergedTextValue,
                       ...(prevBinding?.type === 'text' && prevBinding.format !== undefined
                         ? { format: prevBinding.format }
                         : {}),
@@ -1079,8 +1272,11 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
             nextWork.titleLocalized = synced.localized;
           }
         }
-        if (isRecord(patch?.['text'])) {
-          nextWork = { ...nextWork, text: applyLocalizedPatch(nextWork.text, patch['text']) };
+        if (patch?.['text'] !== undefined) {
+          nextWork = {
+            ...nextWork,
+            text: applyLocalizedPatch(nextWork.text, patch['text'], 'work.text'),
+          };
         }
         const hasSceneNotes = patch?.['sceneNotes'] !== undefined;
         const hasSceneNotesLocalized = patch?.['sceneNotesLocalized'] !== undefined;
@@ -1200,12 +1396,28 @@ function applyItemToMemoryState(state: MemorySiteState, item: ProposalItem): voi
     case 'update-media-protection': {
       const nextSettings = { ...state.project.settings };
       if (isRecord(patch?.['mediaProtection'])) {
-        nextSettings.mediaProtection = {
-          ...(nextSettings.mediaProtection ?? {}),
-          ...(patch['mediaProtection'] as NonNullable<ProjectV2['settings']['mediaProtection']>),
-        };
+        const mergedMp = mergeMediaProtectionPatch(
+          nextSettings.mediaProtection,
+          patch['mediaProtection'],
+        );
+        if (!mergedMp.ok) {
+          throw new ProposalInvalidPatchError(
+            'mediaProtection',
+            'valid MediaProtectionSettings patch',
+            mergedMp.issues.map((issue) => issue.message).join('; '),
+          );
+        }
+        nextSettings.mediaProtection = mergedMp.value;
       } else if (isRecord(item.after)) {
-        nextSettings.mediaProtection = item.after;
+        const mergedMp = mergeMediaProtectionPatch(nextSettings.mediaProtection, item.after);
+        if (!mergedMp.ok) {
+          throw new ProposalInvalidPatchError(
+            'mediaProtection',
+            'valid MediaProtectionSettings',
+            mergedMp.issues.map((issue) => issue.message).join('; '),
+          );
+        }
+        nextSettings.mediaProtection = mergedMp.value;
       }
       if (typeof patch?.['defaultLightbox'] === 'boolean') {
         nextSettings.defaultLightbox = patch['defaultLightbox'];
@@ -2077,10 +2289,17 @@ export async function validateProposalOverlay(
     }
   }
 
-  // 首页 index 保护（I-02 / W-02）：首页地址如已存在则必须恒为 index
+  // 首页保护（I-02 / W-02）：首页地址如已存在则必须恒为 index，且首页不得被撤下。
   for (const page of overlayPages) {
     if (page.kind !== 'home') {
       continue;
+    }
+    if (page.withdrawn) {
+      return {
+        ok: false,
+        failure: preconditionError('invalid-state', `content/pages/${page.id}.md`),
+        overlay: { passed: false, errorCount: 1, warningCount: 0 },
+      };
     }
     for (const [locale, table] of Object.entries(state.project.addresses)) {
       const slug = table?.[page.id];
@@ -2093,6 +2312,46 @@ export async function validateProposalOverlay(
           }),
         );
       }
+    }
+  }
+
+  // 删除父页面保护：若仍有子页面指向被删页面，阻断删除（避免孤儿页面）。
+  for (const deletedPageId of state.deletedPageIds) {
+    const childIds = overlayPages
+      .filter((page) => page.parentId === deletedPageId)
+      .map((page) => page.id);
+    if (childIds.length > 0) {
+      return {
+        ok: false,
+        failure: preconditionError('invalid-state', `content/pages/${deletedPageId}.md`),
+        overlay: { passed: false, errorCount: 1, warningCount: 0 },
+      };
+    }
+  }
+
+  // 被改动页面的父子层级完整性校验（禁悬空、自环、成环、撤下父页、home/detail-preset 父子误挂）。
+  const pageHierarchyMap = new Map(
+    overlayPages.map((page) => [
+      page.id,
+      { kind: page.kind, parentId: page.parentId, withdrawn: page.withdrawn },
+    ]),
+  );
+  for (const touchedPageId of state.touchedPageIds) {
+    const entry = state.pages.get(touchedPageId);
+    if (entry === undefined) continue;
+    const parentErr = validatePageParentHierarchy(pageHierarchyMap, {
+      id: entry.page.id,
+      kind: entry.page.kind,
+      parentId: entry.page.parentId,
+    });
+    if (parentErr !== null) {
+      const reason =
+        parentErr.details['reason'] === 'parent-cycle' ? 'parent-cycle' : 'invalid-parent';
+      return {
+        ok: false,
+        failure: preconditionError(reason, `content/pages/${entry.page.id}.md`),
+        overlay: { passed: false, errorCount: 1, warningCount: 0 },
+      };
     }
   }
 
@@ -2476,9 +2735,50 @@ export async function commitMemorySiteStateToDisk(
 
     for (const stagedEntry of state.stagedBlocks.values()) {
       const targetDir = projectBlockDirPath(root, stagedEntry.blockId, stagedEntry.version);
+      // 先用 lstat 检查软链接，避免 captureFile 的 readFile 提前跟随软链接读出项目外文件内容。
+      for (const ancestor of [
+        blocksDirPath(root),
+        join(blocksDirPath(root), stagedEntry.blockId),
+        targetDir,
+      ]) {
+        const ancestorStat = await lstat(ancestor).catch(() => null);
+        if (ancestorStat !== null && ancestorStat.isSymbolicLink()) {
+          await tracker.rollback();
+          return {
+            ok: false,
+            failure: preconditionError(
+              'invalid-state',
+              `blocks/${stagedEntry.blockId}/${stagedEntry.version}`,
+            ),
+          };
+        }
+      }
       for (const [name, content] of Object.entries(stagedEntry.files)) {
         if (content !== undefined) {
-          await tracker.captureFile(join(targetDir, name));
+          const validRel = validateRelativePath(name);
+          const candidatePath = join(targetDir, name);
+          if (validRel !== null || !isPathWithinRoot(targetDir, candidatePath)) {
+            await tracker.rollback();
+            return {
+              ok: false,
+              failure: preconditionError(
+                'invalid-state',
+                `blocks/${stagedEntry.blockId}/${stagedEntry.version}/${name}`,
+              ),
+            };
+          }
+          const fileStat = await lstat(candidatePath).catch(() => null);
+          if (fileStat !== null && fileStat.isSymbolicLink()) {
+            await tracker.rollback();
+            return {
+              ok: false,
+              failure: preconditionError(
+                'invalid-state',
+                `blocks/${stagedEntry.blockId}/${stagedEntry.version}/${name}`,
+              ),
+            };
+          }
+          await tracker.captureFile(candidatePath);
         }
       }
       const writtenBlockPaths = await writeStagedBlockFilesToDisk(
@@ -2798,6 +3098,7 @@ export async function applyProposal(
 
   type DeferredPublishPayload = {
     readonly proposal: ProposalRecord;
+    readonly selectedItems: readonly ProposalItem[];
     readonly allAppliedIds: ReadonlySet<string>;
     readonly nextStatus: ProposalRecord['status'];
     readonly commitId: string | null;
@@ -2960,6 +3261,7 @@ export async function applyProposal(
           ok: true,
           deferred: {
             proposal,
+            selectedItems,
             allAppliedIds,
             nextStatus,
             commitId: committed.commitId,
@@ -2987,12 +3289,15 @@ export async function applyProposal(
         };
       });
 
+      const shouldAdvanceBaseRevision =
+        rebasedFromRevision !== undefined ||
+        (nextStatus === 'partially-applied' &&
+          !hasOverlappingStaleFullSnapshot(selectedItems, proposal.items, allAppliedIds));
+
       const updatedProposal: ProposalRecord = {
         ...proposal,
         status: nextStatus,
-        ...(nextStatus === 'partially-applied' || rebasedFromRevision !== undefined
-          ? { baseRevision: resolvedRevision }
-          : {}),
+        ...(shouldAdvanceBaseRevision ? { baseRevision: resolvedRevision } : {}),
         updatedAt: deps.now().toISOString(),
         items: updatedItems,
         appliedItemIds: [...allAppliedIds],
@@ -3112,47 +3417,74 @@ export async function applyProposal(
     });
   }
 
-  const nextRev = await computeContentRevision(root, deps.now);
-  const resolvedRevision = nextRev.ok ? nextRev.value.revision : deferred.currentRevision;
-  const updatedItems: ProposalItem[] = deferred.proposal.items.map((item) => {
-    if (deferred.allAppliedIds.has(item.id)) {
-      return { ...item, status: 'applied' };
-    }
-    if (item.status === 'discarded') {
-      return item;
-    }
-    return {
-      ...item,
-      status: deferred.nextStatus === 'partially-applied' ? 'pending' : 'skipped',
-    };
-  });
+  const saveLocked = await withWriteLock(
+    root,
+    {
+      appVersion: deps.appVersion,
+      ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
+    },
+    { waitSeconds: 0, purpose: 'block-project' },
+    async (): Promise<
+      | { readonly ok: true; readonly proposal: ProposalRecord; readonly revision: string }
+      | { readonly ok: false; readonly failure: CliFailure }
+    > => {
+      const nextRev = await computeContentRevision(root, deps.now);
+      const resolvedRevision = nextRev.ok ? nextRev.value.revision : deferred.currentRevision;
+      const updatedItems: ProposalItem[] = deferred.proposal.items.map((item) => {
+        if (deferred.allAppliedIds.has(item.id)) {
+          return { ...item, status: 'applied' };
+        }
+        if (item.status === 'discarded') {
+          return item;
+        }
+        return {
+          ...item,
+          status: deferred.nextStatus === 'partially-applied' ? 'pending' : 'skipped',
+        };
+      });
 
-  const updatedProposal: ProposalRecord = {
-    ...deferred.proposal,
-    status: deferred.nextStatus,
-    ...(deferred.nextStatus === 'partially-applied' || deferred.rebasedFromRevision !== undefined
-      ? { baseRevision: resolvedRevision }
-      : {}),
-    updatedAt: deps.now().toISOString(),
-    items: updatedItems,
-    appliedItemIds: [...deferred.allAppliedIds],
-    ...(deferred.commitId === null ? {} : { commitId: deferred.commitId }),
-  };
+      const shouldAdvanceBaseRevision =
+        deferred.rebasedFromRevision !== undefined ||
+        (deferred.nextStatus === 'partially-applied' &&
+          !hasOverlappingStaleFullSnapshot(
+            deferred.selectedItems,
+            deferred.proposal.items,
+            deferred.allAppliedIds,
+          ));
 
-  const savedProposal = await writeProposal(root, updatedProposal);
-  if (!savedProposal.ok) {
-    return {
-      ok: false,
-      failure: preconditionError('invalid-state', `.studio/ai-proposals/${proposalId}.json`),
-    };
+      const updatedProposal: ProposalRecord = {
+        ...deferred.proposal,
+        status: deferred.nextStatus,
+        ...(shouldAdvanceBaseRevision ? { baseRevision: resolvedRevision } : {}),
+        updatedAt: deps.now().toISOString(),
+        items: updatedItems,
+        appliedItemIds: [...deferred.allAppliedIds],
+        ...(deferred.commitId === null ? {} : { commitId: deferred.commitId }),
+      };
+
+      const savedProposal = await writeProposal(root, updatedProposal);
+      if (!savedProposal.ok) {
+        return {
+          ok: false,
+          failure: preconditionError('invalid-state', `.studio/ai-proposals/${proposalId}.json`),
+        };
+      }
+      return { ok: true, proposal: savedProposal.value, revision: resolvedRevision };
+    },
+  );
+  if (!saveLocked.ok) {
+    return { ok: false, failure: saveLocked.failure };
+  }
+  if (!saveLocked.value.ok) {
+    return saveLocked.value;
   }
 
   return {
     ok: true,
     value: {
-      proposal: savedProposal.value,
+      proposal: saveLocked.value.proposal,
       commitId: deferred.commitId,
-      revision: resolvedRevision,
+      revision: saveLocked.value.revision,
       touchedPaths: deferred.touchedPaths,
       publishResults,
       ...(deferred.rebasedFromRevision === undefined

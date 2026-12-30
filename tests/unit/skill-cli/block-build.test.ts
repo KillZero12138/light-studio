@@ -56,7 +56,7 @@ describe('S5 real v2 build dispatch', () => {
     );
     expect(manifest).toMatchObject({
       schemaVersion: 2,
-      renderContractVersion: 3,
+      renderContractVersion: 4,
       purpose: 'production',
     });
     expect(manifest).not.toHaveProperty('presetDigest');

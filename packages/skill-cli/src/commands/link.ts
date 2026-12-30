@@ -45,6 +45,7 @@ import {
   cliSourceWriteGate,
   commitChanges,
   createDiskRollbackTracker,
+  nextNavigationOrder,
   pendingHistoryGate,
 } from './content-shared.js';
 import { failed, succeeded, type CommandContext, type CommandOutcome } from '../types.js';
@@ -81,7 +82,7 @@ export async function runLinkSet(
       usageError({
         arg: '--page',
         expected:
-          '仅支持 v1 页面 modules；v2 块站点请改用 psb content update 或 psb_update_page_blocks',
+          '仅支持 v1 页面 modules；v2 块站点请改用 MCP 工具 psb_update_page_blocks 或 psb_compose_page_blocks（或在 Studio 编辑器中调整板块）',
         received: `${input.link.page ?? '--page'} (schemaVersion=2)`,
       }),
     );
@@ -343,12 +344,29 @@ async function linkNav(
 
   const before = navigation.map((item) => item.pageId);
   const updated = [...navigation];
-  updated.splice(slot - 1, 0, { pageId, label: {}, order: slot - 1 });
+  updated.splice(slot - 1, 0, { pageId, label: {}, order: nextNavigationOrder(navigation) });
+  const pagePath = join(pagesDirPath(root), `${pageId}.md`);
+  const pageRelPath = `content/pages/${pageId}.md`;
+  const commitPaths = ['project.json'];
   const tracker = createDiskRollbackTracker();
   try {
     await tracker.captureFile(join(root, 'project.json'));
     await writeUpdatedNav(updated);
+    const pageText = await readFile(pagePath, 'utf8');
+    const pageFront = readFrontMatter(pageText);
+    if (typeof pageFront === 'object' && pageFront !== null && !Array.isArray(pageFront)) {
+      const pageFrontMap = pageFront as Record<string, unknown>;
+      if (pageFrontMap['inNavigation'] !== true) {
+        await tracker.captureFile(pagePath);
+        await writeTextAtomic(
+          pagePath,
+          writeFrontMatter({ ...pageFrontMap, inNavigation: true }, readFrontMatterBody(pageText)),
+        );
+        commitPaths.push(pageRelPath);
+      }
+    }
   } catch (error) {
+    await tracker.rollback();
     return { failure: ioFailure(error) };
   }
 
@@ -357,7 +375,7 @@ async function linkNav(
     command: 'link set',
     summary: pageId,
     details: { mode: 'nav', slot: String(slot) },
-    paths: ['project.json'],
+    paths: commitPaths,
     noCommit: input.global.noCommit,
   });
   if (!committed.ok) {

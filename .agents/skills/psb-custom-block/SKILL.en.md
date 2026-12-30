@@ -28,14 +28,14 @@ version: 4
 
 ## 2. `block.json` Manifest Rules
 
-- `manifestVersion`: `1`, `renderContractVersion`: `3`.
+- `manifestVersion`: `1`, `renderContractVersion`: `4` (loader accepts both `3` and `4`; current default is `4`).
 - `id` and `version` must match the block directory name and version directory name respectively.
 - `name`: localized display name (at least covering the site `sourceLocale`, e.g. `{ "en": "FAQ Accordion" }`).
 - `pageKinds`: allowed page kinds, e.g. `["home", "about", "custom"]` (`"detail-preset"` for work detail pages).
 - `inputs`: declare binding slots exposed in the Studio inspector (`text`, `links`, `works`, `collection`, `assets`, `context`), e.g.:
   `{ "name": "heading", "type": "text", "required": false, "role": "content", "localizable": true }`
 - `fonts`: must be an empty array `[]` (custom blocks cannot bundle or fetch remote fonts; use `--psb-font-*` tokens or system font stacks).
-- `variants`: declare at least one variant pointing to `files.html`, `files.css`, and optional `files.script` (relative filenames within the version directory, e.g. `"index.html"`, `"style.css"`, `"script.mjs"`). If `bytes`, `sha256`, or manifest `digest` are specified, they must match disk bytes exactly; if omitted, the loader verifies actual files automatically.
+- `variants`: declare at least one variant pointing to `files.html`, `files.css`, and optional `files.script` as file descriptor objects (`{ "path": "index.html" }`, `{ "path": "style.css" }`, `{ "path": "script.mjs" }`, relative filenames within the version directory). If `bytes`, `sha256`, or manifest `digest` are specified, they must match disk bytes exactly; if omitted, the loader verifies actual files automatically.
 
 ## 3. HTML & Marker Syntax (`index.html`)
 

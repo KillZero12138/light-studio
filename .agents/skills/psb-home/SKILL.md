@@ -22,7 +22,7 @@ version: 4
 2. **先对齐第一眼意图**：开场想放一张大作还是一组系列？访客第一眼该记住什么？若横竖构图有裁切需要，先配合 `psb-curate` 设置构图焦点 `focalPoint`。
 3. **给出结构方案再落盘**：给一套节奏清晰的首页板块顺序，每块一句话说清；用户点头再改。
 4. **v2 首页编排规范**：
-   - 使用当前风格族的官方板块或组合配方（可先用 MCP `psb_discover_blocks` / `psb_inspect_block` 按真实站点照片预览），通过声明参数、输入槽、`surface`（`tone`/`spacing`/`width`/`seam`）与 `clickAction`（如全屏灯箱或进入详情）绑定开场作品；不修改官方随包板块源码或全局 CSS。
+   - 使用当前风格族的官方板块或组合配方（可先用 MCP `psb_discover_blocks` 查元数据、`psb_inspect_block` 看 640px 随包静态双底色缩略图；`psb_preview_and_audit(target="block")` 使用占位样本，仅 `target="page"` 按真实站点照片渲染预览），通过声明参数、输入槽、`surface`（`tone`/`spacing`/`width`/`seam`）与 `clickAction`（如全屏灯箱或进入详情）绑定开场作品；不修改官方随包板块源码或全局 CSS。
    - 默认 `tiered` 安全策略下，整页重排首页会暂存为对比提案（`.studio/ai-proposals/`），经人在 Studio 对比「采纳」后落盘。v1 项目维持只读兼容。
 5. **保存与实测**：等待真实构建完成，再在预览核对桌面与手机尺寸；CLI 统一走 `psb check` 与 `psb build`。
 

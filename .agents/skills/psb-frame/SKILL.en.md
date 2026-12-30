@@ -20,7 +20,7 @@ version: 4
 
 1. **Separate concerns**: which pages appear in nav and in what order (→ `psb-organize`); label/copyright text (→ `psb-copy`); footer, About/credits structure, nav placement, and `localeSwitcher` mode (me).
 2. **4-mode `settings.localeSwitcher`**:
-   - v2 sites support a zero-inline-script switcher with 4 modes: `header-dropdown` (default), `header-inline`, `footer`, and `hidden` (automatically hidden on single-locale sites). Configure in Studio "Site → Navigation" or via MCP `psb_manage_pages_and_nav` / `psb_style_and_protection`.
+   - v2 sites support a zero-inline-script switcher with 4 modes: `header-dropdown` (default), `header-inline`, `footer`, and `hidden` (automatically hidden on single-locale sites). Configure in Studio "Site → Navigation" or via MCP `psb_style_and_protection` / `psb_update_copy_and_i18n`.
 3. **Footer, About & credits rules**:
    - Only include facts provided by the user in the footer (ICP/registration, contact, copyright)—never invent them.
    - Structure the About page around `psb-plan` or ask three basics: who you are, what you photograph, and how to reach you; keep credits consistent with work attributions.

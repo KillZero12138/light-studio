@@ -15,7 +15,14 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
 import { LIMITS, graphemeCount } from '@psb/checks';
-import { RESERVED_ADDRESSES, type Diagnostic, type ProjectV2 } from '@psb/core-schema';
+import {
+  MediaProtectionSettingsSchema,
+  RESERVED_ADDRESSES,
+  type Diagnostic,
+  type MediaProtectionSettings,
+  type PageKind,
+  type ProjectV2,
+} from '@psb/core-schema';
 import {
   GitServiceError,
   createGitService,
@@ -222,6 +229,171 @@ export function collectionHasChildrenDiagnostic(
 
 const RESERVED_ADDRESS_SET = new Set(RESERVED_ADDRESSES.map((word) => word.toLowerCase()));
 const SLUG_SEGMENT_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+
+export function isReservedAddressSegment(segment: string): boolean {
+  return RESERVED_ADDRESS_SET.has(segment.toLowerCase());
+}
+
+/** 计算新导航项的下一个唯一 `order` 值（基于 `max(order) + 1`）。 */
+export function nextNavigationOrder(navigation: readonly { readonly order: number }[]): number {
+  if (navigation.length === 0) {
+    return 0;
+  }
+  return Math.max(...navigation.map((item) => item.order)) + 1;
+}
+
+/** 校验页面父子层级约束（禁止悬空、自环、祖先成环、撤下父页、home/detail-preset 父页或为 home/detail-preset 设置父页）。 */
+export function validatePageParentHierarchy(
+  pages: ReadonlyMap<
+    string,
+    { readonly kind: PageKind; readonly parentId: string | null; readonly withdrawn?: boolean }
+  >,
+  target: { readonly id: string; readonly kind: PageKind; readonly parentId: string | null },
+): { readonly message: string; readonly details: Readonly<Record<string, unknown>> } | null {
+  if (target.parentId === null) {
+    return null;
+  }
+  if (target.kind === 'home' || target.kind === 'detail-preset') {
+    return {
+      message: `${target.kind} 页面不允许设置父页面`,
+      details: { reason: 'invalid-parent', pageId: target.id, parentId: target.parentId },
+    };
+  }
+  if (target.parentId === target.id) {
+    return {
+      message: '页面不能将自己设为父页面',
+      details: { reason: 'parent-cycle', pageId: target.id, parentId: target.parentId },
+    };
+  }
+  const parent = pages.get(target.parentId);
+  if (parent === undefined) {
+    return {
+      message: `找不到父页面：${target.parentId}`,
+      details: { reason: 'invalid-parent', pageId: target.id, parentId: target.parentId },
+    };
+  }
+  if (parent.withdrawn === true) {
+    return {
+      message: `父页面已撤下，不能挂接子页面：${target.parentId}`,
+      details: { reason: 'invalid-parent', pageId: target.id, parentId: target.parentId },
+    };
+  }
+  if (parent.kind === 'home' || parent.kind === 'detail-preset') {
+    return {
+      message: `${parent.kind} 页面不允许作为父页面`,
+      details: { reason: 'invalid-parent', pageId: target.id, parentId: target.parentId },
+    };
+  }
+  const visited = new Set<string>([target.id]);
+  let cursor: string | null = target.parentId;
+  while (cursor !== null) {
+    if (visited.has(cursor)) {
+      return {
+        message: '页面父子关系存在循环引用',
+        details: { reason: 'parent-cycle', pageId: target.id, parentId: target.parentId },
+      };
+    }
+    visited.add(cursor);
+    const node = pages.get(cursor);
+    if (node === undefined) {
+      break;
+    }
+    cursor = node.parentId;
+  }
+  return null;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function pickDefinedEntries(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/** 仅提取调用方显式传入的 `mediaProtection` 子字段，避免 Zod 默认值覆盖已有配置。 */
+export function extractRawMediaProtectionPatch(
+  rawPatch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawPatch)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (key === 'watermark' || key === 'antiTheft') {
+      out[key] = isPlainRecord(value) ? pickDefinedEntries(value) : value;
+    } else if (key === 'exifFrame') {
+      if (isPlainRecord(value)) {
+        const framePatch = pickDefinedEntries(value);
+        if (isPlainRecord(value['fields'])) {
+          framePatch['fields'] = pickDefinedEntries(value['fields']);
+        }
+        out[key] = framePatch;
+      } else {
+        out[key] = value;
+      }
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/** 按调用方显式传入的子键深合并 `mediaProtection`，再做 Schema 校验（保留未传子字段）。 */
+export function mergeMediaProtectionPatch(
+  existing: MediaProtectionSettings | undefined,
+  rawPatch: Record<string, unknown>,
+):
+  | { readonly ok: true; readonly value: MediaProtectionSettings }
+  | {
+      readonly ok: false;
+      readonly issues: readonly {
+        readonly code: string;
+        readonly path: readonly PropertyKey[];
+        readonly message: string;
+      }[];
+    } {
+  const partial = extractRawMediaProtectionPatch(rawPatch);
+  const merged: Record<string, unknown> = { ...(existing ?? {}) };
+  if ('watermark' in partial) {
+    merged['watermark'] = isPlainRecord(partial['watermark'])
+      ? { ...(existing?.watermark ?? {}), ...partial['watermark'] }
+      : partial['watermark'];
+  }
+  if ('antiTheft' in partial) {
+    merged['antiTheft'] = isPlainRecord(partial['antiTheft'])
+      ? { ...(existing?.antiTheft ?? {}), ...partial['antiTheft'] }
+      : partial['antiTheft'];
+  }
+  if ('exifFrame' in partial) {
+    if (isPlainRecord(partial['exifFrame'])) {
+      const incomingFrame = partial['exifFrame'];
+      const nextFrame: Record<string, unknown> = {
+        ...(existing?.exifFrame ?? {}),
+        ...incomingFrame,
+      };
+      if ('fields' in incomingFrame) {
+        nextFrame['fields'] = isPlainRecord(incomingFrame['fields'])
+          ? { ...(existing?.exifFrame?.fields ?? {}), ...incomingFrame['fields'] }
+          : incomingFrame['fields'];
+      }
+      merged['exifFrame'] = nextFrame;
+    } else {
+      merged['exifFrame'] = partial['exifFrame'];
+    }
+  }
+  const parsed = MediaProtectionSettingsSchema.safeParse(merged);
+  if (!parsed.success) {
+    return { ok: false, issues: parsed.error.issues };
+  }
+  return { ok: true, value: parsed.data };
+}
 
 /** 返回首个未被占用的地址：优先基地址 `base`，冲突时依次尝试 `${base}-2`、`${base}-3`... */
 export function nextFreeAddress(base: string, taken: ReadonlySet<string>): string {

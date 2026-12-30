@@ -19,7 +19,7 @@ version: 4
 ## 我怎么干
 1. **分清职责**：导航里有哪些页与顺序（→ `psb-organize`）；导航标签与版权文案（→ `psb-copy`）；页脚、关于/署名页结构、导航形态与语言切换器模式（我）。
 2. **四态语言切换器（`settings.localeSwitcher`）**：
-   - v2 站点支持四态外置零内联脚本切换器：`header-dropdown`（默认，页眉地球下拉菜单）、`header-inline`（页眉平铺胶囊）、`footer`（页脚平铺胶囊）或 `hidden`（隐藏）；单语言站点自动隐藏。可通过 Studio「站点 → 导航」或 MCP `psb_manage_pages_and_nav` / `psb_style_and_protection` 切换。
+   - v2 站点支持四态外置零内联脚本切换器：`header-dropdown`（默认，页眉地球下拉菜单）、`header-inline`（页眉平铺胶囊）、`footer`（页脚平铺胶囊）或 `hidden`（隐藏）；单语言站点自动隐藏。可通过 Studio「站点 → 导航」或 MCP `psb_style_and_protection` / `psb_update_copy_and_i18n` 切换。
 3. **页脚与关于/署名页规则**：
    - 页脚只放用户提供的信息（备案号、联系方式、版权句）；绝不编造。
    - 关于页按 `psb-plan` 栏目或围绕「你是谁、拍什么、怎么联系」组织；署名页与作品署名保持一致。

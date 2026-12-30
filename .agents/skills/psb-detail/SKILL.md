@@ -19,7 +19,7 @@ version: 4
 - "Show camera settings (camera / lens / shutter / aperture / ISO)."
 
 ## 我怎么干
-1. **先读真实样本**：用 `psb content show` 或 MCP `psb_list_pages_and_collections` 查看 `detail-preset` 页与样本作品的 `exif`、`params`、`locationName`、`rotation`、`focalPoint`。
+1. **先读真实样本**：用 `psb content show` 或 MCP `psb_list_pages_and_collections` 查看 `detail-preset` 页配置，并用 `psb_list_assets_and_works` / `psb_query_library` 读取样本作品与素材的 `exif`、`params`、`locationName`、`rotation`、`focalPoint`。
 2. **如实利用自动 EXIF + 手工参数双轨**：
    - 站点在导入（桌面导入、自托管上传、`psb_import_and_rescan`）时会自动从常见图片与 8 种相机 RAW（含 HEIC/DNG/CR2/CR3/NEF/ARW/RAF/ORF/RW2）提取 `Asset.exif`（拍摄时间、相机、镜头、焦距、光圈、快门、ISO），并由详情板块自动格式化展示（缺失项折叠，不留冗余分隔符）。
    - **隐私红线**：系统严格剥离且绝不读取/显示 EXIF GPS 经纬度；需要展示地点时，使用作者手工填写的 `locationName`（文字改动交 `psb-copy`）。

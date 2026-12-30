@@ -22,7 +22,7 @@ version: 4
 2. **Clarify the opening impression**: Should the opener feature a single hero shot or a series? What should visitors remember first? If crop framing needs adjustment, set `focalPoint` via `psb-curate`.
 3. **Propose order before editing**: Present a homepage block sequence sized to the content, explaining each block in one sentence; apply after approval.
 4. **v2 homepage composition rules**:
-   - Select official blocks or compositions from the active style family (preview with MCP `psb_discover_blocks` / `psb_inspect_block` using real site photos), binding opening works via declared parameters, input slots, `surface`, and `clickAction` (`lightbox` / `work-detail`); never modify bundled block originals or global CSS.
+   - Select official blocks or compositions from the active style family (use MCP `psb_discover_blocks` for metadata and `psb_inspect_block` for bundled 640px static dark/light thumbnails; `psb_preview_and_audit(target="block")` uses placeholder samples, and only `target="page"` renders with real site photos), binding opening works via declared parameters, input slots, `surface`, and `clickAction` (`lightbox` / `work-detail`); never modify bundled block originals or global CSS.
    - Under default `tiered` policy, full homepage recomposition stages as a visual diff proposal in `.studio/ai-proposals/` for human `Apply` / `Discard` review. Keep v1 projects read-only compatible.
 5. **Build & verify**: Wait for a real build after applying before checking desktop and mobile widths in preview; CLI uses `psb check` and `psb build`.
 

@@ -14,6 +14,7 @@ import {
   writeActiveSitePointer,
 } from '@psb/project-io';
 
+import { validateProjectRootPath } from '../../args.js';
 import { runCheck } from '../../commands/check.js';
 import { toLockSnapshot } from '../../lock.js';
 import {
@@ -201,6 +202,14 @@ async function handleSwitchSite(
     return errorResult('请提供有效的目标站点根目录路径 root');
   }
   const targetRoot = resolve(ctx.deps.cwd, rawRoot.trim());
+  const rootCheck = validateProjectRootPath(targetRoot);
+  if (!rootCheck.ok) {
+    return errorResult(`站点根路径无效：${rootCheck.expected}`, {
+      reason: rootCheck.reason,
+      expected: rootCheck.expected,
+      received: rootCheck.received,
+    });
+  }
   if (ctx.sessionId !== undefined) {
     const lockedRoot = resolve(ctx.sessionRoot ?? ctx.root);
     const lockInfo = await readLockInfo(lockedRoot);

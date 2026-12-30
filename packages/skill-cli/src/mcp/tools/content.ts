@@ -13,7 +13,6 @@ import { join } from 'node:path';
 import {
   CollectionSchema,
   LocaleSwitcherModeSchema,
-  MediaProtectionSettingsSchema,
   NavigationItemSchema,
   PageHeadingModeSchema,
   PageKindSchema,
@@ -57,11 +56,16 @@ import {
   allocateWorkAddresses,
   commitChanges,
   createDiskRollbackTracker,
+  extractRawMediaProtectionPatch,
   ioFailureOf,
+  isReservedAddressSegment,
+  mergeMediaProtectionPatch,
+  nextNavigationOrder,
   syncPrimaryAndLocalized,
   syncSceneNotesAndLocalized,
   validateAddressEntry,
   validateLocalizedTitleEntries,
+  validatePageParentHierarchy,
   validatePrimaryTitle,
 } from '../../commands/content-shared.js';
 import { preconditionError } from '../../errors.js';
@@ -102,6 +106,7 @@ async function routeProposalItems(options: {
   readonly entityCount: number;
   readonly subOp?: string;
   readonly mode?: string;
+  readonly hasProjectBlock?: boolean;
   readonly items: readonly ProposalItem[];
   readonly expectedRevision?: string;
   readonly dryRun: boolean;
@@ -128,6 +133,7 @@ async function routeProposalItems(options: {
   const intentSize = classifyWriteIntent(options.operation, options.entityCount, {
     ...(options.subOp === undefined ? {} : { subOp: options.subOp }),
     ...(options.mode === undefined ? {} : { mode: options.mode }),
+    ...(options.hasProjectBlock === undefined ? {} : { hasProjectBlock: options.hasProjectBlock }),
   });
   const stage = shouldStageProposal(safetyTier, intentSize);
 
@@ -1033,38 +1039,44 @@ function resolveBlockInputItem(
   const preferredFamilyId = explicitFamilyId ?? defaultFamily?.id;
 
   const matchedEntry =
-    requestedOrigin === 'design' && explicitFamilyId !== undefined
+    requestedOrigin === 'design' && preferredFamilyId !== undefined
       ? catalog.find(
           (entry) =>
             entry.origin === requestedOrigin &&
             entry.blockId === blockId &&
-            entry.family?.id === explicitFamilyId,
+            entry.family?.id === preferredFamilyId,
         )
-      : (catalog.find(
-          (entry) =>
-            entry.origin === requestedOrigin &&
-            entry.blockId === blockId &&
-            (preferredFamilyId === undefined || entry.family?.id === preferredFamilyId),
-        ) ??
-        catalog.find((entry) => entry.origin === requestedOrigin && entry.blockId === blockId));
+      : catalog.find((entry) => entry.origin === requestedOrigin && entry.blockId === blockId);
 
   if (
     requestedOrigin === 'design' &&
-    explicitFamilyId !== undefined &&
+    preferredFamilyId !== undefined &&
     matchedEntry === undefined
   ) {
     return {
       ok: false,
-      reason: `在风格族 ${explicitFamilyId} 中找不到板块：${blockId}`,
+      reason:
+        explicitFamilyId !== undefined
+          ? `在风格族 ${explicitFamilyId} 中找不到板块：${blockId}`
+          : `在默认风格族 ${preferredFamilyId} 中找不到板块：${blockId}（如需跨风格族引用，请显式传入 familyId）`,
     };
   }
 
-  const variantId =
-    typeof raw['variantId'] === 'string'
-      ? raw['variantId']
-      : (matchedEntry?.variants[0]?.id ?? 'default');
+  const explicitVariantId = typeof raw['variantId'] === 'string' ? raw['variantId'] : undefined;
+  const variantId = explicitVariantId ?? matchedEntry?.variants[0]?.id ?? 'default';
   const variant =
-    matchedEntry?.variants.find((item) => item.id === variantId) ?? matchedEntry?.variants[0];
+    matchedEntry === undefined
+      ? undefined
+      : explicitVariantId !== undefined
+        ? matchedEntry.variants.find((item) => item.id === explicitVariantId)
+        : matchedEntry.variants[0];
+
+  if (matchedEntry !== undefined && explicitVariantId !== undefined && variant === undefined) {
+    return {
+      ok: false,
+      reason: `板块 ${blockId} 不存在变体：${explicitVariantId}`,
+    };
+  }
 
   const blockVersion =
     typeof raw['blockVersion'] === 'string'
@@ -1292,8 +1304,16 @@ async function handleUpdatePageBlocks(
   const policyRes = await readAiPolicy(root, deps.now);
   const safetyTier = policyRes.ok ? policyRes.value.safetyTier : 'tiered';
   const blockInputCount = Array.isArray(args['blocks']) ? args['blocks'].length : 1;
+  const hasProjectBlock =
+    (operation === 'append' || operation === 'replace_all' || operation === 'replace_at') &&
+    Array.isArray(args['blocks']) &&
+    args['blocks'].some(
+      (entry) =>
+        isRecord(entry) && (entry['source'] === 'project' || entry['origin'] === 'project'),
+    );
   const pageBlocksIntentSize = classifyWriteIntent('update-page-blocks', blockInputCount, {
     subOp: operation,
+    hasProjectBlock,
   });
   const shouldStage = shouldStageProposal(safetyTier, pageBlocksIntentSize);
 
@@ -1337,6 +1357,7 @@ async function handleUpdatePageBlocks(
       operation: 'update-page-blocks',
       entityCount: blockInputCount,
       subOp: operation,
+      hasProjectBlock,
       items: [item],
       expectedRevision: expectedRevision ?? preRev.currentRevision,
       dryRun,
@@ -1373,6 +1394,8 @@ async function handleUpdatePageBlocks(
 
     const draftCheck = await validateBlockPageDraft(root, computed.after, {
       toolVersion: lockedDeps.appVersion,
+      includeRelations: true,
+      allLocales: true,
       ...(lockedDeps.productionStyleFamilyRoots === undefined
         ? {}
         : { productionStyleFamilyRoots: lockedDeps.productionStyleFamilyRoots }),
@@ -2205,7 +2228,28 @@ async function handleManagePagesAndNav(
       typeof args['title'] === 'string' && args['title'].trim() !== ''
         ? args['title'].trim()
         : '新建页面';
+    if (
+      args['parentId'] !== undefined &&
+      args['parentId'] !== null &&
+      typeof args['parentId'] !== 'string'
+    ) {
+      return errorResult('parentId 必须是字符串或 null');
+    }
     const parentId = typeof args['parentId'] === 'string' ? args['parentId'] : null;
+    const pageHierarchyMap = new Map(
+      [...v2Pages.entries()].map(([id, entry]) => [
+        id,
+        { kind: entry.page.kind, parentId: entry.page.parentId, withdrawn: entry.page.withdrawn },
+      ]),
+    );
+    const parentErr = validatePageParentHierarchy(pageHierarchyMap, {
+      id: pageId,
+      kind: kindParsed.data,
+      parentId,
+    });
+    if (parentErr !== null) {
+      return errorResult(parentErr.message, parentErr.details);
+    }
     const order =
       typeof args['order'] === 'number' && Number.isInteger(args['order'])
         ? args['order']
@@ -2269,7 +2313,13 @@ async function handleManagePagesAndNav(
       } else {
         const parentSlug = parentId !== null ? project.addresses[locale]?.[parentId] : undefined;
         const leaf = `page-${pageId.slice(-6).toLowerCase()}`;
-        addressesPatch[locale] = parentSlug !== undefined ? `${parentSlug}/${leaf}` : leaf;
+        const parentFirstSeg = parentSlug?.split('/')[0] ?? '';
+        const safeParentPrefix =
+          parentSlug !== undefined && !isReservedAddressSegment(parentFirstSeg)
+            ? parentSlug
+            : undefined;
+        addressesPatch[locale] =
+          safeParentPrefix !== undefined ? `${safeParentPrefix}/${leaf}` : leaf;
       }
     }
     const nextNavigation = inNavigation
@@ -2278,7 +2328,7 @@ async function handleManagePagesAndNav(
           {
             pageId,
             label: { [project.site.sourceLocale]: title },
-            order: project.navigation.length,
+            order: nextNavigationOrder(project.navigation),
           },
         ]
       : undefined;
@@ -2383,13 +2433,55 @@ async function handleManagePagesAndNav(
           nextIntro[loc] = val;
         }
       }
+      if (
+        args['parentId'] !== undefined &&
+        args['parentId'] !== null &&
+        typeof args['parentId'] !== 'string'
+      ) {
+        return errorResult('parentId 必须是字符串或 null');
+      }
       const nextParentId =
         args['parentId'] === null || typeof args['parentId'] === 'string'
           ? args['parentId']
           : existing.page.parentId;
+      if (args['parentId'] !== undefined) {
+        const pageHierarchyMap = new Map(
+          [...v2Pages.entries()].map(([id, entry]) => [
+            id,
+            {
+              kind: entry.page.kind,
+              parentId: id === pageId ? nextParentId : entry.page.parentId,
+              withdrawn: entry.page.withdrawn,
+            },
+          ]),
+        );
+        const parentErr = validatePageParentHierarchy(pageHierarchyMap, {
+          id: pageId,
+          kind: existing.page.kind,
+          parentId: nextParentId,
+        });
+        if (parentErr !== null) {
+          return errorResult(parentErr.message, parentErr.details);
+        }
+      }
+      if (existing.page.kind === 'home' && args['withdrawn'] === true) {
+        return errorResult(
+          '首页受保护，不允许撤下',
+          preconditionError('invalid-state', `content/pages/${pageId}.md`),
+        );
+      }
+      const titleSync =
+        typeof args['title'] === 'string'
+          ? syncPrimaryAndLocalized({
+              sourceLocale: project.site.sourceLocale,
+              existingPrimary: existing.page.title,
+              existingLocalized: existing.page.titleLocalized,
+              incomingPrimary: args['title'],
+            })
+          : undefined;
       const nextPage: PageV2 = {
         ...existing.page,
-        ...(typeof args['title'] === 'string' ? { title: args['title'].trim() } : {}),
+        ...(titleSync === undefined ? {} : { title: titleSync.primary }),
         ...(args['intro'] === undefined ? {} : { intro: nextIntro }),
         parentId: nextParentId,
         ...(typeof args['order'] === 'number' && Number.isInteger(args['order'])
@@ -2400,6 +2492,29 @@ async function handleManagePagesAndNav(
           ? { inNavigation: args['inNavigation'] }
           : {}),
       };
+      if (titleSync !== undefined) {
+        if (titleSync.localized === undefined) {
+          delete nextPage.titleLocalized;
+        } else {
+          nextPage.titleLocalized = titleSync.localized;
+        }
+      }
+      let nextNavigation: ProjectV2['navigation'] | undefined;
+      if (typeof args['inNavigation'] === 'boolean') {
+        const existsInNav = project.navigation.some((item) => item.pageId === pageId);
+        if (args['inNavigation'] && !existsInNav) {
+          nextNavigation = [
+            ...project.navigation,
+            {
+              pageId,
+              label: { [project.site.sourceLocale]: nextPage.title },
+              order: nextNavigationOrder(project.navigation),
+            },
+          ];
+        } else if (!args['inNavigation'] && existsInNav) {
+          nextNavigation = project.navigation.filter((item) => item.pageId !== pageId);
+        }
+      }
       const body = typeof args['body'] === 'string' ? args['body'] : existing.body;
       let addressesPatch: Record<string, string> | undefined;
       if (args['addresses'] !== undefined) {
@@ -2445,6 +2560,7 @@ async function handleManagePagesAndNav(
           page: nextPage,
           body,
           ...(addressesPatch === undefined ? {} : { addresses: addressesPatch }),
+          ...(nextNavigation === undefined ? {} : { navigation: nextNavigation }),
         },
         selectedByDefault: true,
       });
@@ -2460,6 +2576,16 @@ async function handleManagePagesAndNav(
         '首页受保护，不允许删除',
         preconditionError('invalid-state', `content/pages/${pageId}.md`),
       );
+    }
+    const childIds = [...v2Pages.values()]
+      .filter((entry) => entry.page.parentId === pageId)
+      .map((entry) => entry.page.id);
+    if (childIds.length > 0) {
+      return errorResult(`该页面下仍有 ${String(childIds.length)} 个子页面，请先移走或删除子页面`, {
+        ...preconditionError('invalid-state', `content/pages/${pageId}.md`),
+        reason: 'has-children',
+        childIds,
+      });
     }
     primaryOp = 'delete-page';
     items.push({
@@ -2583,33 +2709,33 @@ async function handleComposePageBlocks(
     if (targetBlock === undefined) {
       return errorResult(`页面中找不到板块实例：${instanceId}`);
     }
+    if (targetBlock.source === 'system') {
+      return errorResult(`系统占位板块不支持 patch_params 修改：${instanceId}`);
+    }
     const paramsPatch = isRecord(args['params']) ? args['params'] : {};
     const bindingsPatch = isRecord(args['bindings']) ? args['bindings'] : undefined;
     const pageHeading = PageHeadingModeSchema.safeParse(args['pageHeading']);
-    const nextBlock: BlockInstance =
-      targetBlock.source === 'system'
-        ? targetBlock
-        : ({
-            ...targetBlock,
-            params: { ...targetBlock.params, ...paramsPatch },
-            ...(bindingsPatch === undefined
-              ? {}
-              : {
-                  bindings: {
-                    ...targetBlock.bindings,
-                    ...bindingsPatch,
-                  } as BlockInstance['bindings'],
-                }),
-            ...(args['surface'] !== undefined
-              ? { surface: args['surface'] as typeof targetBlock.surface }
-              : {}),
-            ...(args['clickAction'] !== undefined
-              ? { clickAction: args['clickAction'] as typeof targetBlock.clickAction }
-              : {}),
-            ...(args['blockLink'] !== undefined
-              ? { blockLink: args['blockLink'] as typeof targetBlock.blockLink }
-              : {}),
-          } as BlockInstance);
+    const nextBlock: BlockInstance = {
+      ...targetBlock,
+      params: { ...targetBlock.params, ...paramsPatch },
+      ...(bindingsPatch === undefined
+        ? {}
+        : {
+            bindings: {
+              ...targetBlock.bindings,
+              ...bindingsPatch,
+            } as BlockInstance['bindings'],
+          }),
+      ...(args['surface'] !== undefined
+        ? { surface: args['surface'] as typeof targetBlock.surface }
+        : {}),
+      ...(args['clickAction'] !== undefined
+        ? { clickAction: args['clickAction'] as typeof targetBlock.clickAction }
+        : {}),
+      ...(args['blockLink'] !== undefined
+        ? { blockLink: args['blockLink'] as typeof targetBlock.blockLink }
+        : {}),
+    } as BlockInstance;
     const nextPage: PageV2 = {
       ...pageDoc.value,
       layout: {
@@ -2629,12 +2755,16 @@ async function handleComposePageBlocks(
       targetId: pageId,
       targetPath: `content/pages/${pageId}.md`,
       risk: 'low',
-      before: targetBlock,
+      before: pageDoc.value,
       after: nextPage,
       patch: {
         blockInstanceId: instanceId,
         params: paramsPatch,
         ...(bindingsPatch === undefined ? {} : { bindings: bindingsPatch }),
+        ...(args['surface'] !== undefined ? { surface: args['surface'] } : {}),
+        ...(args['clickAction'] !== undefined ? { clickAction: args['clickAction'] } : {}),
+        ...(args['blockLink'] !== undefined ? { blockLink: args['blockLink'] } : {}),
+        ...(pageHeading.success ? { pageHeading: pageHeading.data } : {}),
       },
       selectedByDefault: true,
     };
@@ -2702,12 +2832,13 @@ async function handleUpdateCopyAndI18n(
     return errorResult('读取站点内容失败', loaded.failure);
   }
   const pageDocs = await readPageDocuments(root);
-  const existingPageIds = new Set<string>();
+  const v2PageById = new Map<string, PageV2>();
   for (const doc of pageDocs) {
     if (doc.kind === 'v2') {
-      existingPageIds.add(doc.value.id);
+      v2PageById.set(doc.value.id, doc.value);
     }
   }
+  const existingPageIds = new Set(v2PageById.keys());
   const workById = new Map(loaded.value.works.map((work) => [work.id, work]));
   const existingCollectionIds = new Set(loaded.value.collections.map((col) => col.id));
 
@@ -2875,6 +3006,79 @@ async function handleUpdateCopyAndI18n(
       }
     }
 
+    for (const locKey of ['footer', 'intro', 'text'] as const) {
+      if (raw[locKey] !== undefined) {
+        if (!isRecord(raw[locKey])) {
+          return errorResult(`${locKey} 必须是语言到字符串的映射对象`);
+        }
+        for (const [loc, val] of Object.entries(raw[locKey])) {
+          if (typeof val !== 'string') {
+            return errorResult(`${locKey}.${loc} 必须是字符串`);
+          }
+        }
+      }
+    }
+    if (raw['navigation'] !== undefined) {
+      if (targetKind !== 'project') {
+        return errorResult('navigation 仅支持 targetKind=project');
+      }
+      const navParsed = NavigationItemSchema.array().safeParse(raw['navigation']);
+      if (!navParsed.success) {
+        return schemaValidationErrorResult('navigation 参数不合法', navParsed.error.issues);
+      }
+      const navOrders = navParsed.data.map((n) => n.order);
+      if (new Set(navOrders).size !== navOrders.length) {
+        return errorResult('导航槽位 order 不允许重复');
+      }
+      const navPageIds = navParsed.data.map((n) => n.pageId);
+      if (new Set(navPageIds).size !== navPageIds.length) {
+        return errorResult('导航列表中不允许重复包含同一页面');
+      }
+      for (const nav of navParsed.data) {
+        if (!existingPageIds.has(nav.pageId)) {
+          return errorResult(`导航指向的页面不存在：${nav.pageId}`);
+        }
+      }
+    }
+    if (raw['blockText'] !== undefined) {
+      if (targetKind !== 'page') {
+        return errorResult('blockText 仅支持 targetKind=page');
+      }
+      if (!isRecord(raw['blockText']) || typeof raw['blockText']['instanceId'] !== 'string') {
+        return errorResult('blockText 必须是包含字符串 instanceId 的对象');
+      }
+      const targetInst = raw['blockText']['instanceId'];
+      const inputName =
+        raw['blockText']['inputName'] === undefined
+          ? 'text'
+          : typeof raw['blockText']['inputName'] === 'string'
+            ? raw['blockText']['inputName']
+            : null;
+      if (inputName === null) {
+        return errorResult('blockText.inputName 必须是字符串');
+      }
+      if (!isRecord(raw['blockText']['value'])) {
+        return errorResult('blockText.value 必须是语言到字符串的映射对象');
+      }
+      for (const [loc, val] of Object.entries(raw['blockText']['value'])) {
+        if (typeof val !== 'string') {
+          return errorResult(`blockText.value.${loc} 必须是字符串`);
+        }
+      }
+      const targetPage = v2PageById.get(targetId);
+      const targetBlock = targetPage?.layout.blocks.find((b) => b.instanceId === targetInst);
+      if (targetBlock === undefined) {
+        return errorResult(`页面中找不到目标板块实例：${targetInst}`);
+      }
+      if (targetBlock.source === 'system') {
+        return errorResult(`系统占位板块不支持 blockText 修改：${targetInst}`);
+      }
+      const prevBinding = targetBlock.bindings[inputName];
+      if (prevBinding !== undefined && prevBinding.type !== 'text') {
+        return errorResult(`板块槽位 ${inputName} 不是 text 类型，无法用 blockText 覆盖`);
+      }
+    }
+
     const patch: Record<string, unknown> = {};
     for (const key of [
       'name',
@@ -2968,12 +3172,17 @@ async function handleStyleAndProtection(
   }
 
   const protectionPatch: Record<string, unknown> = {};
+  let mergedMediaProtectionAfter: Record<string, unknown> | undefined;
   if (isRecord(args['mediaProtection'])) {
-    const mpCheck = MediaProtectionSettingsSchema.safeParse(args['mediaProtection']);
-    if (!mpCheck.success) {
-      return schemaValidationErrorResult('mediaProtection 参数不合法', mpCheck.error.issues);
+    const mpCheck = mergeMediaProtectionPatch(
+      currentProject.settings.mediaProtection,
+      args['mediaProtection'],
+    );
+    if (!mpCheck.ok) {
+      return schemaValidationErrorResult('mediaProtection 参数不合法', mpCheck.issues);
     }
-    protectionPatch['mediaProtection'] = mpCheck.data;
+    protectionPatch['mediaProtection'] = extractRawMediaProtectionPatch(args['mediaProtection']);
+    mergedMediaProtectionAfter = mpCheck.value;
   }
   if (typeof args['defaultLightbox'] === 'boolean') {
     protectionPatch['defaultLightbox'] = args['defaultLightbox'];
@@ -3000,6 +3209,9 @@ async function handleStyleAndProtection(
       targetPath: 'project.json',
       risk: 'medium',
       before: currentProject.settings,
+      ...(mergedMediaProtectionAfter === undefined
+        ? {}
+        : { after: { ...currentProject.settings, mediaProtection: mergedMediaProtectionAfter } }),
       patch: protectionPatch,
       selectedByDefault: true,
     });

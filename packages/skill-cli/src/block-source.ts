@@ -23,11 +23,13 @@ import {
   canonicalJson,
   createProjectBlocksReader,
   readPageDocuments,
+  readPageDocumentsTolerant,
   readProjectDocument,
   readSchemaVersion,
   writeFrontMatter,
 } from '@psb/project-io';
 import {
+  BLOCK_RESOURCE_RENDER_CONTRACT_VERSION,
   blockResourceView,
   computeManifestDigest,
   isWithinRoot,
@@ -177,6 +179,7 @@ export async function loadBlockSource(
     readonly productionStyleFamilyRoots?: readonly string[];
     readonly runtimeVendorRoots?: readonly string[];
     readonly scanAllProjectBlocks?: boolean;
+    readonly tolerantPages?: boolean;
   },
 ): Promise<
   | {
@@ -208,7 +211,9 @@ export async function loadBlockSource(
   // 跳过 `loadContentTolerant` 中的资产重复扫描，改为下方原片元数据快路径 + 派生图单遍扫描（V-16）。
   const content = await loadContentTolerant(root, { skipPages: true, includeAssetBytes: false });
   if (content.issues.length > 0) return { ok: false, failure: schemaError(content.issues) };
-  const documents = await readPageDocuments(root);
+  const documents = options.tolerantPages
+    ? (await readPageDocumentsTolerant(root)).pages
+    : await readPageDocuments(root);
   if (documents.some((page) => page.kind !== 'v2'))
     return {
       ok: false,
@@ -577,7 +582,7 @@ export async function loadBlockSource(
       assetFiles,
       ...(watermarkLogo === undefined ? {} : { mediaProtectionLogoSha256: watermarkLogo.sha256 }),
       toolVersion: options.toolVersion,
-      renderContractVersion: 3,
+      renderContractVersion: BLOCK_RESOURCE_RENDER_CONTRACT_VERSION,
     }),
   };
 }

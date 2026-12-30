@@ -27,14 +27,14 @@ version: 4
 3. **版本号**：必须是精确的三段式语义化版本（如 `1.0.0`），并与目录名及 `block.json` 的 `version` 字段一致。
 
 ## 2. 清单 `block.json` 规范
-- `manifestVersion`: `1`，`renderContractVersion`: `3`。
+- `manifestVersion`: `1`，`renderContractVersion`: `4`（加载器同时兼容 `3` 与 `4`，当前默认 `4`）。
 - `id` 与 `version` 必须分别等于目录名与版本目录名。
 - `name`: 多语言显示名（至少包含站点源语言，如 `{ "zh-CN": "常见问题折叠" }`）。
 - `pageKinds`: 允许放入的页面类型数组，如 `["home", "about", "custom"]`（详情页为 `"detail-preset"`）。
 - `inputs`: 声明可供 Studio 检查器绑定的输入槽（支持 `text`、`links`、`works`、`collection`、`assets`、`context`），例如：
   `{ "name": "heading", "type": "text", "required": false, "role": "content", "localizable": true }`
 - `fonts`: 必须为空数组 `[]`（自定义板块禁止自带或加载远程字体，一律使用站点 `--psb-*` 字体变量或系统字体）。
-- `variants`: 至少声明一个变体，指定 `files.html`、`files.css` 与可选的 `files.script`（均只写相对本版本目录的文件名，如 `"index.html"`、`"style.css"`、`"script.mjs"`）。如果填写了 `bytes`、`sha256` 或清单 `digest`，必须保证与磁盘字节严格一致；省略时由加载器按实际文件自动核验。
+- `variants`: 至少声明一个变体，指定 `files.html`、`files.css` 与可选的 `files.script`（均为对象 `{ "path": "index.html" }`、`{ "path": "style.css" }`、`{ "path": "script.mjs" }`，只写相对本版本目录的文件名）。如果同时填写了 `bytes`、`sha256` 或清单 `digest`，必须保证与磁盘字节严格一致；省略时由加载器按实际文件自动核验。
 
 ## 3. HTML 与标记语法（`index.html`）
 - 只写片段本身（不要写 `<!doctype>`、`<html>`、`<head>`、`<body>`）。

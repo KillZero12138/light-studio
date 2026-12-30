@@ -3,15 +3,15 @@
   "skillCount": 19,
   "skills": {
     "psb-audit": "d0a598711f6b131b",
-    "psb-compose": "3bb2c98193979d2f",
+    "psb-compose": "ba1a62ca8878662f",
     "psb-copy": "c35182e9a45592a9",
     "psb-curate": "60ac98c9594f1248",
-    "psb-custom-block": "5d88f2dfa46a12d9",
+    "psb-custom-block": "b22551de56ebe47d",
     "psb-deploy": "afdcf8676ddd81e1",
-    "psb-detail": "83a48a676333778d",
+    "psb-detail": "c7b3ade4d08b3393",
     "psb-fix": "7cc9ed161bd62366",
-    "psb-frame": "9608d2154dc13760",
-    "psb-home": "d2cdb5c0c884b438",
+    "psb-frame": "ad44a445d0cc2b7e",
+    "psb-home": "bc3533c0465f88ec",
     "psb-mobile": "be0e40727d374a38",
     "psb-new": "d29e20ca76d1d232",
     "psb-organize": "c997fbcb6558c170",
@@ -20,6 +20,6 @@
     "psb-prototype": "7c441bb75b235c51",
     "psb-publish": "51b84e271cf99b84",
     "psb-site": "8cfa42fcbf671e52",
-    "psb-skin": "5f2b0831b888a903"
+    "psb-skin": "0b9aacedffbeda57"
   }
 }

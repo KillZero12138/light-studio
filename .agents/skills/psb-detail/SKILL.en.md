@@ -18,7 +18,7 @@ version: 4
 
 ## How I Work
 
-1. **Inspect a real sample first**: Run `psb content show` or MCP `psb_list_pages_and_collections` to inspect the `detail-preset` page and sample work's `exif`, `params`, `locationName`, `rotation`, and `focalPoint`.
+1. **Inspect a real sample first**: Run `psb content show` or MCP `psb_list_pages_and_collections` to inspect the `detail-preset` page, and use `psb_list_assets_and_works` / `psb_query_library` to read sample work and asset `exif`, `params`, `locationName`, `rotation`, and `focalPoint`.
 2. **Use automatic EXIF + manual parameters honestly**:
    - On import or EXIF rescan (Studio import, `psb_import_and_rescan`), the system automatically extracts `Asset.exif` (capturedAt, camera, lens, focalLength, aperture, shutter, ISO) across standard images, HEIC, and 8 camera RAW formats (DNG/CR2/CR3/NEF/ARW/RAF/ORF/RW2) and folds empty fields cleanly without dangling separators.
    - **Privacy red line**: GPS latitude/longitude is strictly stripped and never displayed; when showing place names, use author-entered `locationName` only (hand text edits to `psb-copy`).

@@ -41,14 +41,17 @@ import {
   DIST_DIR,
   PREVIEW_DIR,
   PUBLISH_RECORD_FILE,
+  cleanupStagedLocales,
+  promoteStagedLocales,
   recordInputs,
+  stageLocale,
   stampOf,
   undeclaredLocale,
   writeIndex,
-  writeLocale,
   trashWorkAssetId,
   type Attempt,
   type ArtifactRecord,
+  type StagedLocaleRecord,
   type WritableLocalePlan,
 } from './build-shared.js';
 
@@ -576,7 +579,7 @@ export async function runBlockBuild(
               const current = await loadBlockSource(global.root, loadOptions);
               return (
                 current.ok &&
-                current.diagnostics.length === 0 &&
+                !current.diagnostics.some((item) => item.severity === 'error') &&
                 canonicalJson({
                   history: await loadBlockHistory(global.root),
                   snapshot: blockSnapshotDigest(current.snapshot, sha256Hex),
@@ -592,14 +595,17 @@ export async function runBlockBuild(
         if (!planned.ok) return planned;
         plans.push(planned.value);
       }
+      const distRoot = join(global.root, DIST_DIR);
+      const stamp = stampOf(ctx.deps.now());
+      const stagedLocales: StagedLocaleRecord[] = [];
       const artifacts: (ArtifactRecord & { readonly previousPublishId?: string | null })[] = [];
+      // 先将所有语言完整暂存并校验通过，再统一切换目录，避免多语言新旧产物混杂。
       for (const plan of plans) {
-        const distRoot = join(global.root, DIST_DIR);
         const record = await publish?.record(plan, join(distRoot, plan.locale), archive);
-        const written = await writeLocale(ctx, {
+        const staged = await stageLocale(ctx, {
           root: global.root,
           distRoot,
-          stamp: stampOf(ctx.deps.now()),
+          stamp,
           plan,
           assetFiles: loaded.snapshot.assetFiles ?? {},
           preview: build.preview,
@@ -608,14 +614,20 @@ export async function runBlockBuild(
             ? {}
             : { extraFiles: [{ path: PUBLISH_RECORD_FILE, content: record.content }] }),
         });
-        if (!written.ok) return written;
+        if (!staged.ok) {
+          await cleanupStagedLocales(stagedLocales);
+          return staged;
+        }
+        stagedLocales.push(staged.value);
         artifacts.push(
           record === undefined
-            ? written.value
-            : { ...written.value, previousPublishId: record.previousPublishId },
+            ? staged.value.artifact
+            : { ...staged.value.artifact, previousPublishId: record.previousPublishId },
         );
       }
-      const indexed = await writeIndex(ctx, join(global.root, DIST_DIR), buildId, artifacts);
+      const promoted = await promoteStagedLocales(ctx, distRoot, stagedLocales);
+      if (!promoted.ok) return promoted;
+      const indexed = await writeIndex(ctx, distRoot, buildId, artifacts);
       return indexed.ok ? { ok: true as const, value: { buildId, artifacts, archive } } : indexed;
     },
   );

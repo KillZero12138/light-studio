@@ -28,7 +28,7 @@ version: 4
    - **Tier 2 · `remap-blocks`**: deterministically remap official blocks to the target family by matching `pageKinds`, non-empty content bindings, and category affinity while preserving `instanceId`, `surface`, and `clickAction`; any block with no compatible equivalent is kept pinned to its source family and reported honestly in `keptBlocks`.
    - **Tier 3 · `rebuild-starter`**: apply one of the 5 official starter templates while keeping all existing `works` and non-empty `collections` intact and safely archiving old pages (`withdrawn: true`).
    - **Restore guarantee**: every swap captures `.studio/last-style-swap.json` for one-click atomic restore in Studio.
-   - **Safety tier note**: under default `tiered` policy, cross-family `remap-blocks` and `rebuild-starter` stage into `.studio/ai-proposals/` for visual diff approval before touching formal files.
+   - **Entry-point note**: `remap-blocks` and `rebuild-starter` are currently executed in Studio (writing a byte-exact rollback snapshot to `.studio/last-style-swap.json` for one-click atomic restore) and are not currently exposed as an MCP tool or CLI command; only the 5 `SiteTheme` fields can be updated via MCP `psb_update_site_theme` / `psb_style_and_protection`.
 4. **Handoff for bespoke visuals/interactions**:
    - Never download remote fonts, modify official bundled originals, or inject unscoped global CSS.
    - When official 597 blocks cannot satisfy a bespoke design or interaction, hand off to `psb-prototype` first to design the sketch, then `psb-custom-block` to finalize under `blocks/<id>/<version>/`.
