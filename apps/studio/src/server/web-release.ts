@@ -27,6 +27,7 @@ import {
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
+import { buildMultiLocaleGatewayHtml } from '@psb/skill-cli';
 import { readProjectDocument } from '@psb/project-io';
 
 import { failureOf, ioFailure, usageFailureOf, type ServiceResult } from './state.js';
@@ -209,47 +210,87 @@ async function writeReleasesIndexAtomic(webRoot: string, index: WebReleasesIndex
 
 async function readReleasesIndex(webRoot: string): Promise<WebReleasesIndex> {
   const filePath = join(webRoot, RELEASES_INDEX_FILE);
+  let text: string;
   try {
-    const raw: unknown = JSON.parse(await readFile(filePath, 'utf8'));
-    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    text = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return { version: 1, currentPublishId: null, releases: [] };
     }
-    const rec = raw as Record<string, unknown>;
-    const currentPublishId =
-      typeof rec['currentPublishId'] === 'string' && rec['currentPublishId'].length > 0
-        ? rec['currentPublishId']
-        : null;
-    const rawReleases = Array.isArray(rec['releases']) ? rec['releases'] : [];
-    const releases: WebReleaseEntry[] = [];
-    for (const item of rawReleases) {
-      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-        continue;
-      }
-      const entry = item as Record<string, unknown>;
-      const publishId = entry['publishId'];
-      const publishedAt = entry['publishedAt'];
-      const primaryLocale = entry['primaryLocale'];
-      const locales = entry['locales'];
-      if (
-        typeof publishId === 'string' &&
-        PUBLISH_ID_PATTERN.test(publishId) &&
-        typeof publishedAt === 'string' &&
-        typeof primaryLocale === 'string' &&
-        Array.isArray(locales) &&
-        locales.every((loc) => typeof loc === 'string')
-      ) {
-        releases.push({
-          publishId,
-          publishedAt,
-          primaryLocale,
-          locales: [...locales],
-        });
-      }
-    }
-    return { version: 1, currentPublishId, releases };
-  } catch {
-    return { version: 1, currentPublishId: null, releases: [] };
+    throw error;
   }
+  const raw: unknown = JSON.parse(text);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Corrupt releases.json: root value must be an object');
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec['version'] !== 1 || !Array.isArray(rec['releases'])) {
+    throw new Error('Corrupt releases.json: invalid version or releases array');
+  }
+  const currentPublishId =
+    typeof rec['currentPublishId'] === 'string' && rec['currentPublishId'].length > 0
+      ? rec['currentPublishId']
+      : null;
+  const releases: WebReleaseEntry[] = [];
+  for (const item of rec['releases']) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error('Corrupt releases.json: invalid release entry');
+    }
+    const entry = item as Record<string, unknown>;
+    const publishId = entry['publishId'];
+    const publishedAt = entry['publishedAt'];
+    const primaryLocale = entry['primaryLocale'];
+    const locales = entry['locales'];
+    if (
+      typeof publishId !== 'string' ||
+      !PUBLISH_ID_PATTERN.test(publishId) ||
+      typeof publishedAt !== 'string' ||
+      typeof primaryLocale !== 'string' ||
+      !Array.isArray(locales) ||
+      !locales.every((loc) => typeof loc === 'string')
+    ) {
+      throw new Error('Corrupt releases.json: malformed release entry fields');
+    }
+    releases.push({
+      publishId,
+      publishedAt,
+      primaryLocale,
+      locales: [...locales],
+    });
+  }
+  return { version: 1, currentPublishId, releases };
+}
+
+type PreviousLinkState =
+  { readonly known: true; readonly target: string | null } | { readonly known: false };
+
+async function readPreviousLinkState(
+  linkAdapter: ReleaseLinkAdapter,
+  webRoot: string,
+): Promise<PreviousLinkState> {
+  try {
+    return { known: true, target: await linkAdapter.readCurrent(webRoot) };
+  } catch {
+    return { known: false };
+  }
+}
+
+async function restorePreviousLink(
+  linkAdapter: ReleaseLinkAdapter,
+  webRoot: string,
+  previous: PreviousLinkState,
+): Promise<void> {
+  if (!previous.known) {
+    // 读取旧 current 状态失败时严禁贸然 unlink，避免把未知线上指向误删。
+    return;
+  }
+  if (previous.target !== null) {
+    await linkAdapter.swapCurrent(webRoot, previous.target).catch(() => undefined);
+    return;
+  }
+  await rm(join(webRoot, CURRENT_LINK_NAME), { recursive: true, force: true }).catch(
+    () => undefined,
+  );
 }
 
 async function verifyNonEmptyFile(
@@ -349,11 +390,41 @@ async function verifyLocaleSnapshot(localeDir: string): Promise<boolean> {
   return true;
 }
 
-/** 校验发布目录（含主语言根与全部次语言子目录）完整性。 */
+/**
+ * 校验发布目录完整性。
+ * - 单语言平铺布局（未传 `primaryLocale` 或无次语言）：校验根目录快照；
+ * - 多语言嵌套布局（传 `primaryLocale` 且存在次语言）：校验根网关 `index.html` 与全部语言子目录快照；
+ *   当 `allowLegacyFlat` 为真且 `<primaryLocale>/site-manifest.json` 不存在时，兼容回退校验旧版平铺主语言目录。
+ */
 export async function verifyReleaseDir(
   releaseDir: string,
   secondaryLocales: readonly string[],
+  primaryLocale?: string,
+  allowLegacyFlat = true,
 ): Promise<boolean> {
+  if (primaryLocale !== undefined && secondaryLocales.length > 0) {
+    if (!(await verifyNonEmptyFile(releaseDir, 'index.html'))) {
+      return false;
+    }
+    const nestedManifest = await stat(join(releaseDir, primaryLocale, 'site-manifest.json')).catch(
+      () => null,
+    );
+    if (nestedManifest !== null && nestedManifest.isFile()) {
+      if (!(await verifyLocaleSnapshot(join(releaseDir, primaryLocale)))) {
+        return false;
+      }
+      for (const locale of secondaryLocales) {
+        if (!(await verifyLocaleSnapshot(join(releaseDir, locale)))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (!allowLegacyFlat) {
+      return false;
+    }
+  }
+
   if (!(await verifyLocaleSnapshot(releaseDir))) {
     return false;
   }
@@ -390,57 +461,102 @@ export async function syncReleaseToWebRoot(
     projectDoc !== null && projectDoc.ok ? projectDoc.value.value.site.sourceLocale : locales[0]!;
   const primaryLocale = locales.includes(sourceLocale) ? sourceLocale : locales[0]!;
   const secondaryLocales = locales.filter((loc) => loc !== primaryLocale);
+  const isMultiLocale = locales.length > 1;
+  const siteName =
+    projectDoc !== null && projectDoc.ok ? projectDoc.value.value.site.name : primaryLocale;
+  const palette =
+    projectDoc !== null && projectDoc.ok && projectDoc.value.kind === 'v2'
+      ? projectDoc.value.value.site.theme?.palette
+      : undefined;
+
+  if (isMultiLocale) {
+    const seenLower = new Set<string>();
+    for (const locale of locales) {
+      const lower = locale.toLowerCase();
+      if (!/^[A-Za-z0-9-]+$/u.test(locale) || seenLower.has(lower)) {
+        return { ok: false, errorKind: 'precondition' };
+      }
+      seenLower.add(lower);
+    }
+  }
 
   const releasesRoot = join(webRoot, RELEASES_DIR);
   const stagingDir = join(releasesRoot, `.staging-${publishId}`);
   const finalDir = join(releasesRoot, publishId);
+  let backupDir: string | null = null;
+  let swappedFinalDir = false;
 
   try {
     await mkdir(releasesRoot, { recursive: true });
     await rm(stagingDir, { recursive: true, force: true });
     await mkdir(stagingDir, { recursive: true });
 
-    // 复制主语言产物到发布槽位根
-    const primaryDist = join(projectRoot, 'dist', primaryLocale);
-    const primaryEntries = await readdir(primaryDist);
-    const primaryEntryLower = new Set(primaryEntries.map((name) => name.toLowerCase()));
-    for (const locale of secondaryLocales) {
-      if (!/^[A-Za-z0-9-]+$/u.test(locale) || primaryEntryLower.has(locale.toLowerCase())) {
-        await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
-        return { ok: false, errorKind: 'precondition' };
+    if (isMultiLocale) {
+      // 多语言与静态导出保持一致：每个语言均落盘至 `<locale>/`，根目录写入网关 `index.html`。
+      for (const locale of locales) {
+        const localeDist = join(projectRoot, 'dist', locale);
+        const targetLocaleDir = join(stagingDir, locale);
+        await mkdir(targetLocaleDir, { recursive: true });
+        for (const entry of await readdir(localeDist)) {
+          await cp(join(localeDist, entry), join(targetLocaleDir, entry), { recursive: true });
+        }
       }
-    }
-    for (const entry of primaryEntries) {
-      await cp(join(primaryDist, entry), join(stagingDir, entry), { recursive: true });
-    }
-
-    // 复制其余语言产物到 `<locale>/` 子目录
-    for (const locale of secondaryLocales) {
-      const localeDist = join(projectRoot, 'dist', locale);
-      const targetLocaleDir = join(stagingDir, locale);
-      await mkdir(targetLocaleDir, { recursive: true });
-      for (const entry of await readdir(localeDist)) {
-        await cp(join(localeDist, entry), join(targetLocaleDir, entry), { recursive: true });
+      const gatewayHtml = buildMultiLocaleGatewayHtml({
+        siteName,
+        defaultLocale: primaryLocale,
+        locales,
+        ...(palette === undefined ? {} : { palette }),
+      });
+      await writeFile(join(stagingDir, 'index.html'), gatewayHtml, 'utf8');
+    } else {
+      // 单语言保持平铺布局：复制 `dist/<primaryLocale>/*` 至发布槽位根。
+      const primaryDist = join(projectRoot, 'dist', primaryLocale);
+      for (const entry of await readdir(primaryDist)) {
+        await cp(join(primaryDist, entry), join(stagingDir, entry), { recursive: true });
       }
     }
 
     await fsyncDirBestEffort(stagingDir);
 
-    // 阶段 2：切换前完整校验
-    const valid = await verifyReleaseDir(stagingDir, secondaryLocales);
+    // 阶段 2：切换前完整校验（新发布严禁回退到旧平铺布局）
+    const valid = await verifyReleaseDir(stagingDir, secondaryLocales, primaryLocale, false);
     if (!valid) {
       await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
       return { ok: false, errorKind: 'env' };
     }
 
-    // 原子落位为 releases/<publishId>
-    await rm(finalDir, { recursive: true, force: true });
-    await rename(stagingDir, finalDir);
+    // 先读取releases.json与current状态，若索引损坏或I/O失败则直接中止，绝不破坏现有发布目录。
+    const existingIndex = await readReleasesIndex(webRoot);
+    const previousLink = await readPreviousLinkState(linkAdapter, webRoot);
+
+    // 原子落位为 releases/<publishId>：若同 publishId 已存在，先移至备份目录以便失败恢复。
+    const existingFinal = await lstat(finalDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    });
+    if (existingFinal !== null) {
+      const candidateBackup = join(
+        releasesRoot,
+        `.backup-${publishId}-${randomBytes(4).toString('hex')}`,
+      );
+      await rename(finalDir, candidateBackup);
+      backupDir = candidateBackup;
+    }
+    try {
+      await rename(stagingDir, finalDir);
+      swappedFinalDir = true;
+    } catch (renameError) {
+      if (backupDir !== null) {
+        await rename(backupDir, finalDir).catch(() => undefined);
+        backupDir = null;
+      }
+      throw renameError;
+    }
     await fsyncDirBestEffort(releasesRoot);
 
-    // 阶段 3：原子切换 current 符号链接（写入 releases.json 失败时恢复旧链接，防止状态分叉）
-    const previousLinkTarget = await linkAdapter.readCurrent(webRoot).catch(() => null);
-    const existingIndex = await readReleasesIndex(webRoot);
+    // 阶段 3：原子切换 current 符号链接（写入 releases.json 失败时恢复旧链接与旧目录，防止状态分叉）
     const deduped = existingIndex.releases.filter((item) => item.publishId !== publishId);
     const updated: WebReleaseEntry[] = [
       ...deduped,
@@ -457,22 +573,34 @@ export async function syncReleaseToWebRoot(
     const pruned = updated.slice(0, prunedCount);
     const retained = updated.slice(prunedCount);
 
-    await linkAdapter.swapCurrent(webRoot, `${RELEASES_DIR}/${publishId}`);
+    let currentSwapped = false;
     try {
+      await linkAdapter.swapCurrent(webRoot, `${RELEASES_DIR}/${publishId}`);
+      currentSwapped = true;
       await writeReleasesIndexAtomic(webRoot, {
         version: 1,
         currentPublishId: publishId,
         releases: retained,
       });
-    } catch (indexError) {
-      if (previousLinkTarget !== null) {
-        await linkAdapter.swapCurrent(webRoot, previousLinkTarget).catch(() => undefined);
-      } else {
-        await rm(join(webRoot, CURRENT_LINK_NAME), { recursive: true, force: true }).catch(
-          () => undefined,
-        );
+    } catch (swapOrIndexError) {
+      if (currentSwapped) {
+        await restorePreviousLink(linkAdapter, webRoot, previousLink);
       }
-      throw indexError;
+      if (swappedFinalDir) {
+        if (backupDir !== null) {
+          await rm(finalDir, { recursive: true, force: true }).catch(() => undefined);
+          await rename(backupDir, finalDir).catch(() => undefined);
+          backupDir = null;
+        } else {
+          await rm(finalDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+      throw swapOrIndexError;
+    }
+
+    if (backupDir !== null) {
+      await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
+      backupDir = null;
     }
 
     for (const oldEntry of pruned) {
@@ -484,6 +612,9 @@ export async function syncReleaseToWebRoot(
     return { ok: true };
   } catch {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    if (backupDir !== null && !swappedFinalDir) {
+      await rename(backupDir, finalDir).catch(() => undefined);
+    }
     return { ok: false, errorKind: 'env' };
   }
 }
@@ -573,7 +704,12 @@ export async function rollbackWebRelease(
   const secondaryLocales = targetEntry.locales.filter(
     (locale) => locale !== targetEntry.primaryLocale,
   );
-  const intact = await verifyReleaseDir(targetDir, secondaryLocales);
+  const intact = await verifyReleaseDir(
+    targetDir,
+    secondaryLocales,
+    targetEntry.primaryLocale,
+    true,
+  );
   if (!intact) {
     return failureOf({
       errorKind: 'precondition',
@@ -581,7 +717,7 @@ export async function rollbackWebRelease(
     });
   }
 
-  const previousLinkTarget = await linkAdapter.readCurrent(webRoot).catch(() => null);
+  const previousLink = await readPreviousLinkState(linkAdapter, webRoot);
   try {
     await linkAdapter.swapCurrent(webRoot, `${RELEASES_DIR}/${targetEntry.publishId}`);
     try {
@@ -591,13 +727,7 @@ export async function rollbackWebRelease(
         releases: index.releases,
       });
     } catch (indexError) {
-      if (previousLinkTarget !== null) {
-        await linkAdapter.swapCurrent(webRoot, previousLinkTarget).catch(() => undefined);
-      } else {
-        await rm(join(webRoot, CURRENT_LINK_NAME), { recursive: true, force: true }).catch(
-          () => undefined,
-        );
-      }
+      await restorePreviousLink(linkAdapter, webRoot, previousLink);
       throw indexError;
     }
   } catch (error) {

@@ -1636,6 +1636,39 @@ export async function handleRequest(
     return;
   }
 
+  // DELETE /api/backup/restore/:restoreId（取消分片恢复会话并立即释放共享配额）
+  const restoreCancel = /^\/api\/backup\/restore\/([^/]+)$/u.exec(pathname);
+  if (restoreCancel !== null && restoreCancel[1] !== 'init') {
+    if (
+      runtimeMode !== 'server' ||
+      deps.backupRestoreManager === undefined ||
+      deps.pinnedProjectRoot === undefined
+    ) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
+      return;
+    }
+    if (method !== 'DELETE') {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
+      return;
+    }
+    if (hasEncodedTraversal(rawPathname)) {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
+      return;
+    }
+    let restoreId: string;
+    try {
+      restoreId = decodeURIComponent(restoreCancel[1] ?? '');
+    } catch {
+      sendTransportFailure(res, notFound(`${method} ${pathname}`), req);
+      return;
+    }
+    sendEnvelope(
+      res,
+      await deps.backupRestoreManager.cancelRestore(deps.pinnedProjectRoot, restoreId),
+    );
+    return;
+  }
+
   // PUT /api/backup/restore/:restoreId/chunk/:index（四重 CSRF 守卫 + 流式写盘）
   const restoreChunk = /^\/api\/backup\/restore\/([^/]+)\/chunk\/([^/]+)$/u.exec(pathname);
   if (restoreChunk !== null) {
@@ -1947,11 +1980,7 @@ export async function handleRequest(
             await restoreManager.initRestore({
               root: targetRoot,
               hasProject: deps.service.root !== null || (await isProjectRoot(targetRoot)),
-              runningTaskKind:
-                deps.service.runningTaskKind === 'build' ||
-                deps.service.runningTaskKind === 'publish'
-                  ? deps.service.runningTaskKind
-                  : null,
+              runningTaskKind: deps.service.runningTaskKind,
               body,
             }),
           );
@@ -3525,6 +3554,7 @@ async function handleRemoteMcpRoute(
     });
     return;
   }
+  guard.recordAuthSuccess(clientIp);
   const tokenMeta = verified.token;
   const tokenScope = tokenMeta.scope ?? 'read-write';
   const rateLimitKey = tokenMeta.tokenId || clientIp;

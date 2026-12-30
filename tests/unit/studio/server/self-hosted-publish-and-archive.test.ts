@@ -248,11 +248,16 @@ describe('自托管模式 ③：POSIX 原子目录切换、K=3 回退、流式�
     expect(publishIds).toHaveLength(4);
     const [p1, p2, p3, p4] = publishIds as [string, string, string, string];
 
-    // 仅保留最近 K=3 版，最老版本 p1 已被清理
+    // 仅保留最近 K=3 版，最老版本 p1 已被清理；多语言站点采用 `<locale>/` 嵌套 + 根网关 `index.html`
     const releaseDirs = (await readdir(join(webRoot, 'releases'))).sort();
     expect(releaseDirs).toEqual([p2, p3, p4].sort());
     expect(existsSync(join(webRoot, 'current', 'index.html'))).toBe(true);
+    expect(existsSync(join(webRoot, 'current', 'zh-CN', 'index.html'))).toBe(true);
     expect(existsSync(join(webRoot, 'current', 'en', 'index.html'))).toBe(true);
+    expect(existsSync(join(webRoot, 'current', 'site-manifest.json'))).toBe(false);
+    const gatewayHtml = await readFile(join(webRoot, 'current', 'index.html'), 'utf8');
+    expect(gatewayHtml).toContain('./zh-CN/index.html');
+    expect(gatewayHtml).toContain('./en/index.html');
 
     const indexBefore = JSON.parse(await readFile(join(webRoot, 'releases.json'), 'utf8')) as {
       currentPublishId: string;

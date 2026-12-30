@@ -165,6 +165,7 @@
 | `POST` | `/api/backup/restore/init` | `{ fileName, bytes, totalChunks, chunkSize, sha256?, confirmReplace? }` | `{ restoreId, chunkSize, maxConcurrency }`（校验压缩包上限、磁盘可用空间与既有项目覆盖确认门 `confirm-replace-required`，于 `.studio/restore-uploads/<restoreId>/` 建分片会话） |
 | `PUT` | `/api/backup/restore/:restoreId/chunk/:index` | 二进制分片流（`application/octet-stream`） | `{ index, bytes }`（同走 `respondBinaryChunkWrite` 四重 CSRF 守卫，4 MiB 默认分片可安全穿过 Nginx `client_max_body_size 16m` 限制） |
 | `POST` | `/api/backup/restore/:restoreId/commit` | `{ confirmReplace?: boolean }` | `{ siteName, restoredFiles, gitRestored, initializedGit, restoredAt }`（校验全部分片与 `sha256`，流式 `gunzip` + 纯 JS POSIX/PAX/GNU-LongName ustar 解析；拒绝符号链接/硬链接/设备节点/路径穿越、仅放行白名单顶层条目并严禁触碰 `.studio/` 与 `.lock`、防压缩炸弹，校验归档内为合法 v2 项目后再于 `.lock` 内原子替换并保留 `.studio/auth.json` 与当前登录会话；若归档不含 `.git/` 则自动补写默认 `.gitignore`/`.gitattributes` 并新建 Git 首提交，同时在后台补全缺失的派生图） |
+| `DELETE` | `/api/backup/restore/:restoreId` | — | `{ restoreId, cancelled: boolean }`（仅 `server` 模式开放且受会话与同源校验保护；立即取消未提交的备份恢复分片会话并清理 `.studio/restore-uploads/<restoreId>/` 释放共享配额；正在提交或写入分片时返回 `precondition / restore-commit-in-progress`，会话不存在时返回 `cancelled: false`） |
 
 ### 6.3 `server` 模式下显式禁用的桌面专属路由
 

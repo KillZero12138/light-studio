@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto';
 import type { McpServerInstance } from '@psb/skill-cli';
 
 export const MAX_REMOTE_MCP_SESSIONS = 64;
+export const MAX_REMOTE_MCP_SESSIONS_PER_TOKEN = 8;
 export const REMOTE_MCP_SESSION_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 
 export interface RemoteMcpSessionEntry {
@@ -38,6 +39,7 @@ export class RemoteMcpSessionStore {
   constructor(
     private readonly maxSessions = MAX_REMOTE_MCP_SESSIONS,
     private readonly idleTtlMs = REMOTE_MCP_SESSION_IDLE_TTL_MS,
+    private readonly maxSessionsPerToken = MAX_REMOTE_MCP_SESSIONS_PER_TOKEN,
   ) {}
 
   hasInFlightWrites(): boolean {
@@ -148,6 +150,7 @@ export class RemoteMcpSessionStore {
     nowMs: number,
   ): RemoteMcpSessionEntry {
     this.pruneExpired(nowMs);
+    this.evictForTokenIfFull(tokenId);
     this.evictIfFull();
     const mcpSessionId = randomBytes(16).toString('hex');
     const entry: RemoteMcpSessionEntry = {
@@ -203,7 +206,7 @@ export class RemoteMcpSessionStore {
   revokeToken(tokenId: string): void {
     for (const [id, entry] of [...this.sessions.entries()]) {
       if (entry.tokenId === tokenId) {
-        this.sessions.delete(id);
+        this.deleteSessionEntry(id, tokenId);
       }
     }
     this.defaultSessionIdByToken.delete(tokenId);
@@ -242,12 +245,48 @@ export class RemoteMcpSessionStore {
     }
   }
 
+  private evictForTokenIfFull(tokenId: string): void {
+    for (;;) {
+      let count = 0;
+      let oldestId: string | undefined;
+      let oldestUsed = Infinity;
+      for (const [id, entry] of this.sessions) {
+        if (entry.tokenId !== tokenId) {
+          continue;
+        }
+        count += 1;
+        if (entry.lastUsedAtMs < oldestUsed) {
+          oldestUsed = entry.lastUsedAtMs;
+          oldestId = id;
+        }
+      }
+      if (count < this.maxSessionsPerToken || oldestId === undefined) {
+        break;
+      }
+      this.deleteSessionEntry(oldestId, tokenId);
+    }
+  }
+
   private evictIfFull(): void {
     while (this.sessions.size >= this.maxSessions) {
+      // 全局满额时优先淘汰持有会话最多令牌的最老会话，避免单令牌挤掉其他令牌的会话。
+      const countByToken = new Map<string, number>();
+      for (const entry of this.sessions.values()) {
+        countByToken.set(entry.tokenId, (countByToken.get(entry.tokenId) ?? 0) + 1);
+      }
+      let maxTokenCount = 0;
+      for (const count of countByToken.values()) {
+        if (count > maxTokenCount) {
+          maxTokenCount = count;
+        }
+      }
       let oldestId: string | undefined;
       let oldestUsed = Infinity;
       let oldestToken = '';
       for (const [id, entry] of this.sessions) {
+        if ((countByToken.get(entry.tokenId) ?? 0) !== maxTokenCount) {
+          continue;
+        }
         if (entry.lastUsedAtMs < oldestUsed) {
           oldestUsed = entry.lastUsedAtMs;
           oldestId = id;
@@ -262,7 +301,24 @@ export class RemoteMcpSessionStore {
   }
 
   private deleteSessionEntry(mcpSessionId: string, tokenId: string): void {
-    this.sessions.delete(mcpSessionId);
+    const entry = this.sessions.get(mcpSessionId);
+    if (entry !== undefined) {
+      const boundCollabId = entry.server.getBoundSessionId();
+      if (boundCollabId !== null && boundCollabId !== undefined) {
+        let stillReferenced = false;
+        for (const [otherId, other] of this.sessions) {
+          if (otherId !== mcpSessionId && other.server.getBoundSessionId() === boundCollabId) {
+            stillReferenced = true;
+            break;
+          }
+        }
+        if (!stillReferenced) {
+          this.sessionOwnership.delete(boundCollabId);
+        }
+      }
+      entry.server.clearBoundSessionId();
+      this.sessions.delete(mcpSessionId);
+    }
     if (this.defaultSessionIdByToken.get(tokenId) === mcpSessionId) {
       this.defaultSessionIdByToken.delete(tokenId);
     }

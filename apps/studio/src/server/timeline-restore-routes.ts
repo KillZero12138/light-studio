@@ -209,8 +209,14 @@ export async function handleTimelineRestoreRoutes(ctx: AiRouteContext): Promise<
       }
 
       ctx.deps.service.bumpRevision();
-      ctx.deps.service.importDeps.onFilesWritten(['project.json', 'content/assets.json']);
-      await ctx.deps.service.state();
+      const restoredDiff = await gitShowCommitDiff(root, inner.value.restoredCommitId).catch(
+        () => null,
+      );
+      const affectedPaths =
+        restoredDiff !== null && restoredDiff.files.length > 0
+          ? restoredDiff.files
+          : ['project.json', 'content/assets.json'];
+      ctx.deps.service.importDeps.onFilesWritten(affectedPaths);
       ctx.deps.hub.broadcast({
         type: 'state.changed',
         reason: 'timeline.restored',

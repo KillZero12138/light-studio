@@ -47,10 +47,10 @@ import type { StudioEnvelope, StudioFailure } from '../types.js';
 import type { AiRouteContext } from './types.js';
 
 function buildPreviewCsp(nonce: string): string {
-  return `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}' blob:; img-src data: blob:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;
+  return `sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}' blob:; img-src data: blob:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;
 }
 
-const PHOTO_ASSET_RE = /^photo-(\d+)\.webp$/u;
+const PHOTO_ASSET_RE = /^photo-(\d{1,6})\.webp$/u;
 
 function escapeHtml(text: string): string {
   return text
@@ -276,7 +276,7 @@ function renderPrototypeFragmentHtml(options: {
     (_m, prefix: string, quote: string, srcVal: string) => {
       imgCounter += 1;
       const trimmed = srcVal.trim();
-      const photoMatch = /photo-(\d+)\.(?:webp|jpe?g|png|avif)/iu.exec(trimmed);
+      const photoMatch = /photo-(\d{1,6})\.(?:webp|jpe?g|png|avif)/iu.exec(trimmed);
       const photoNum = photoMatch !== null ? photoMatch[1]! : String(imgCounter);
       if (trimmed.startsWith(`${photoBase}/photo-`)) {
         return `${prefix}${quote}${escapeHtml(trimmed)}${quote}`;
@@ -299,7 +299,7 @@ async function inlinePreviewPhotoDataUris(
 ): Promise<string> {
   const photoBase = `/api/ai/prototypes/${encodeURIComponent(protoId)}/assets/photo-`;
   const escapedBase = photoBase.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const pattern = new RegExp(`${escapedBase}(\\d+)\\.webp(?:\\?seed=(\\d+))?`, 'gu');
+  const pattern = new RegExp(`${escapedBase}(\\d{1,6})\\.webp(?:\\?seed=(\\d{1,12}))?`, 'gu');
   const matches = [...html.matchAll(pattern)];
   if (matches.length === 0) {
     return html;
@@ -308,9 +308,14 @@ async function inlinePreviewPhotoDataUris(
   for (const match of matches) {
     const key = match[0];
     if (cache.has(key)) continue;
-    const idx = Number.parseInt(match[1] ?? '1', 10);
+    const rawIdx = Number.parseInt(match[1] ?? '1', 10);
+    const idx = Number.isSafeInteger(rawIdx) && rawIdx >= 1 ? rawIdx : 1;
     const seed = match[2] !== undefined ? Number.parseInt(match[2], 10) : Math.max(0, fallbackSeed);
-    const resolved = await resolvePublicPreviewPhoto(root, idx, Number.isFinite(seed) ? seed : 0);
+    const resolved = await resolvePublicPreviewPhoto(
+      root,
+      idx,
+      Number.isSafeInteger(seed) && seed >= 0 ? seed : 0,
+    );
     cache.set(key, `data:${resolved.mime};base64,${resolved.bytes.toString('base64')}`);
   }
   return html.replace(pattern, (full) => cache.get(full) ?? full);
@@ -764,9 +769,13 @@ if (root) {
 
       const photoMatch = PHOTO_ASSET_RE.exec(assetName);
       if (photoMatch !== null) {
-        const idx = Number.parseInt(photoMatch[1] ?? '1', 10);
+        const idx = Number.parseInt(photoMatch[1] ?? '', 10);
+        if (!Number.isSafeInteger(idx) || idx < 1) {
+          sendTransportFailure(ctx.res, notFound(`${ctx.method} ${ctx.pathname}`));
+          return;
+        }
         const rawSeed = Number.parseInt(ctx.url.searchParams.get('seed') ?? '0', 10);
-        const seed = Number.isFinite(rawSeed) && rawSeed >= 0 ? rawSeed : 0;
+        const seed = Number.isSafeInteger(rawSeed) && rawSeed >= 0 ? rawSeed : 0;
         const resolved = await resolvePublicPreviewPhoto(root, idx, seed);
         ctx.res.writeHead(200, {
           'content-type': resolved.mime,

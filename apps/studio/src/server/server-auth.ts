@@ -94,9 +94,10 @@ interface FailureBucket {
 }
 
 interface FileStamp {
-  readonly ino: number;
-  readonly mtimeMs: number;
-  readonly size: number;
+  readonly ino: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly size: bigint;
 }
 
 export function deriveScryptHashHex(
@@ -1077,17 +1078,36 @@ export class ServerAuthManager {
             };
           }
 
-          this.resetFailureBuckets(ip);
-          const cookieHeader = await this.runSetupSerialized(() =>
-            this.issueSessionCookie(credential, nowMs, cookieSecurity.secure),
-          );
-          return {
-            response: {
-              status: 200,
-              envelope: { ok: true, value: { authenticated: true } },
-              headers: { 'set-cookie': cookieHeader },
+          const commitResponse = await this.runSetupSerialized(
+            async (): Promise<AuthActionResponse> => {
+              const latestCredential = await this.readAuthRecord();
+              if (
+                latestCredential === null ||
+                latestCredential.sessionSecretHex !== credential.sessionSecretHex
+              ) {
+                return {
+                  status: 401,
+                  envelope: {
+                    ok: false,
+                    errorKind: 'precondition',
+                    precondition: { reason: 'invalid-credentials' },
+                  },
+                };
+              }
+              this.resetFailureBuckets(ip);
+              const cookieHeader = await this.issueSessionCookie(
+                latestCredential,
+                nowMs,
+                cookieSecurity.secure,
+              );
+              return {
+                status: 200,
+                envelope: { ok: true, value: { authenticated: true } },
+                headers: { 'set-cookie': cookieHeader },
+              };
             },
-          };
+          );
+          return { response: commitResponse };
         },
       );
     } finally {
@@ -1265,7 +1285,7 @@ export class ServerAuthManager {
         }
 
         if (!(await verifyScryptPasswordAsync(currentPassword, existing))) {
-          const { retryAfterSec, delayMs } = this.recordFailureAndGetDelay(ip, nowMs);
+          const { retryAfterSec, delayMs } = this.recordFailureAndGetDelay(ip, nowMs, false);
           if (retryAfterSec !== undefined) {
             return { response: this.lockedResponse(retryAfterSec), delayMs };
           }
@@ -1449,8 +1469,11 @@ export class ServerAuthManager {
     }
   }
 
-  private sweepIpBuckets(nowMs: number): void {
+  private sweepIpBuckets(nowMs: number, protectKey?: string): void {
     for (const [key, bucket] of this.ipBuckets.entries()) {
+      if (key === protectKey) {
+        continue;
+      }
       this.pruneExpiredBucket(bucket, nowMs);
       if (bucket.failures === 0 && bucket.lockedUntil === 0) {
         this.ipBuckets.delete(key);
@@ -1461,15 +1484,32 @@ export class ServerAuthManager {
     }
     const dropCount = this.ipBuckets.size - MAX_IP_BUCKETS;
     let removed = 0;
+    const unlockedCandidates: Array<{ key: string; lastFailureAt: number }> = [];
     for (const [key, bucket] of this.ipBuckets.entries()) {
+      if (key === protectKey) {
+        continue;
+      }
       if (bucket.lockedUntil <= nowMs) {
-        this.ipBuckets.delete(key);
-        removed += 1;
-        if (removed >= dropCount) return;
+        unlockedCandidates.push({ key, lastFailureAt: bucket.lastFailureAt ?? 0 });
       }
     }
-    for (const key of this.ipBuckets.keys()) {
-      this.ipBuckets.delete(key);
+    unlockedCandidates.sort((a, b) => a.lastFailureAt - b.lastFailureAt);
+    for (const candidate of unlockedCandidates) {
+      this.ipBuckets.delete(candidate.key);
+      removed += 1;
+      if (removed >= dropCount) return;
+    }
+    // 全部已达上限且均为活跃锁定项时，优先淘汰最快到期的锁定项，避免 FIFO 误删刚锁定的地址。
+    const lockedCandidates: Array<{ key: string; lockedUntil: number }> = [];
+    for (const [key, bucket] of this.ipBuckets.entries()) {
+      if (key === protectKey) {
+        continue;
+      }
+      lockedCandidates.push({ key, lockedUntil: bucket.lockedUntil });
+    }
+    lockedCandidates.sort((a, b) => a.lockedUntil - b.lockedUntil);
+    for (const candidate of lockedCandidates) {
+      this.ipBuckets.delete(candidate.key);
       removed += 1;
       if (removed >= dropCount) break;
     }
@@ -1501,25 +1541,28 @@ export class ServerAuthManager {
   private recordFailureAndGetDelay(
     ip: string,
     nowMs: number,
+    includeGlobal = true,
   ): { readonly retryAfterSec: number | undefined; readonly delayMs: number } {
     let ipBucket = this.ipBuckets.get(ip);
     if (ipBucket === undefined) {
       ipBucket = { failures: 0, lockedUntil: 0 };
       this.ipBuckets.set(ip, ipBucket);
-      if (this.ipBuckets.size > MAX_IP_BUCKETS) {
-        this.sweepIpBuckets(nowMs);
-      }
     }
     ipBucket.failures += 1;
     ipBucket.lastFailureAt = nowMs;
-    this.globalBucket.failures += 1;
-    this.globalBucket.lastFailureAt = nowMs;
+    if (this.ipBuckets.size > MAX_IP_BUCKETS) {
+      this.sweepIpBuckets(nowMs, ip);
+    }
+    if (includeGlobal) {
+      this.globalBucket.failures += 1;
+      this.globalBucket.lastFailureAt = nowMs;
+    }
 
     // 必须在退避等待前立即落锁，防止并发请求趁 sleep 窗口绕过失败上限。
     if (ipBucket.failures >= IP_MAX_FAILURES) {
       ipBucket.lockedUntil = Math.max(ipBucket.lockedUntil, nowMs + LOCK_DURATION_MS);
     }
-    if (this.globalBucket.failures >= GLOBAL_MAX_FAILURES) {
+    if (includeGlobal && this.globalBucket.failures >= GLOBAL_MAX_FAILURES) {
       this.globalBucket.lockedUntil = Math.max(
         this.globalBucket.lockedUntil,
         nowMs + LOCK_DURATION_MS,
@@ -1531,23 +1574,23 @@ export class ServerAuthManager {
       const idx = Math.min(ipBucket.failures - 1, this.failDelaysMs.length - 1);
       delayMs = this.failDelaysMs[idx] ?? 0;
     }
-    return { retryAfterSec: this.currentLockRetryAfterSec(ip, nowMs), delayMs };
+    return { retryAfterSec: this.currentLockRetryAfterSec(ip, nowMs, includeGlobal), delayMs };
   }
 
   private resetFailureBuckets(ip: string): void {
     this.ipBuckets.delete(ip);
-    this.globalBucket.failures = 0;
-    this.globalBucket.lockedUntil = 0;
   }
 
   private async readAuthRecord(): Promise<AuthCredentialRecord | null> {
     try {
-      const info = await stat(this.authFilePath);
+      const info = await stat(this.authFilePath, { bigint: true });
       if (
+        info.ino !== 0n &&
         this.cachedAuth !== null &&
         this.cachedAuthStamp !== null &&
         this.cachedAuthStamp.ino === info.ino &&
-        this.cachedAuthStamp.mtimeMs === info.mtimeMs &&
+        this.cachedAuthStamp.mtimeNs === info.mtimeNs &&
+        this.cachedAuthStamp.ctimeNs === info.ctimeNs &&
         this.cachedAuthStamp.size === info.size
       ) {
         return this.cachedAuth;
@@ -1560,7 +1603,12 @@ export class ServerAuthManager {
       }
       const prevSecret = this.cachedAuth?.sessionSecretHex ?? null;
       this.cachedAuth = raw;
-      this.cachedAuthStamp = { ino: info.ino, mtimeMs: info.mtimeMs, size: info.size };
+      this.cachedAuthStamp = {
+        ino: info.ino,
+        mtimeNs: info.mtimeNs,
+        ctimeNs: info.ctimeNs,
+        size: info.size,
+      };
       if (prevSecret !== null && prevSecret !== raw.sessionSecretHex) {
         this.options.onSessionsRevoked?.({ kind: 'all' });
       }
@@ -1574,11 +1622,13 @@ export class ServerAuthManager {
 
   private async readSessionsRecord(): Promise<SessionsFileRecord> {
     try {
-      const info = await stat(this.sessionsFilePath);
+      const info = await stat(this.sessionsFilePath, { bigint: true });
       if (
+        info.ino !== 0n &&
         this.cachedSessionsStamp !== null &&
         this.cachedSessionsStamp.ino === info.ino &&
-        this.cachedSessionsStamp.mtimeMs === info.mtimeMs &&
+        this.cachedSessionsStamp.mtimeNs === info.mtimeNs &&
+        this.cachedSessionsStamp.ctimeNs === info.ctimeNs &&
         this.cachedSessionsStamp.size === info.size
       ) {
         return this.cachedSessions;
@@ -1590,7 +1640,12 @@ export class ServerAuthManager {
         return this.cachedSessions;
       }
       this.cachedSessions = raw;
-      this.cachedSessionsStamp = { ino: info.ino, mtimeMs: info.mtimeMs, size: info.size };
+      this.cachedSessionsStamp = {
+        ino: info.ino,
+        mtimeNs: info.mtimeNs,
+        ctimeNs: info.ctimeNs,
+        size: info.size,
+      };
       return raw;
     } catch {
       this.cachedSessions = { version: 1, sessions: [] };

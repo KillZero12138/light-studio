@@ -28,6 +28,8 @@ import { sendEnvelope, usageFailure } from './http.js';
 import { failureOf, ioFailure, preconditionFailure } from './state.js';
 
 const TAR_BLOCK_SIZE = 512;
+export const DEFAULT_BACKUP_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_BACKUP_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
 
 interface ArchiveEntry {
   readonly archivePath: string;
@@ -41,6 +43,8 @@ export interface BackupArchiveOptions {
   readonly includeGit?: boolean;
   readonly appVersion?: string;
   readonly now: () => Date;
+  readonly idleTimeoutMs?: number;
+  readonly totalTimeoutMs?: number;
 }
 
 function isInside(root: string, target: string): boolean {
@@ -297,7 +301,12 @@ function paddingBufferFor(size: number): Buffer | null {
   return Buffer.alloc(TAR_BLOCK_SIZE - rem, 0);
 }
 
-async function writeChunkToStream(stream: NodeJS.WritableStream, chunk: Buffer): Promise<void> {
+async function writeChunkToStream(
+  stream: NodeJS.WritableStream,
+  chunk: Buffer,
+  idleTimeoutMs: number,
+  onTimeout: (reason: string) => void,
+): Promise<void> {
   const state = stream as { readonly destroyed?: boolean; readonly writableEnded?: boolean };
   if (state.destroyed === true || state.writableEnded === true) {
     throw new Error('Stream closed before write');
@@ -306,6 +315,12 @@ async function writeChunkToStream(stream: NodeJS.WritableStream, chunk: Buffer):
     return;
   }
   await new Promise<void>((resolveWrite, rejectWrite) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      onTimeout('Backup archive write idle timeout');
+      rejectWrite(new Error('Backup archive write idle timeout'));
+    }, idleTimeoutMs);
+    timer.unref();
     const onDrain = (): void => {
       cleanup();
       resolveWrite();
@@ -319,6 +334,7 @@ async function writeChunkToStream(stream: NodeJS.WritableStream, chunk: Buffer):
       rejectWrite(new Error('Stream closed before drain'));
     };
     const cleanup = (): void => {
+      clearTimeout(timer);
       stream.off('drain', onDrain);
       stream.off('error', onError);
       stream.off('close', onClose);
@@ -403,8 +419,49 @@ export async function streamProjectBackupArchive(
       const gzip = createGzip();
       gzip.pipe(res, { end: false });
 
+      const idleTimeoutMs = Math.max(1, options.idleTimeoutMs ?? DEFAULT_BACKUP_IDLE_TIMEOUT_MS);
+      const totalTimeoutMs = Math.max(1, options.totalTimeoutMs ?? DEFAULT_BACKUP_TOTAL_TIMEOUT_MS);
+
       let activeReadStream: ReadStream | null = null;
       let aborted = false;
+      let endIdleTimer: NodeJS.Timeout | null = null;
+
+      const abortStream = (reason: string): void => {
+        if (aborted) {
+          return;
+        }
+        aborted = true;
+        const err = new Error(reason);
+        activeReadStream?.destroy(err);
+        if (!gzip.destroyed) {
+          gzip.destroy(err);
+        }
+        if (!res.destroyed) {
+          res.destroy(err);
+        }
+      };
+
+      const totalTimer = setTimeout(() => {
+        abortStream('Backup archive total timeout');
+      }, totalTimeoutMs);
+      totalTimer.unref();
+
+      const armEndIdleTimer = (): void => {
+        if (endIdleTimer !== null) {
+          clearTimeout(endIdleTimer);
+        }
+        endIdleTimer = setTimeout(() => {
+          abortStream('Backup archive end idle timeout');
+        }, idleTimeoutMs);
+        endIdleTimer.unref();
+      };
+      const onResDrainForEnd = (): void => {
+        if (endIdleTimer !== null) {
+          armEndIdleTimer();
+        }
+      };
+      res.on('drain', onResDrainForEnd);
+
       const onResClose = (): void => {
         if (!res.writableFinished) {
           aborted = true;
@@ -439,7 +496,7 @@ export async function streamProjectBackupArchive(
           }
           entryIndex += 1;
           const headerBundle = buildTarEntryHeaders(entry, entryIndex);
-          await writeChunkToStream(gzip, headerBundle);
+          await writeChunkToStream(gzip, headerBundle, idleTimeoutMs, abortStream);
 
           if (entry.type === 'file' && entry.size > 0) {
             let remaining = entry.size;
@@ -458,7 +515,7 @@ export async function streamProjectBackupArchive(
                   break;
                 }
                 const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
-                await writeChunkToStream(gzip, slice);
+                await writeChunkToStream(gzip, slice, idleTimeoutMs, abortStream);
                 remaining -= slice.length;
               }
             } finally {
@@ -474,7 +531,7 @@ export async function streamProjectBackupArchive(
             }
             const pad = paddingBufferFor(entry.size);
             if (pad !== null) {
-              await writeChunkToStream(gzip, pad);
+              await writeChunkToStream(gzip, pad, idleTimeoutMs, abortStream);
             }
           }
         }
@@ -482,7 +539,13 @@ export async function streamProjectBackupArchive(
         if (aborted) {
           throw new Error('Client disconnected');
         }
-        await writeChunkToStream(gzip, Buffer.alloc(TAR_BLOCK_SIZE * 2, 0));
+        await writeChunkToStream(
+          gzip,
+          Buffer.alloc(TAR_BLOCK_SIZE * 2, 0),
+          idleTimeoutMs,
+          abortStream,
+        );
+        armEndIdleTimer();
         gzip.end();
         await gzipEnded;
         if (!aborted && !res.destroyed) {
@@ -492,6 +555,12 @@ export async function streamProjectBackupArchive(
         gzip.destroy();
         res.destroy();
       } finally {
+        clearTimeout(totalTimer);
+        if (endIdleTimer !== null) {
+          clearTimeout(endIdleTimer);
+          endIdleTimer = null;
+        }
+        res.off('drain', onResDrainForEnd);
         if (onGzipError !== undefined) gzip.off('error', onGzipError);
         if (onResError !== undefined) res.off('error', onResError);
         if (onGzipEnd !== undefined) gzip.off('end', onGzipEnd);

@@ -21,9 +21,16 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createGunzip } from 'node:zlib';
 
 import { AssetSchema } from '@psb/core-schema';
-import { APP_GIT_IDENTITY, formatCommitMessage, gitCommit, gitInit } from '@psb/git-service';
+import {
+  APP_GIT_IDENTITY,
+  formatCommitMessage,
+  gitCommit,
+  gitInit,
+  runGit,
+} from '@psb/git-service';
 import {
   ensureProjectLayout,
+  isPathWithinRoot,
   isProjectRoot,
   readLockInfo,
   readProjectDocument,
@@ -75,7 +82,7 @@ import {
   type ServiceResult,
   type StudioService,
 } from './state.js';
-import type { EventHub } from './tasks.js';
+import type { EventHub, TaskKind } from './tasks.js';
 import type {
   BackupRestoreCommitPayload,
   BackupRestoreInitPayload,
@@ -558,6 +565,10 @@ async function extractSafeTarGz(
       if (rawSize < 0) {
         throw new RestoreValidationError('invalid-archive', 'tar 条目长度字段无效');
       }
+      entriesSeen += 1;
+      if (entriesSeen > MAX_RESTORE_ENTRIES) {
+        throw new RestoreValidationError('archive-too-large', '归档条目数过多');
+      }
       const padBytes = (TAR_BLOCK_SIZE - (rawSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
 
       if (typeFlag === 'x') {
@@ -602,11 +613,6 @@ async function extractSafeTarGz(
       const effectiveSize = pendingPax.size ?? rawSize;
       pendingPax = {};
       pendingGnuLongName = null;
-
-      entriesSeen += 1;
-      if (entriesSeen > MAX_RESTORE_ENTRIES) {
-        throw new RestoreValidationError('archive-too-large', '归档条目数过多');
-      }
 
       const isDir = typeFlag === '5';
       const rel = normalizeAndWhitelistEntryPath(effectivePath, isDir);
@@ -718,6 +724,39 @@ async function readImportedAssetsForDerivation(root: string): Promise<ImportedAs
   }
 }
 
+async function isValidGitRepository(root: string): Promise<boolean> {
+  const gitDir = join(root, '.git');
+  const gitDirInfo = await stat(gitDir).catch(() => null);
+  if (gitDirInfo === null || !gitDirInfo.isDirectory()) {
+    return false;
+  }
+  const headPath = join(gitDir, 'HEAD');
+  const headInfo = await stat(headPath).catch(() => null);
+  if (headInfo === null || !headInfo.isFile() || headInfo.size <= 0) {
+    return false;
+  }
+  const headText = (await readFile(headPath, 'utf8').catch(() => '')).trim();
+  if (!/^(?:ref:\s*refs\/\S+|[0-9a-f]{40,64})$/iu.test(headText)) {
+    return false;
+  }
+  const objectsInfo = await stat(join(gitDir, 'objects')).catch(() => null);
+  const refsInfo = await stat(join(gitDir, 'refs')).catch(() => null);
+  if (
+    objectsInfo === null ||
+    !objectsInfo.isDirectory() ||
+    refsInfo === null ||
+    !refsInfo.isDirectory()
+  ) {
+    return false;
+  }
+  await writeFile(join(gitDir, 'config'), CLEAN_GIT_CONFIG, 'utf8');
+  const probe = await runGit(root, ['rev-parse', '--git-dir']).catch(() => null);
+  if (probe === null || probe.exitCode !== 0) {
+    return false;
+  }
+  return resolve(root, probe.stdout.trim()) === resolve(gitDir);
+}
+
 export class BackupRestoreManager {
   private readonly maxRestoreArchiveBytes: number;
   private readonly maxRestoreExtractedBytes: number;
@@ -739,7 +778,7 @@ export class BackupRestoreManager {
   async initRestore(options: {
     readonly root: string;
     readonly hasProject: boolean;
-    readonly runningTaskKind: 'build' | 'publish' | null;
+    readonly runningTaskKind: TaskKind | null;
     readonly body: unknown;
   }): Promise<ServiceResult<BackupRestoreInitPayload>> {
     if (options.runningTaskKind !== null) {
@@ -870,7 +909,7 @@ export class BackupRestoreManager {
       } catch (error) {
         return ioFailure(error);
       }
-      const minRequired = Math.max(bytes * 3, MIN_RESTORE_RESERVE_DISK_BYTES);
+      const minRequired = bytes + this.maxRestoreExtractedBytes + MIN_RESTORE_RESERVE_DISK_BYTES;
       const reservedDisk =
         active.diskReservedBytes +
         active.orphanDiskBytes +
@@ -914,6 +953,37 @@ export class BackupRestoreManager {
         },
       };
     });
+  }
+
+  /** `DELETE /api/backup/restore/:restoreId`：取消未提交的恢复会话并立即释放分片配额。 */
+  async cancelRestore(
+    root: string,
+    restoreId: string,
+  ): Promise<ServiceResult<{ readonly restoreId: string; readonly cancelled: boolean }>> {
+    if (!UPLOAD_ID_PATTERN.test(restoreId)) {
+      return { ok: true, value: { restoreId, cancelled: false } };
+    }
+    if (this.committing.has(restoreId) || (this.activeChunkWrites.get(restoreId) ?? 0) > 0) {
+      return failureOf({
+        errorKind: 'precondition',
+        precondition: { reason: 'restore-commit-in-progress' },
+      });
+    }
+    const baseDir = restoreUploadsDirPath(root);
+    const sessionDir = join(baseDir, restoreId);
+    if (!isPathWithinRoot(baseDir, sessionDir)) {
+      return { ok: true, value: { restoreId, cancelled: false } };
+    }
+    const info = await stat(sessionDir).catch(() => null);
+    if (info === null || !info.isDirectory()) {
+      return { ok: true, value: { restoreId, cancelled: false } };
+    }
+    try {
+      await rmWithRetry(sessionDir, { recursive: true, force: true });
+    } catch (error) {
+      return ioFailure(error);
+    }
+    return { ok: true, value: { restoreId, cancelled: true } };
   }
 
   private runInitSerialized<T>(task: () => Promise<T>): Promise<T> {
@@ -1036,65 +1106,8 @@ export class BackupRestoreManager {
       }
 
       archivePath = join(sessionDir, 'archive.tar.gz');
-      let actualSha: string;
-      try {
-        actualSha = await assembleChunksAndHash(sessionDir, meta.totalChunks, archivePath);
-      } catch (error) {
-        return ioFailure(error);
-      }
-      if (meta.sha256 !== undefined && actualSha !== meta.sha256) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'sha256-mismatch' },
-        });
-      }
-
       stagedDir = join(sessionDir, 'staged');
-      await rmWithRetry(stagedDir, { recursive: true, force: true }).catch(() => undefined);
-      let restoredFiles = 0;
-      try {
-        const extracted = await extractSafeTarGz(
-          archivePath,
-          stagedDir,
-          this.maxRestoreExtractedBytes,
-        );
-        restoredFiles = extracted.restoredFiles;
-      } catch (error) {
-        if (error instanceof RestoreValidationError) {
-          return failureOf({
-            errorKind: 'precondition',
-            precondition: { reason: error.reason },
-          });
-        }
-        const errCode = (error as NodeJS.ErrnoException).code;
-        if (errCode !== undefined) {
-          return ioFailure(error);
-        }
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'invalid-archive' },
-        });
-      }
-
-      // 预校验 staged 是否为合法 v2 摄影项目
-      const stagedProj = await readProjectDocument(stagedDir).catch(() => null);
-      if (stagedProj === null || !stagedProj.ok || stagedProj.value.kind !== 'v2') {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'invalid-archive' },
-        });
-      }
-      const stagedContentInfo = await stat(join(stagedDir, 'content')).catch(() => null);
-      if (stagedContentInfo === null || !stagedContentInfo.isDirectory()) {
-        return failureOf({
-          errorKind: 'precondition',
-          precondition: { reason: 'invalid-archive' },
-        });
-      }
-      const siteName = stagedProj.value.value.site.name;
-      // 将旧目录暂存区置于 sessionDir 之外，确保恢复失败且回退也受阻时不会在 finally 里误删旧站点。
-      const prevDir = join(options.root, '.studio', `restore-prev-${options.restoreId}`);
-
+      // 将解压与校验串行化在生命周期互斥锁内，防止并发恢复请求叠加占用磁盘空间。
       return await options.mutex.run(async () => {
         if (options.service.runningTaskKind !== null) {
           preserveSessionForRetry = true;
@@ -1109,6 +1122,64 @@ export class BackupRestoreManager {
             precondition: { reason: 'confirm-replace-required' },
           });
         }
+
+        let actualSha: string;
+        try {
+          actualSha = await assembleChunksAndHash(sessionDir, meta.totalChunks, archivePath!);
+        } catch (error) {
+          return ioFailure(error);
+        }
+        if (meta.sha256 !== undefined && actualSha !== meta.sha256) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'sha256-mismatch' },
+          });
+        }
+
+        await rmWithRetry(stagedDir!, { recursive: true, force: true }).catch(() => undefined);
+        let restoredFiles = 0;
+        try {
+          const extracted = await extractSafeTarGz(
+            archivePath!,
+            stagedDir!,
+            this.maxRestoreExtractedBytes,
+          );
+          restoredFiles = extracted.restoredFiles;
+        } catch (error) {
+          if (error instanceof RestoreValidationError) {
+            return failureOf({
+              errorKind: 'precondition',
+              precondition: { reason: error.reason },
+            });
+          }
+          const errCode = (error as NodeJS.ErrnoException).code;
+          if (errCode !== undefined) {
+            return ioFailure(error);
+          }
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'invalid-archive' },
+          });
+        }
+
+        // 预校验 staged 是否为合法 v2 摄影项目
+        const stagedProj = await readProjectDocument(stagedDir!).catch(() => null);
+        if (stagedProj === null || !stagedProj.ok || stagedProj.value.kind !== 'v2') {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'invalid-archive' },
+          });
+        }
+        const stagedContentInfo = await stat(join(stagedDir!, 'content')).catch(() => null);
+        if (stagedContentInfo === null || !stagedContentInfo.isDirectory()) {
+          return failureOf({
+            errorKind: 'precondition',
+            precondition: { reason: 'invalid-archive' },
+          });
+        }
+        const siteName = stagedProj.value.value.site.name;
+        // 将旧目录暂存区置于 sessionDir 之外，确保恢复失败且回退也受阻时不会在 finally 里误删旧站点。
+        const prevDir = join(options.root, '.studio', `restore-prev-${options.restoreId}`);
 
         try {
           await mkdir(options.root, { recursive: true });
@@ -1212,13 +1283,16 @@ export class BackupRestoreManager {
                 }
                 await recordNewlyCreatedEntries(beforeLayout);
 
-                const gitDirInfo = await stat(join(options.root, '.git')).catch(() => null);
-                let gitRestored = gitDirInfo !== null && gitDirInfo.isDirectory();
+                const gitPath = join(options.root, '.git');
+                const gitDirInfo = await lstat(gitPath).catch(() => null);
+                let gitRestored = await isValidGitRepository(options.root);
                 let initializedGit = false;
 
-                if (gitRestored) {
-                  await writeFile(join(options.root, '.git', 'config'), CLEAN_GIT_CONFIG, 'utf8');
-                } else {
+                if (!gitRestored) {
+                  if (gitDirInfo !== null) {
+                    // 归档带入的 `.git` 残缺或损坏时隔离至 prevDir（随事务结束清理），再干净初始化仓库。
+                    await renameWithRetry(gitPath, join(prevDir, 'corrupt-git'));
+                  }
                   const beforeGitInit = new Set(await readdir(options.root).catch(() => []));
                   const initRes = await gitInit(options.root);
                   await recordNewlyCreatedEntries(beforeGitInit);

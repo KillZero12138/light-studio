@@ -149,9 +149,7 @@ export async function createStudioServer(options: StudioServerOptions): Promise<
               media.clear();
               getRemoteMcpSessionStore(service).clearSessions();
             }
-            if (service.root !== null) {
-              watcher.start(service.root);
-            }
+            watcher.start(service.root ?? root);
             await collabSync.syncNow();
           },
           ...(options.maxRestoreArchiveBytes === undefined
