@@ -110,7 +110,7 @@ export function SiteFooterDialog(props: {
     const res = await props.client.save({
       kind: 'project',
       id: 'project.json',
-      patch: { site: { ...props.site, footer: cleaned } },
+      patch: { site: { footer: cleaned } },
     });
     setSaving(false);
     if (!res.ok) {

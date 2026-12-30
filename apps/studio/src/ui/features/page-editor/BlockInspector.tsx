@@ -324,8 +324,15 @@ function renderParamScalarControl(props: {
       max={isNumeric ? schema.maximum : undefined}
       value={typeof value === 'number' ? value : ''}
       onChange={(event) => {
-        if (!disabled)
-          props.onChange(event.target.value === '' ? null : Number(event.target.value));
+        if (disabled) return;
+        if (event.target.value === '') {
+          props.onChange(undefined);
+          return;
+        }
+        const parsed = Number(event.target.value);
+        if (Number.isFinite(parsed)) {
+          props.onChange(parsed);
+        }
       }}
     />
   );
@@ -340,6 +347,43 @@ function renderParamScalarControl(props: {
   }
 
   return numberInput;
+}
+
+function updateObjectParam(
+  values: Record<string, unknown>,
+  key: string,
+  next: unknown,
+): Record<string, unknown> {
+  if (next === undefined) {
+    const copy = { ...values };
+    delete copy[key];
+    return copy;
+  }
+  return { ...values, [key]: next };
+}
+
+function resolveAnchorTargetOption(
+  target: LinkTarget | undefined,
+  key: string,
+  options: Pick<BindingOptions, 'pageId' | 'pages' | 'blocks'>,
+  anchorLabel: string,
+): { readonly valid: boolean; readonly label?: string } {
+  if (target?.type !== 'block-anchor') {
+    return { valid: false };
+  }
+  if (target.pageId === options.pageId) {
+    return {
+      valid: options.blocks.some((b) => 'anchor:' + options.pageId + ':' + b.instanceId === key),
+    };
+  }
+  const targetPage = options.pages.find((p) => p.id === target.pageId && !p.withdrawn);
+  if (targetPage === undefined) {
+    return { valid: false };
+  }
+  return {
+    valid: true,
+    label: `${anchorLabel} · ${targetPage.title} (#${target.instanceId.slice(-6)})`,
+  };
 }
 
 export function ParamsFields(props: {
@@ -392,7 +436,7 @@ export function ParamsFields(props: {
               locale={locale}
               value={values[key] ?? child.default}
               onChange={(next) => {
-                if (!disabled) props.onChange({ ...values, [key]: next });
+                if (!disabled) props.onChange(updateObjectParam(values, key, next));
               }}
             />
           ))}
@@ -426,7 +470,7 @@ export function ParamsFields(props: {
                 locale={locale}
                 value={values[key] ?? child.default}
                 onChange={(next) => {
-                  if (!disabled) props.onChange({ ...values, [key]: next });
+                  if (!disabled) props.onChange(updateObjectParam(values, key, next));
                 }}
               />
             ))}
@@ -452,8 +496,9 @@ export function ParamsFields(props: {
               locale={locale}
               onChange={(next) => {
                 if (!disabled) {
+                  const nextItem = next === undefined ? (schema.items.default ?? 0) : next;
                   props.onChange(
-                    values.map((item, position) => (position === index ? next : item)),
+                    values.map((item, position) => (position === index ? nextItem : item)),
                   );
                 }
               }}
@@ -820,7 +865,8 @@ function BindingField(props: {
   const fallbackSourceLocale = props.sourceLocale ?? options.locale;
   const countFilled = (map: Readonly<Record<string, string | undefined>> | undefined): number =>
     declaredLocales.filter((loc) => (map?.[loc] ?? '').trim().length > 0).length;
-  const [lastText, setLastText] = useState<string | undefined>(undefined);
+  const [lastTextByLocale, setLastTextByLocale] = useState<Readonly<Record<string, string>>>({});
+  const lastText = lastTextByLocale[options.locale];
   const [pickerOpen, setPickerOpen] = useState(false);
   const [expandedOverrides, setExpandedOverrides] = useState<ReadonlySet<string>>(new Set());
   const [dragFrom, setDragFrom] = useState<number | null>(null);
@@ -830,7 +876,7 @@ function BindingField(props: {
   const [linkUrlInvalid, setLinkUrlInvalid] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const resolved = resolveBindingText(binding, options, options.locale, options.locale);
+  const resolved = resolveBindingText(binding, options, options.locale, fallbackSourceLocale);
   const selectedType = binding?.type ?? input.type;
   const maxItemsCap = requirement?.allowUserLimit === false ? requirement.maxItems : undefined;
 
@@ -1223,10 +1269,10 @@ function BindingField(props: {
                 type="button"
                 className="psb-button psb-button--sm"
                 onClick={() => {
-                  setLastText(resolved.value);
+                  setLastTextByLocale((prev) => ({ ...prev, [options.locale]: resolved.value }));
                   props.onChange({
                     ...binding,
-                    value: Object.fromEntries(Object.keys(binding.value).map((key) => [key, ''])),
+                    value: { ...binding.value, [options.locale]: '' },
                   });
                 }}
               >
@@ -1430,7 +1476,11 @@ function BindingField(props: {
                     props.onChange(next);
                     return;
                   }
-                  const parsed = Math.max(1, Math.floor(Number(raw)));
+                  const numeric = Number(raw);
+                  if (!Number.isFinite(numeric)) {
+                    return;
+                  }
+                  const parsed = Math.max(1, Math.floor(numeric));
                   const capped =
                     requirement?.maxItems !== undefined
                       ? Math.min(parsed, requirement.maxItems)
@@ -1834,20 +1884,33 @@ function BindingField(props: {
                     });
                   }}
                   options={[
-                    ...(target.type === 'external' ||
-                    key === '' ||
-                    options.pages.some((p) => 'page:' + p.id === key) ||
-                    options.works.some((w) => 'work:' + w.id === key) ||
-                    options.blocks.some(
-                      (b) => 'anchor:' + options.pageId + ':' + b.instanceId === key,
-                    )
-                      ? []
-                      : [
-                          {
-                            value: key,
-                            label: `${boardText(uiLang).missingTargetPrefix} (${key})`,
-                          },
-                        ]),
+                    ...(() => {
+                      const anchorOption = resolveAnchorTargetOption(
+                        target,
+                        key,
+                        options,
+                        text.anchor,
+                      );
+                      if (
+                        target.type === 'external' ||
+                        key === '' ||
+                        options.pages.some((p) => 'page:' + p.id === key) ||
+                        options.works.some((w) => 'work:' + w.id === key)
+                      ) {
+                        return [];
+                      }
+                      if (anchorOption.valid) {
+                        return anchorOption.label === undefined
+                          ? []
+                          : [{ value: key, label: anchorOption.label }];
+                      }
+                      return [
+                        {
+                          value: key,
+                          label: `${boardText(uiLang).missingTargetPrefix} (${key})`,
+                        },
+                      ];
+                    })(),
                     { value: 'external', label: text.externalLink },
                     ...options.pages.map((page) => ({
                       value: 'page:' + page.id,
@@ -2498,22 +2561,35 @@ export function BlockInspector(props: {
                   emitChange(updateBlockClickAction(props.block, 'link', target));
                 }}
                 options={[
-                  ...(blockLink?.type === 'external' ||
-                  blockLinkKey === '' ||
-                  props.options.pages.some((p) => 'page:' + p.id === blockLinkKey) ||
-                  props.options.works.some((w) => 'work:' + w.id === blockLinkKey) ||
-                  props.options.blocks.some(
-                    (b) => 'anchor:' + props.options.pageId + ':' + b.instanceId === blockLinkKey,
-                  )
-                    ? blockLinkKey === ''
-                      ? [{ value: '', label: text.choose }]
-                      : []
-                    : [
-                        {
-                          value: blockLinkKey,
-                          label: `${bt.missingTargetPrefix} (${blockLinkKey})`,
-                        },
-                      ]),
+                  ...(() => {
+                    const anchorOption = resolveAnchorTargetOption(
+                      blockLink,
+                      blockLinkKey,
+                      props.options,
+                      text.anchor,
+                    );
+                    if (blockLinkKey === '') {
+                      return [{ value: '', label: text.choose }];
+                    }
+                    if (
+                      blockLink?.type === 'external' ||
+                      props.options.pages.some((p) => 'page:' + p.id === blockLinkKey) ||
+                      props.options.works.some((w) => 'work:' + w.id === blockLinkKey)
+                    ) {
+                      return [];
+                    }
+                    if (anchorOption.valid) {
+                      return anchorOption.label === undefined
+                        ? []
+                        : [{ value: blockLinkKey, label: anchorOption.label }];
+                    }
+                    return [
+                      {
+                        value: blockLinkKey,
+                        label: `${bt.missingTargetPrefix} (${blockLinkKey})`,
+                      },
+                    ];
+                  })(),
                   { value: 'external', label: text.externalLink },
                   ...props.options.pages.map((page) => ({
                     value: 'page:' + page.id,

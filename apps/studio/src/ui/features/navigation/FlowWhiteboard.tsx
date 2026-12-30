@@ -79,6 +79,7 @@ import { NavOrderDrawer, SiteFooterDialog } from './BoardDialogs.js';
 export { SiteFooterDialog } from './BoardDialogs.js';
 
 export interface FlowWhiteboardProps {
+  readonly projectRoot?: string;
   readonly schemaVersion?: number;
   readonly client: StudioClient;
   readonly pages: readonly PageSummaryView[];
@@ -631,10 +632,17 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
   const effectiveWorks = liveState.works ?? props.works;
   const effectiveSite = liveState.site ?? props.site;
   const locales = effectiveSite?.locales ?? props.locales ?? [props.sourceLocale];
-  const siteStorageKey = useMemo(
-    () => (effectiveSite?.name ?? '') + ':' + (props.pages[0]?.id ?? 'default'),
-    [effectiveSite?.name, props.pages],
-  );
+  const siteStorageKey = useMemo(() => {
+    if (props.projectRoot !== undefined && props.projectRoot !== '') {
+      return `root:${props.projectRoot}`;
+    }
+    const homeId = props.pages.find((p) => p.kind === 'home')?.id;
+    if (homeId !== undefined && homeId !== '') {
+      return `home:${homeId}`;
+    }
+    const firstSortedId = [...props.pages].map((p) => p.id).sort()[0];
+    return `page:${firstSortedId ?? 'default'}`;
+  }, [props.projectRoot, props.pages]);
 
   const [frontmatterByPageId, setFrontmatterByPageId] = useState<
     Readonly<Record<string, Readonly<Record<string, unknown>>>>
@@ -692,6 +700,15 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const cardElMap = useRef<Map<string, HTMLElement>>(new Map());
+  const aliveRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const boardPositionsRef = useRef<Readonly<Record<string, BoardNodePosition>> | null>(
     boardPositions,
   );
@@ -700,6 +717,7 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
   }, [boardPositions]);
 
   const refreshAllContent = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     const blocksPromise =
       typeof props.client.blocks === 'function'
         ? props.client.blocks().catch(() => ({ ok: false as const }))
@@ -714,6 +732,9 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
           res: await props.client.getPageContent(page.id),
         })),
     ]);
+    if (!aliveRef.current || refreshSeqRef.current !== seq) {
+      return;
+    }
     if (stateRes.ok) {
       setLiveState({
         lock: stateRes.value.lock,
@@ -903,27 +924,36 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
       nextLayout: Record<string, unknown>,
       successMsg: string,
     ): Promise<void> => {
-      if (readOnly || busy) return;
+      if (readOnly || busy || busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
       setStatusNotice(null);
-      const res = await props.client.savePage(fromPageId, { layout: nextLayout });
-      setBusy(false);
-      if (!res.ok) {
-        setStatusNotice({
-          tone: 'danger',
-          message: bt.boardSaveFailAlert + ` (${errorKindLabels[res.errorKind] ?? res.errorKind})`,
-        });
-        return;
+      try {
+        const res = await props.client.savePage(fromPageId, { layout: nextLayout });
+        if (!res.ok) {
+          setStatusNotice({
+            tone: 'danger',
+            message:
+              bt.boardSaveFailAlert + ` (${errorKindLabels[res.errorKind] ?? res.errorKind})`,
+          });
+          return;
+        }
+        setStatusNotice({ tone: 'info', message: successMsg });
+        await refreshAllContent();
+        props.onSaved?.();
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
       }
-      setStatusNotice({ tone: 'info', message: successMsg });
-      await refreshAllContent();
-      props.onSaved?.();
     },
     [readOnly, busy, props, bt.boardSaveFailAlert, refreshAllContent],
   );
 
   const completeConnectionTo = useCallback(
     async (targetPageId: string) => {
+      if (busy || busyRef.current) {
+        return;
+      }
       if (!connecting || readOnly) {
         setConnecting(null);
         return;
@@ -991,6 +1021,7 @@ export function FlowWhiteboard(props: FlowWhiteboardProps): ReactElement {
       bt.boardLinkCreatedNote,
       ft.nonPageSlotProtected,
       ft.noAvailableLinkSlot,
+      busy,
       commitPageLayout,
     ],
   );

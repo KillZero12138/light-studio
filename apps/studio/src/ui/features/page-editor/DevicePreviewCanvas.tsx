@@ -241,6 +241,9 @@ export function DevicePreviewCanvas(props: DevicePreviewCanvasProps): ReactEleme
   const readOnlyRef = useRef(readOnly);
   const previewLocaleRef = useRef(previewLocale);
   const sourceLocaleRef = useRef(sourceLocale);
+  const syncStageStylesRef = useRef<(() => void) | null>(null);
+  const remountBridgeRef = useRef<(() => void) | null>(null);
+  const hoveredInstanceIdRef = useRef<string | null>(null);
   useEffect(() => {
     onSelectBlockRef.current = onSelectBlock;
     onPickTextRef.current = onPickText;
@@ -401,40 +404,55 @@ export function DevicePreviewCanvas(props: DevicePreviewCanvasProps): ReactEleme
 
       // 编辑态选中/悬停/隐藏高亮改用 CSSOM 属性与事件，不注入 `<style>` 触发预览文档 CSP
       const stageStyleSession = new InlineStyleSession();
+      const applySectionStyle = (section: Element): void => {
+        const instanceId = section.getAttribute('data-block-instance');
+        const hovered = instanceId !== null && hoveredInstanceIdRef.current === instanceId;
+        const selected = section.getAttribute('data-psb-stage-selected') === 'true';
+        const hidden = section.getAttribute('data-psb-stage-hidden') === 'true';
+        stageStyleSession.set(section, {
+          opacity: hidden ? '0.22' : null,
+          filter: hidden ? 'grayscale(0.75)' : null,
+          outline: selected
+            ? '2px solid #5c9cff'
+            : hidden
+              ? '1px dashed rgba(148,163,184,0.45)'
+              : hovered
+                ? '1px dashed rgba(92,156,255,0.55)'
+                : null,
+          'outline-offset': selected || hidden || hovered ? '-2px' : null,
+        });
+      };
+      const applyAllSectionStyles = (): void => {
+        if (doc === null) return;
+        for (const section of doc.querySelectorAll('[data-block-instance]')) {
+          applySectionStyle(section);
+        }
+      };
       for (const section of doc.querySelectorAll('[data-block-instance]')) {
+        const instanceId = section.getAttribute('data-block-instance');
         const computedPos = doc.defaultView?.getComputedStyle(section).position;
         stageStyleSession.set(section, {
           ...(computedPos === 'static' ? { position: 'relative' } : {}),
           transition: 'outline-color 120ms ease, opacity 140ms ease',
         });
-        let hovered = false;
-        const syncSectionStyle = (): void => {
-          const selected = section.getAttribute('data-psb-stage-selected') === 'true';
-          const hidden = section.getAttribute('data-psb-stage-hidden') === 'true';
-          stageStyleSession.set(section, {
-            opacity: hidden ? '0.22' : null,
-            filter: hidden ? 'grayscale(0.75)' : null,
-            outline: selected
-              ? '2px solid #5c9cff'
-              : hidden
-                ? '1px dashed rgba(148,163,184,0.45)'
-                : hovered
-                  ? '1px dashed rgba(92,156,255,0.55)'
-                  : null,
-            'outline-offset': selected || hidden || hovered ? '-2px' : null,
-          });
-        };
-        syncSectionStyle();
+        applySectionStyle(section);
         stageStyleSession.on(section, 'mouseenter', () => {
-          hovered = true;
-          syncSectionStyle();
+          hoveredInstanceIdRef.current = instanceId;
+          applySectionStyle(section);
         });
         stageStyleSession.on(section, 'mouseleave', () => {
-          hovered = false;
-          syncSectionStyle();
+          if (hoveredInstanceIdRef.current === instanceId) {
+            hoveredInstanceIdRef.current = null;
+          }
+          applySectionStyle(section);
         });
       }
-      stageStyleCleanup = () => stageStyleSession.restore();
+      syncStageStylesRef.current = applyAllSectionStyles;
+      stageStyleCleanup = () => {
+        syncStageStylesRef.current = null;
+        hoveredInstanceIdRef.current = null;
+        stageStyleSession.restore();
+      };
 
       // 选中板块点击定位（不拦截链接或已被 bridge 接管的文字）
       const onDocClick = (event: MouseEvent): void => {
@@ -451,29 +469,37 @@ export function DevicePreviewCanvas(props: DevicePreviewCanvasProps): ReactEleme
       doc.addEventListener('click', onDocClick);
       blockClickCleanup = () => doc?.removeEventListener('click', onDocClick);
 
-      if (
-        readOnlyRef.current !== true &&
-        pageBlocksRef.current !== undefined &&
-        manifestsRef.current !== undefined &&
-        previewOptionsRef.current !== undefined &&
-        onPickTextRef.current !== undefined
-      ) {
-        bridgeCleanup = mountPreviewTextBridge(frame, {
-          blocks: pageBlocksRef.current,
-          manifests: manifestsRef.current,
-          locale: previewLocaleRef.current,
-          sourceLocale: sourceLocaleRef.current,
-          options: previewOptionsRef.current,
-          labels: labelsRef.current,
-          onPick: (target) => onPickTextRef.current?.(target),
-        });
-      }
+      const remountBridge = (): void => {
+        bridgeCleanup();
+        bridgeCleanup = () => undefined;
+        if (
+          readOnlyRef.current !== true &&
+          pageBlocksRef.current !== undefined &&
+          manifestsRef.current !== undefined &&
+          previewOptionsRef.current !== undefined &&
+          onPickTextRef.current !== undefined
+        ) {
+          bridgeCleanup = mountPreviewTextBridge(frame, {
+            blocks: pageBlocksRef.current,
+            manifests: manifestsRef.current,
+            locale: previewLocaleRef.current,
+            sourceLocale: sourceLocaleRef.current,
+            options: previewOptionsRef.current,
+            labels: labelsRef.current,
+            onPick: (target) => onPickTextRef.current?.(target),
+          });
+        }
+      };
+      remountBridgeRef.current = remountBridge;
+      remountBridge();
     };
 
     syncFrame();
     frame.addEventListener('load', syncFrame);
     return () => {
       frame.removeEventListener('load', syncFrame);
+      remountBridgeRef.current = null;
+      syncStageStylesRef.current = null;
       clearBodyRaf();
       bridgeCleanup();
       blockClickCleanup();
@@ -482,7 +508,7 @@ export function DevicePreviewCanvas(props: DevicePreviewCanvasProps): ReactEleme
     };
   }, [ready, unpublished, src, previewMode]);
 
-  // 轻量同步选中/显隐/转场属性，避免高频编辑反复拆装 ResizeObserver 与 bridge
+  // 轻量同步选中/显隐/转场属性并即时刷新 CSSOM，避免高频编辑反复拆装 ResizeObserver 与 bridge
   useEffect(() => {
     if (!ready || unpublished || previewMode) return;
     const frame = frameRef.current;
@@ -516,7 +542,24 @@ export function DevicePreviewCanvas(props: DevicePreviewCanvasProps): ReactEleme
         section.removeAttribute('data-psb-stage-hidden');
       }
     }
+    syncStageStylesRef.current?.();
   }, [ready, unpublished, previewMode, pageBlocks, selectedInstanceId, hiddenInstanceIds]);
+
+  // 板块/绑定/语言/只读态变更时刷新实景改文桥，避免重建前读取过期槽位
+  useEffect(() => {
+    if (!ready || unpublished || previewMode) return;
+    remountBridgeRef.current?.();
+  }, [
+    ready,
+    unpublished,
+    previewMode,
+    pageBlocks,
+    manifests,
+    previewOptions,
+    previewLocale,
+    sourceLocale,
+    readOnly,
+  ]);
 
   // 选中板块变化时滚动至对应区域
   useEffect(() => {

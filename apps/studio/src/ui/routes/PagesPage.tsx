@@ -998,7 +998,7 @@ export function PagesPage(props: PagesPageProps): ReactElement {
 
   if (viewMode === 'board') {
     return (
-      <div className="psb-editor-page" data-psb="pages-page" ref={rootRef} tabIndex={-1}>
+      <div className="psb-navigation-page" data-psb="pages-page" ref={rootRef} tabIndex={-1}>
         <FlowWhiteboard
           addresses={activeAddresses}
           client={props.client}

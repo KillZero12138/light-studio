@@ -334,13 +334,17 @@ describe('Standalone F2 Modals SSR rendering', () => {
   });
 
   it('TargetPagePickerModal renders active pages with role badges and new-page trigger', () => {
+    const universalBlock: BlockManifestView = {
+      ...SAMPLE_BLOCK,
+      manifest: { ...SAMPLE_BLOCK.manifest, pageKinds: ['home', 'gallery', 'about'] },
+    };
     const html = renderToStaticMarkup(
       createElement(TargetPagePickerModal, {
         open: true,
         mode: 'add-block',
         targetName: '薄雾开场大屏',
-        targetBlock: SAMPLE_BLOCK,
-        allBlocks: [SAMPLE_BLOCK],
+        targetBlock: universalBlock,
+        allBlocks: [universalBlock],
         pages: SAMPLE_PAGES,
         sourceLocale: 'zh-CN',
         client: createClientFixture(),
@@ -361,11 +365,15 @@ describe('Standalone F2 Modals SSR rendering', () => {
   });
 
   it('CreatePageFromTemplateModal renders title, slug, kind, and nav vs standalone placement', () => {
+    const creatableComposition: CompositionView = {
+      ...SAMPLE_COMPOSITION,
+      recipe: { ...SAMPLE_COMPOSITION.recipe, pageKinds: ['home', 'gallery'] },
+    };
     const html = renderToStaticMarkup(
       createElement(CreatePageFromTemplateModal, {
         open: true,
         targetName: '杂志首页版式',
-        targetComposition: SAMPLE_COMPOSITION,
+        targetComposition: creatableComposition,
         allBlocks: [SAMPLE_BLOCK],
         pages: SAMPLE_PAGES,
         addresses: SAMPLE_PROJECT.addresses,

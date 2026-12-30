@@ -715,6 +715,7 @@ export const enMessages = {
       structureChildrenInvalid:
         'These pages would break after the move; adjust them first: {titles}',
       pageNotFound: 'The page does not exist or cannot be read.',
+      projectLoading: 'Project details are still loading. Please try again shortly.',
       writeFailed: 'The change failed',
     },
     modulesSection: {

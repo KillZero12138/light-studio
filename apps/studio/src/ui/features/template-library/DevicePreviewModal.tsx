@@ -407,9 +407,9 @@ export function DevicePreviewModal(props: DevicePreviewModalProps): ReactElement
 
   const targetIdentity =
     target.kind === 'block'
-      ? `block:${target.block.blockId}:${target.initialVariantId ?? ''}`
+      ? `block:${target.block.origin ?? 'official'}:${target.block.family?.id ?? target.block.manifest.styleFamilyId ?? ''}:${target.block.blockId}:${target.block.version}:${target.initialVariantId ?? ''}`
       : target.kind === 'composition'
-        ? `comp:${target.composition.compositionId}`
+        ? `comp:${target.composition.family?.id ?? ''}:${target.composition.compositionId}:${target.composition.version}`
         : `starter:${target.starter.id}`;
 
   return (

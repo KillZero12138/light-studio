@@ -96,6 +96,8 @@ export interface EditorCopy {
   readonly favoritesOnly: string;
   readonly stageInsertBlock: string;
   readonly previewComposition: string;
+  readonly compositionInstallFailed: string;
+  readonly syncPreview: string;
   readonly favoriteAdd: string;
   readonly favoriteRemove: string;
 }
@@ -200,6 +202,8 @@ export const EDITOR_COPY: Readonly<Record<Locale, EditorCopy>> = {
     favoritesOnly: '已收藏',
     stageInsertBlock: '+ 插入板块',
     previewComposition: '预览整页版式',
+    compositionInstallFailed: '未能应用该页面组合，请检查其中的板块版本后重试。',
+    syncPreview: '同步预览',
     favoriteAdd: '收藏此板块',
     favoriteRemove: '取消收藏',
   },
@@ -302,6 +306,8 @@ export const EDITOR_COPY: Readonly<Record<Locale, EditorCopy>> = {
     favoritesOnly: '已收藏',
     stageInsertBlock: '+ 插入板塊',
     previewComposition: '預覽整頁版式',
+    compositionInstallFailed: '無法套用該頁面組合，請檢查其中的板塊版本後重試。',
+    syncPreview: '同步預覽',
     favoriteAdd: '收藏此板塊',
     favoriteRemove: '取消收藏',
   },
@@ -404,6 +410,9 @@ export const EDITOR_COPY: Readonly<Record<Locale, EditorCopy>> = {
     favoritesOnly: 'Favorites',
     stageInsertBlock: '+ Insert block',
     previewComposition: 'Preview page layout',
+    compositionInstallFailed:
+      'Could not apply this composition. Check its block versions and try again.',
+    syncPreview: 'Sync preview',
     favoriteAdd: 'Save to favorites',
     favoriteRemove: 'Remove from favorites',
   },
@@ -506,6 +515,9 @@ export const EDITOR_COPY: Readonly<Record<Locale, EditorCopy>> = {
     favoritesOnly: 'お気に入り',
     stageInsertBlock: '+ ブロックを挿入',
     previewComposition: 'ページ構成をプレビュー',
+    compositionInstallFailed:
+      'このページ構成を適用できませんでした。ブロックのバージョンを確認して再試行してください。',
+    syncPreview: 'プレビュー連動',
     favoriteAdd: 'お気に入りに追加',
     favoriteRemove: 'お気に入り解除',
   },

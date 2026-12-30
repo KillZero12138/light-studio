@@ -12,6 +12,7 @@ import type { NavigationSourceEntry } from '../features/navigation/navigation-mo
 import type { PageOutgoingLink } from './pages-page-model.js';
 
 export interface NavigationPageProps {
+  readonly projectRoot?: string;
   readonly schemaVersion?: number;
   readonly client: StudioClient;
   readonly navigation: readonly NavigationSourceEntry[];
@@ -31,6 +32,7 @@ export function NavigationPage(props: NavigationPageProps): ReactElement {
   return (
     <div className="psb-navigation-page" data-psb="navigation-page">
       <FlowWhiteboard
+        {...(props.projectRoot === undefined ? {} : { projectRoot: props.projectRoot })}
         addresses={props.addresses}
         client={props.client}
         currentView="board"

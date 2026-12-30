@@ -48,7 +48,18 @@ export function TargetPagePickerModal(props: TargetPagePickerModalProps): ReactE
 
   if (!open) return null;
 
-  const editablePages = pages.filter((page) => !page.withdrawn);
+  const allowedPageKinds: readonly string[] | undefined =
+    mode === 'add-block'
+      ? props.targetBlock?.manifest.pageKinds
+      : props.targetComposition?.recipe.pageKinds;
+  const editablePages = pages.filter(
+    (page) =>
+      !page.withdrawn &&
+      page.kind !== 'detail-preset' &&
+      (allowedPageKinds === undefined ||
+        allowedPageKinds.length === 0 ||
+        allowedPageKinds.includes(page.kind)),
+  );
 
   const handleClose = (): void => {
     if (busyPageId !== null) return;
@@ -71,11 +82,12 @@ export function TargetPagePickerModal(props: TargetPagePickerModalProps): ReactE
         return;
       }
       const draft = readPageDraft(res.value.frontmatter, props.sourceLocale);
-      const baseLayout = draft.layout ?? {
-        mode: 'blocks' as const,
-        blocks: [],
-        chrome: { navigation: 'neutral' as const, footer: 'neutral' as const },
-      };
+      if (draft.layout === undefined) {
+        setErrorMsg(copy.pagePicker.nonV2Unsupported);
+        setBusyPageId(null);
+        return;
+      }
+      const baseLayout = draft.layout;
 
       let nextLayout = baseLayout;
       if (mode === 'add-block') {

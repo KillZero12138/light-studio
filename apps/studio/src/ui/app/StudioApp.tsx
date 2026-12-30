@@ -2605,6 +2605,7 @@ function MainArea(props: {
             {banner}
             {problemsBanner}
             <NavigationPage
+              projectRoot={data.root}
               client={props.client}
               navigation={data.project.navigation}
               pages={data.pages ?? []}

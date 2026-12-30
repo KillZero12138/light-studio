@@ -1983,7 +1983,7 @@ export function TemplateLibraryPage(props: TemplateLibraryPageProps): ReactEleme
         open={previewTarget !== null}
         target={previewTarget}
         tone={tone}
-        locale={uiLang}
+        locale={project.site.sourceLocale}
         {...(siteButtonKit !== undefined ? { buttonKit: siteButtonKit } : {})}
         isFavorite={
           previewTarget !== null && previewTarget.kind !== 'starter'

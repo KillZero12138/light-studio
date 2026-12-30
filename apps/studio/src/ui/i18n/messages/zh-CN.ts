@@ -691,6 +691,7 @@ export const zhCNMessages = {
       structureParentCycle: '不能把页面移到它自己或它的子页下面。',
       structureChildrenInvalid: '移动后这些页面的地址前缀会失效，请先调整它们：{titles}',
       pageNotFound: '页面不存在或读取失败。',
+      projectLoading: '项目信息仍在加载，请稍后再试。',
       writeFailed: '操作失败',
     },
     modulesSection: {

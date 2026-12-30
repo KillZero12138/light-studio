@@ -15,6 +15,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 
 import { useStudioClient } from '../../data/context.js';
+import {
+  errorKindLabels,
+  formatLocaleList,
+  interpolate,
+  messages,
+  useUiLanguage,
+} from '../../app/messages.js';
 import { markPreviewStale, previewStaleSince } from '../../app/preview-staleness.js';
 import { initialBuildView } from '../../data/build-events.js';
 import { LatestBuildQueue } from '../../data/latest-build.js';
@@ -139,7 +146,23 @@ function sameSiteTheme(a: SiteThemeView | undefined, b: SiteThemeView | undefine
   );
 }
 
+function pruneSavedFooterOverrides(
+  current: Record<string, string>,
+  submitted: Readonly<Record<string, string>>,
+): Record<string, string> {
+  let changed = false;
+  const next: Record<string, string> = { ...current };
+  for (const [loc, value] of Object.entries(submitted)) {
+    if (loc in next && next[loc] === value) {
+      delete next[loc];
+      changed = true;
+    }
+  }
+  return changed ? next : current;
+}
+
 export function PageEditorPage(props: PageEditorPageProps): ReactElement {
+  const uiLang = useUiLanguage();
   const client = useStudioClient();
   const [state, setState] = useState<PageEditorViewState>({ status: 'loading' });
   const [history, setHistory] = useState<{
@@ -390,7 +413,9 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
           setIntroAll(readIntroAll(result.value.frontmatter));
           initialLoadedLayoutRef.current = saved.layout;
           initialDigestsLoadedRef.current = result.value.fallbackDigests !== undefined;
-          setFallbackDigests(result.value.fallbackDigests ?? {});
+          if (result.value.fallbackDigests !== undefined) {
+            setFallbackDigests(result.value.fallbackDigests);
+          }
           lastTextEditAtRef.current = 0;
           setHistory({ past: [], future: [] });
           setState({
@@ -851,7 +876,8 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
       return; // 与视图的禁用同口径：不脏不发请求
     }
     const draft: PageDraft = state.draft;
-    const nextTheme = siteThemeDraft;
+    const submittedTheme = siteThemeDraft;
+    const submittedFooterOverrides = { ...siteFooterOverrides };
     patchReady((current) => ({ ...current, saving: true }));
     void (async () => {
       let pageOk = true;
@@ -880,13 +906,13 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
       }
       if (themeDirty || footerDirty) {
         const sitePatch: Record<string, unknown> = {};
-        if (themeDirty && nextTheme !== undefined) {
-          sitePatch['theme'] = nextTheme;
+        if (themeDirty && submittedTheme !== undefined) {
+          sitePatch['theme'] = submittedTheme;
         }
         if (footerDirty) {
           const mergedFooter = {
             ...(effectiveSite?.footer ?? {}),
-            ...siteFooterOverrides,
+            ...submittedFooterOverrides,
           };
           const cleanedFooter: Record<string, string> = {};
           for (const [loc, val] of Object.entries(mergedFooter)) {
@@ -920,12 +946,16 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
           }));
           return;
         }
-        if (themeDirty && nextTheme !== undefined) {
-          setSavedSiteThemeOverride(nextTheme);
-          setSiteThemeDraftState(nextTheme);
+        if (themeDirty && submittedTheme !== undefined) {
+          setSavedSiteThemeOverride(submittedTheme);
+          setSiteThemeDraftState((curr) =>
+            curr === undefined || sameSiteTheme(curr, submittedTheme) ? submittedTheme : curr,
+          );
         }
         if (footerDirty) {
-          setSiteFooterOverrides({});
+          setSiteFooterOverrides((curr) =>
+            pruneSavedFooterOverrides(curr, submittedFooterOverrides),
+          );
           await refreshProjectMeta();
         }
       }
@@ -1023,6 +1053,17 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
     void refreshProjectMeta();
     onSaved?.();
   }, [onSaved, refreshProjectMeta]);
+  const formatPageTitles = useCallback(
+    (ids: readonly string[]): string =>
+      formatLocaleList(
+        ids.map(
+          (id) =>
+            props.pages?.find((page) => page.id === id)?.title.trim() || messages.pages.untitled,
+        ),
+        uiLang,
+      ),
+    [props.pages, uiLang],
+  );
   const handleDeletePage = useCallback(
     async (targetId: string) => {
       const res = await client.deletePage(targetId);
@@ -1031,14 +1072,20 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
         onSaved?.();
         return true;
       }
-      const detailParts: string[] = [];
-      if (res.precondition?.reason) detailParts.push(res.precondition.reason);
-      if (res.children && res.children.length > 0) {
-        detailParts.push(`(${res.children.join(', ')})`);
+      if (res.precondition?.reason === 'home-protected') {
+        return messages.pages.deleteBlockedHome;
       }
-      return detailParts.length > 0 ? detailParts.join(' ') : false;
+      if (res.precondition?.reason === 'has-children' && res.children !== undefined) {
+        return interpolate(messages.pages.deleteBlockedChildren, {
+          titles: formatPageTitles(res.children),
+        });
+      }
+      if (res.precondition?.reason === 'not-found') {
+        return messages.pages.pageSettings.pageNotFound;
+      }
+      return `${messages.pages.deleteFailed}${messages.app.colon}${errorKindLabels[res.errorKind] ?? res.errorKind}`;
     },
-    [client, onSaved, refreshProjectMeta],
+    [client, formatPageTitles, onSaved, refreshProjectMeta],
   );
   const handleSetHomePage = useCallback(
     async (targetId: string) => {
@@ -1049,21 +1096,28 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
         onSaved?.();
         return true;
       }
-      const detailParts: string[] = [];
-      if (res.precondition?.reason) detailParts.push(res.precondition.reason);
-      if (res.incompatible && res.incompatible.length > 0) {
-        detailParts.push(
-          `(${res.incompatible.map((entry) => `${entry.pageId}: ${entry.blocks.join(', ')}`).join('; ')})`,
-        );
+      if (res.precondition?.reason === 'not-found') {
+        return messages.pages.pageSettings.pageNotFound;
       }
-      return detailParts.length > 0 ? detailParts.join(' ') : false;
+      if (res.children !== undefined && res.children.length > 0) {
+        return interpolate(messages.pages.setHomeBlockedChildren, {
+          titles: formatPageTitles(res.children),
+        });
+      }
+      if (res.incompatible !== undefined && res.incompatible.length > 0) {
+        const details = res.incompatible
+          .map((entry) => `${formatPageTitles([entry.pageId])}: ${entry.blocks.join(', ')}`)
+          .join('; ');
+        return interpolate(messages.pages.setHomeBlockedBlocks, { details });
+      }
+      return `${messages.pages.setHomeFailed}${messages.app.colon}${errorKindLabels[res.errorKind] ?? res.errorKind}`;
     },
-    [client, onSaved, refreshProjectMeta],
+    [client, formatPageTitles, onSaved, refreshProjectMeta],
   );
   const handleToggleNav = useCallback(
     async (targetPage: PageSummaryView, putIn: boolean) => {
       if (!projectMetaLoaded) {
-        return '项目信息仍在加载，请稍后再试。';
+        return messages.pages.pageSettings.projectLoading;
       }
       const nextNav = buildToggledNavigation(
         effectiveNavigation ?? [],
@@ -1082,7 +1136,10 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
         onSaved?.();
         return undefined;
       }
-      return res.precondition?.reason ?? res.errorKind;
+      if (res.precondition?.reason === 'not-found') {
+        return messages.pages.pageSettings.pageNotFound;
+      }
+      return `${messages.pages.pageSettings.writeFailed}${messages.app.colon}${errorKindLabels[res.errorKind] ?? res.errorKind}`;
     },
     [
       client,
@@ -1096,9 +1153,13 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
   const handleSiteFooterSave = useCallback(
     async (nextFooter: Localized<string>) => {
       if (effectiveSite === undefined) return false;
+      const submittedFooter: Record<string, string> = {};
       const cleaned: Record<string, string> = {};
       for (const [loc, val] of Object.entries(nextFooter)) {
-        if (typeof val === 'string' && val.trim() !== '') cleaned[loc] = val;
+        if (typeof val === 'string') {
+          submittedFooter[loc] = val;
+          if (val.trim() !== '') cleaned[loc] = val;
+        }
       }
       const res = await client.save({
         kind: 'project',
@@ -1106,7 +1167,7 @@ export function PageEditorPage(props: PageEditorPageProps): ReactElement {
         patch: { site: { footer: cleaned } },
       });
       if (res.ok) {
-        setSiteFooterOverrides({});
+        setSiteFooterOverrides((curr) => pruneSavedFooterOverrides(curr, submittedFooter));
         markPreviewStale();
         await refreshProjectMeta();
         onSaved?.();

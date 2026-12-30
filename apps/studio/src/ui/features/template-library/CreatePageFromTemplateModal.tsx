@@ -5,7 +5,7 @@ import { CloseIcon, Select } from '@psb/ui-kit';
 import type { StudioClient } from '../../data/client.js';
 import type { PageSummaryView, ProjectView } from '../../data/types.js';
 import { errorKindLabels } from '../../app/messages.js';
-import { slugifyTitle } from '../page-create/page-create-model.js';
+import { addressIssue, slugifyTitle } from '../page-create/page-create-model.js';
 import {
   appendBlock,
   installComposition,
@@ -36,27 +36,52 @@ export interface CreatePageFromTemplateModalProps {
   readonly onCreated: (newPageId: string) => void;
 }
 
+const ALL_CREATABLE_KINDS: readonly CreatableTemplateKind[] = ['gallery', 'about', 'custom'];
+
+function resolveCompatibleKinds(
+  block: BlockManifestView | undefined,
+  composition: CompositionView | undefined,
+): readonly CreatableTemplateKind[] {
+  const allowed =
+    composition !== undefined ? composition.recipe.pageKinds : block?.manifest.pageKinds;
+  if (allowed === undefined || allowed.length === 0) {
+    return ALL_CREATABLE_KINDS;
+  }
+  return ALL_CREATABLE_KINDS.filter((kind) => allowed.includes(kind));
+}
+
 function inferDefaultKind(
   block: BlockManifestView | undefined,
   composition: CompositionView | undefined,
-): CreatableTemplateKind {
-  if (composition !== undefined) {
-    if (composition.recipe.pageKinds.includes('about')) return 'about';
-    if (composition.recipe.pageKinds.includes('gallery')) return 'gallery';
-    return 'custom';
+  compatibleKinds: readonly CreatableTemplateKind[],
+): CreatableTemplateKind | null {
+  const preferred: CreatableTemplateKind = (() => {
+    if (composition !== undefined) {
+      if (composition.recipe.pageKinds.includes('about')) return 'about';
+      if (composition.recipe.pageKinds.includes('gallery')) return 'gallery';
+      return 'custom';
+    }
+    if (block !== undefined) {
+      if (block.manifest.category === 'about') return 'about';
+      const major = classifyBlockMajorCategory(block);
+      if (major === 'gallery' || major === 'opening') return 'gallery';
+      return 'custom';
+    }
+    return 'gallery';
+  })();
+  if (compatibleKinds.includes(preferred)) {
+    return preferred;
   }
-  if (block !== undefined) {
-    if (block.manifest.category === 'about') return 'about';
-    const major = classifyBlockMajorCategory(block);
-    if (major === 'gallery' || major === 'opening') return 'gallery';
-    return 'custom';
-  }
-  return 'gallery';
+  return compatibleKinds[0] ?? null;
 }
 
 function nextUniqueSlug(baseSlug: string, takenSet: ReadonlySet<string>): string {
-  const cleanBase = checkAddressFormat(baseSlug) ? baseSlug : 'new-page';
-  if (!takenSet.has(cleanBase) && !RESERVED_ADDRESSES.includes(cleanBase)) {
+  const cleanBase = checkAddressFormat(baseSlug) && !baseSlug.includes('/') ? baseSlug : 'new-page';
+  const firstSegment = (cleanBase.split('/')[0] ?? '').toLowerCase();
+  if (
+    !takenSet.has(cleanBase.toLowerCase()) &&
+    !RESERVED_ADDRESSES.some((word) => word.toLowerCase() === firstSegment)
+  ) {
     return cleanBase;
   }
   let suffix = 2;
@@ -81,6 +106,11 @@ function CreatePageForm(
     () => new Set<string>(Object.values(addresses[sourceLocale] ?? {}).map((v) => v.toLowerCase())),
     [addresses, sourceLocale],
   );
+  const takenAddressList = useMemo(() => Array.from(takenAddresses), [takenAddresses]);
+  const compatibleKinds = useMemo(
+    () => resolveCompatibleKinds(props.targetBlock, props.targetComposition),
+    [props.targetBlock, props.targetComposition],
+  );
 
   const initialTitle =
     targetName.trim() !== ''
@@ -95,24 +125,29 @@ function CreatePageForm(
   const [title, setTitle] = useState(initialTitle);
   const [slug, setSlug] = useState(initialSlug);
   const [slugTouched, setSlugTouched] = useState(false);
-  const [kind, setKind] = useState<CreatableTemplateKind>(() =>
-    inferDefaultKind(props.targetBlock, props.targetComposition),
+  const [kind, setKind] = useState<CreatableTemplateKind | null>(() =>
+    inferDefaultKind(props.targetBlock, props.targetComposition, compatibleKinds),
   );
   const [inNavigation, setInNavigation] = useState<boolean>(true);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const trimmedSlug = slug.trim().toLowerCase();
+  const slugIssue =
+    trimmedSlug === '' ? 'empty' : addressIssue(trimmedSlug, takenAddressList, { isChild: false });
   let slugError: string | null = null;
-  if (trimmedSlug === '') {
+  if (slugIssue === 'empty') {
     slugError = copy.createPageModal.slugRequired;
-  } else if (!checkAddressFormat(trimmedSlug)) {
+  } else if (slugIssue === 'format') {
     slugError = copy.createPageModal.slugInvalid;
-  } else if (RESERVED_ADDRESSES.some((word) => word.toLowerCase() === trimmedSlug)) {
+  } else if (slugIssue === 'reserved') {
     slugError = copy.createPageModal.slugReserved;
-  } else if (takenAddresses.has(trimmedSlug)) {
+  } else if (slugIssue === 'taken') {
     slugError = copy.createPageModal.slugDuplicate;
   }
+
+  const effectiveKind =
+    kind !== null && compatibleKinds.includes(kind) ? kind : (compatibleKinds[0] ?? null);
 
   const handleTitleChange = (nextTitle: string): void => {
     setTitle(nextTitle);
@@ -139,7 +174,7 @@ function CreatePageForm(
 
   const handleSubmit = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
-    if (busy || title.trim() === '' || slugError !== null) return;
+    if (busy || title.trim() === '' || slugError !== null || effectiveKind === null) return;
     updateBusy(true);
     setErrorMsg(null);
     let createdPageId: string | null = null;
@@ -156,7 +191,7 @@ function CreatePageForm(
 
     try {
       const created = await client.createPage({
-        kind,
+        kind: effectiveKind,
         title: title.trim(),
         address: trimmedSlug,
         inNavigation,
@@ -182,11 +217,15 @@ function CreatePageForm(
           return;
         }
         const draft = readPageDraft(contentRes.value.frontmatter, sourceLocale);
-        const baseLayout = draft.layout ?? {
-          mode: 'blocks' as const,
-          blocks: [],
-          chrome: { navigation: 'neutral' as const, footer: 'neutral' as const },
-        };
+        if (draft.layout === undefined) {
+          await rollbackOrphanPage();
+          if (aliveRef.current) {
+            setErrorMsg(copy.pagePicker.nonV2Unsupported);
+            updateBusy(false);
+          }
+          return;
+        }
+        const baseLayout = draft.layout;
         let nextLayout = baseLayout;
         if (props.targetBlock !== undefined) {
           const chosenVariant =
@@ -309,17 +348,27 @@ function CreatePageForm(
 
         <label className="tl-field">
           <span className="tl-field-label">{copy.createPageModal.kindLabel}</span>
-          <Select
-            dataPsb="create-page-kind-select"
-            label={copy.createPageModal.kindLabel}
-            onValueChange={(nextValue) => setKind(nextValue as CreatableTemplateKind)}
-            options={[
-              { value: 'gallery', label: copy.createPageModal.kindGallery },
-              { value: 'about', label: copy.createPageModal.kindAbout },
-              { value: 'custom', label: copy.createPageModal.kindCustom },
-            ]}
-            value={kind}
-          />
+          {compatibleKinds.length === 0 ? (
+            <div className="tl-notice tl-notice-warn" role="alert">
+              {copy.createPageModal.incompatibleKindNotice}
+            </div>
+          ) : (
+            <Select
+              dataPsb="create-page-kind-select"
+              label={copy.createPageModal.kindLabel}
+              onValueChange={(nextValue) => setKind(nextValue as CreatableTemplateKind)}
+              options={compatibleKinds.map((entry) => ({
+                value: entry,
+                label:
+                  entry === 'gallery'
+                    ? copy.createPageModal.kindGallery
+                    : entry === 'about'
+                      ? copy.createPageModal.kindAbout
+                      : copy.createPageModal.kindCustom,
+              }))}
+              value={effectiveKind ?? ''}
+            />
+          )}
         </label>
 
         <fieldset className="tl-field tl-placement-fieldset">
@@ -366,7 +415,7 @@ function CreatePageForm(
           type="submit"
           className="tl-btn tl-btn-primary"
           data-psb="create-page-submit-btn"
-          disabled={busy || title.trim() === '' || slugError !== null}
+          disabled={busy || title.trim() === '' || slugError !== null || effectiveKind === null}
         >
           {busy ? copy.createPageModal.creating : copy.createPageModal.submit}
         </button>

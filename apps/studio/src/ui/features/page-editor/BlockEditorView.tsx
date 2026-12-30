@@ -70,6 +70,7 @@ import {
 } from '../../app/router.js';
 import {
   errorKindLabels,
+  formatLocaleList,
   interpolate,
   messages,
   pickText,
@@ -385,6 +386,21 @@ function orderCollectionsAsTree(
   return rows;
 }
 
+function pruneSavedFooterOverrides(
+  current: Record<string, string>,
+  submitted: Readonly<Record<string, string>>,
+): Record<string, string> {
+  let changed = false;
+  const next: Record<string, string> = { ...current };
+  for (const [loc, value] of Object.entries(submitted)) {
+    if (loc in next && next[loc] === value) {
+      delete next[loc];
+      changed = true;
+    }
+  }
+  return changed ? next : current;
+}
+
 export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
   const lang = useUiLanguage();
   const text = blockText(lang);
@@ -411,19 +427,28 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
     Record<string, string>
   >({});
   const footerDraftOverrides = props.footerDraftOverrides ?? localFooterDraftOverrides;
+  const footerDraftOverridesRef = useRef<Readonly<Record<string, string>>>(footerDraftOverrides);
+  useEffect(() => {
+    footerDraftOverridesRef.current = footerDraftOverrides;
+  }, [footerDraftOverrides]);
   const setFooterDraftOverrides = useCallback(
     (
       updater: Record<string, string> | ((prev: Record<string, string>) => Record<string, string>),
     ) => {
-      const base = { ...(props.footerDraftOverrides ?? localFooterDraftOverrides) };
-      const next = typeof updater === 'function' ? updater(base) : updater;
       if (props.onFooterDraftOverridesChange !== undefined) {
+        const base = { ...footerDraftOverridesRef.current };
+        const next = typeof updater === 'function' ? updater(base) : updater;
+        footerDraftOverridesRef.current = next;
         props.onFooterDraftOverridesChange(next);
       } else {
-        setLocalFooterDraftOverrides(next);
+        setLocalFooterDraftOverrides((prev) => {
+          const next = typeof updater === 'function' ? updater({ ...prev }) : updater;
+          footerDraftOverridesRef.current = next;
+          return next;
+        });
       }
     },
-    [localFooterDraftOverrides, props],
+    [props],
   );
   const footerDirty = Object.entries(footerDraftOverrides).some(
     ([loc, val]) => val !== (props.site?.footer[loc] ?? ''),
@@ -520,6 +545,9 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
     readonly index: number;
     readonly label: string;
   } | null>(null);
+  const [confirmReplaceComposition, setConfirmReplaceComposition] =
+    useState<CompositionView | null>(null);
+  const [compositionError, setCompositionError] = useState<string | null>(null);
   const [hiddenInstanceIds, setHiddenInstanceIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const [pageTreeBusy, setPageTreeBusy] = useState<boolean>(false);
@@ -691,8 +719,11 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
         ...(props.site?.footer ?? {}),
         ...footerDraftOverrides,
       };
+      const submittedFooter = { ...footerDraftOverrides };
       void props.onSiteFooterSave(nextFooter).then((ok) => {
-        if (ok) setFooterDraftOverrides({});
+        if (ok) {
+          setFooterDraftOverrides((curr) => pruneSavedFooterOverrides(curr, submittedFooter));
+        }
       });
       return;
     }
@@ -1104,7 +1135,9 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
   const newPageParentAddress =
     newPageParentId === '' ? undefined : props.allAddresses?.[sourceLocale]?.[newPageParentId];
   const newPageAddressIssue: AddressIssue | 'empty' | null =
-    newPageAddress === '' ? 'empty' : addressIssue(newPageAddress, takenSourceAddresses);
+    newPageAddress === ''
+      ? 'empty'
+      : addressIssue(newPageAddress, takenSourceAddresses, { isChild: newPageParentId !== '' });
   const newPagePrefixIssue = hasAddressPrefixIssue(newPageAddress, newPageParentAddress);
   const canCreateNewPage =
     !readOnly &&
@@ -1145,10 +1178,50 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
 
   const parentExcluded = pageSubtreeIds(props.options.pages, props.options.pageId);
   const parentOptions = props.options.pages.filter(
-    (p) => p.kind !== 'detail-preset' && !parentExcluded.has(p.id),
+    (p) => p.kind !== 'detail-preset' && p.kind !== 'home' && !parentExcluded.has(p.id),
   );
   const siblingUpOrder = siblingSwapOrder(props.options.pages, props.options.pageId, -1);
   const siblingDownOrder = siblingSwapOrder(props.options.pages, props.options.pageId, 1);
+  const outlineLocked = readOnly || isDetailPreset;
+
+  const titlesOf = (ids: readonly string[]): string =>
+    formatLocaleList(
+      ids.map(
+        (id) => props.options.pages.find((p) => p.id === id)?.title.trim() || pageMsg.untitled,
+      ),
+      lang,
+    );
+
+  const formatStructureError = (res: PageSettingsWriteResult): string => {
+    if (res.ok) return '';
+    if (res.reason === 'invalid-parent') return pageMsg.pageSettings.structureInvalidParent;
+    if (res.reason === 'parent-cycle') return pageMsg.pageSettings.structureParentCycle;
+    if (res.reason === 'invalid-state') {
+      return interpolate(pageMsg.pageSettings.structureChildrenInvalid, {
+        titles: titlesOf(res.children ?? []),
+      });
+    }
+    if (res.reason === 'not-found') return pageMsg.pageSettings.pageNotFound;
+    return `${pageMsg.pageSettings.writeFailed}${messages.app.colon}${errorKindLabels[res.errorKind] ?? res.errorKind}`;
+  };
+
+  const formatAddressError = (res: PageSettingsWriteResult): string => {
+    if (res.ok) return '';
+    if (res.errorKind === 'usage') {
+      return res.arg === 'locale'
+        ? pageMsg.pageSettings.addressLocaleInvalid
+        : pageMsg.pageSettings.addressInvalid;
+    }
+    if (res.reason === 'duplicate-address') return pageMsg.pageSettings.addressDuplicate;
+    if (res.reason === 'entry-address-protected') return pageMsg.pageSettings.addressEntryProtected;
+    if (res.reason === 'invalid-state') {
+      return interpolate(pageMsg.pageSettings.addressChildrenInvalid, {
+        titles: titlesOf(res.children ?? []),
+      });
+    }
+    if (res.reason === 'not-found') return pageMsg.pageSettings.pageNotFound;
+    return `${pageMsg.pageSettings.writeFailed}${messages.app.colon}${errorKindLabels[res.errorKind] ?? res.errorKind}`;
+  };
 
   const navigateHash = (hash: string): void => {
     if (typeof window !== 'undefined') {
@@ -1181,18 +1254,26 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
     handleRecordRecent(resolveBlockItemKey(block));
   };
 
-  const installCompositionToPage = (composition: CompositionView, replace: boolean): void => {
-    if (readOnly) return;
-    const next = installComposition(
-      replace ? { ...layout, blocks: [] } : layout,
-      composition,
-      props.blocks,
-      newBlockId,
-    );
+  const installCompositionToPage = (composition: CompositionView, replace: boolean): boolean => {
+    if (readOnly) return false;
+    setCompositionError(null);
+    let next: PageLayout;
+    try {
+      next = installComposition(
+        replace ? { ...layout, blocks: [] } : layout,
+        composition,
+        props.blocks,
+        newBlockId,
+      );
+    } catch {
+      setCompositionError(ui.compositionInstallFailed);
+      return false;
+    }
     update(next);
     setRemoved(null);
     selectBlock(next.blocks[0]?.instanceId ?? null);
     handleRecordRecent(resolveCompositionItemKey(composition));
+    return true;
   };
 
   const handleStageInsertClick = (): void => {
@@ -1260,7 +1341,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
           dataPsb: 'preview-action-replace-composition',
           disabled: readOnly,
           onClick: () => {
-            installCompositionToPage(previewTarget.composition, true);
+            setConfirmReplaceComposition(previewTarget.composition);
             setPreviewTarget(null);
           },
         });
@@ -1902,9 +1983,17 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                       ...footerDraftOverrides,
                       [editLocale]: footerDraft,
                     };
+                    const submittedFooter = {
+                      ...footerDraftOverrides,
+                      [editLocale]: footerDraft,
+                    };
                     void props.onSiteFooterSave?.(nextFooter).then((ok) => {
                       setPageTreeBusy(false);
-                      if (ok) setFooterDraftOverrides({});
+                      if (ok) {
+                        setFooterDraftOverrides((curr) =>
+                          pruneSavedFooterOverrides(curr, submittedFooter),
+                        );
+                      }
                       setFooterNote(ok ? bt.footerSaved : pageMsg.pageSettings.writeFailed);
                     });
                   }}
@@ -1964,19 +2053,19 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
               <div
                 className={`outline-row${isSel ? ' active' : ''}${isHidden ? ' is-hidden' : ''}`}
                 data-selected={isSel}
-                draggable={!readOnly}
+                draggable={!outlineLocked}
                 id={`block-row-${block.instanceId}`}
                 key={block.instanceId}
                 onClick={() => selectBlock(block.instanceId)}
                 onDragOver={(event) => {
-                  if (!readOnly) event.preventDefault();
+                  if (!outlineLocked) event.preventDefault();
                 }}
                 onDragStart={() => {
-                  if (!readOnly) draggingOutlineIdx.current = index;
+                  if (!outlineLocked) draggingOutlineIdx.current = index;
                 }}
                 onDrop={(event) => {
                   event.preventDefault();
-                  if (!readOnly && draggingOutlineIdx.current !== null) {
+                  if (!outlineLocked && draggingOutlineIdx.current !== null) {
                     update({
                       ...layout,
                       blocks: moveBlock(layout.blocks, draggingOutlineIdx.current, index),
@@ -1985,7 +2074,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                   draggingOutlineIdx.current = null;
                 }}
                 onKeyDown={(event) => {
-                  if (readOnly) return;
+                  if (outlineLocked) return;
                   if (event.ctrlKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
                     event.preventDefault();
                     update({
@@ -2028,10 +2117,10 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                   <button
                     aria-label={`${text.up} ${label}`}
                     className="mini-icon-btn"
-                    disabled={readOnly || index === 0}
+                    disabled={outlineLocked || index === 0}
                     onClick={(event) => {
                       event.stopPropagation();
-                      if (!readOnly) {
+                      if (!outlineLocked) {
                         update({ ...layout, blocks: moveBlock(layout.blocks, index, index - 1) });
                       }
                     }}
@@ -2043,10 +2132,10 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                   <button
                     aria-label={`${text.down} ${label}`}
                     className="mini-icon-btn"
-                    disabled={readOnly || index === layout.blocks.length - 1}
+                    disabled={outlineLocked || index === layout.blocks.length - 1}
                     onClick={(event) => {
                       event.stopPropagation();
-                      if (!readOnly) {
+                      if (!outlineLocked) {
                         update({ ...layout, blocks: moveBlock(layout.blocks, index, index + 1) });
                       }
                     }}
@@ -2076,10 +2165,10 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                   <button
                     aria-label={`${text.remove} ${label}`}
                     className="mini-icon-btn danger"
-                    disabled={readOnly}
+                    disabled={outlineLocked}
                     onClick={(event) => {
                       event.stopPropagation();
-                      setConfirmRemoveBlock({ index, label });
+                      if (!outlineLocked) setConfirmRemoveBlock({ index, label });
                     }}
                     title={text.remove}
                     type="button"
@@ -2098,10 +2187,10 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
         <div className="psb-ed-undo-strip">
           <button
             className="btn btn-primary btn-sm"
-            disabled={readOnly}
+            disabled={outlineLocked}
             id="block-undo-delete"
             onClick={() => {
-              if (readOnly) return;
+              if (outlineLocked) return;
               if (layout.blocks.some((item) => item.instanceId === removed.block.instanceId)) {
                 setRemoved(null);
                 return;
@@ -2808,8 +2897,10 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                 const savedAddr = props.pageAddresses?.[loc] ?? '';
                 const currentAddr = addressDrafts[loc] ?? savedAddr;
                 const changed = currentAddr !== savedAddr;
+                const locLabel = localeDisplayName(loc);
                 return (
                   <div className="psb-builder-address-inline" key={loc}>
+                    <span className="psb-builder-address-locale">{locLabel}</span>
                     <AddressInput
                       disabled={readOnly || settingsBusy}
                       onChange={(val) => setAddressDrafts((prev) => ({ ...prev, [loc]: val }))}
@@ -2830,7 +2921,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                             });
                             setSettingsNote(pageMsg.pageSettings.addressSaved);
                           } else {
-                            setSettingsNote(pageMsg.pageSettings.writeFailed);
+                            setSettingsNote(formatAddressError(res));
                           }
                         });
                       }}
@@ -2861,9 +2952,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                       .then((res) => {
                         setSettingsBusy(false);
                         setSettingsNote(
-                          res.ok
-                            ? pageMsg.pageSettings.structureSaved
-                            : pageMsg.pageSettings.writeFailed,
+                          res.ok ? pageMsg.pageSettings.structureSaved : formatStructureError(res),
                         );
                       });
                   }}
@@ -2889,9 +2978,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                       void props.onPageStructureChange?.({ order: siblingUpOrder }).then((res) => {
                         setSettingsBusy(false);
                         setSettingsNote(
-                          res.ok
-                            ? pageMsg.pageSettings.structureSaved
-                            : pageMsg.pageSettings.writeFailed,
+                          res.ok ? pageMsg.pageSettings.structureSaved : formatStructureError(res),
                         );
                       });
                     }}
@@ -2912,7 +2999,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                           setSettingsNote(
                             res.ok
                               ? pageMsg.pageSettings.structureSaved
-                              : pageMsg.pageSettings.writeFailed,
+                              : formatStructureError(res),
                           );
                         });
                     }}
@@ -3324,15 +3411,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                 type="button"
               >
                 <LinkIcon size={12} />
-                <span>
-                  {lang === 'en'
-                    ? 'Sync preview'
-                    : lang === 'ja'
-                      ? 'プレビュー連動'
-                      : lang === 'zh-TW'
-                        ? '同步預覽'
-                        : '同步预览'}
-                </span>
+                <span>{ui.syncPreview}</span>
               </button>
             ) : null}
           </div>
@@ -3373,6 +3452,12 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
           />
         </div>
       ) : null}
+
+      {compositionError === null ? null : (
+        <div className="psb-builder-diagnostics-alert" role="alert">
+          <InlineAlert title={compositionError} tone="danger" />
+        </div>
+      )}
 
       {props.state.outcome?.kind === 'failed' || diagnostics.length > 0 ? (
         <div className="psb-builder-diagnostics-alert" role="alert">
@@ -3636,7 +3721,7 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
                 options={[
                   { value: '', label: ui.newPageParentRoot },
                   ...props.options.pages
-                    .filter((p) => p.kind !== 'detail-preset')
+                    .filter((p) => p.kind !== 'detail-preset' && p.kind !== 'home')
                     .map((p) => ({
                       value: p.id,
                       label: p.title,
@@ -3718,6 +3803,24 @@ export function BlockEditorView(props: BlockEditorViewProps): ReactElement {
         copy={tlCopy}
         onClose={() => setPreviewTarget(null)}
         primaryActions={previewPrimaryActions}
+      />
+
+      {/* 替换整页组合确认 */}
+      <ConfirmDialog
+        cancelLabel={text.cancel}
+        confirmLabel={text.confirmComposition}
+        message={text.compositionDiff}
+        onCancel={() => setConfirmReplaceComposition(null)}
+        onConfirm={() => {
+          const target = confirmReplaceComposition;
+          setConfirmReplaceComposition(null);
+          if (target !== null) {
+            installCompositionToPage(target, true);
+          }
+        }}
+        open={confirmReplaceComposition !== null}
+        title={text.replaceComposition}
+        tone="danger"
       />
 
       {/* 删除板块确认 */}

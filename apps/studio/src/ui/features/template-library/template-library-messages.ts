@@ -136,6 +136,7 @@ export interface TemplateLibraryCopy {
     readonly applying: string;
     readonly appliedSuccess: string;
     readonly goToPage: string;
+    readonly nonV2Unsupported: string;
     readonly close: string;
   };
   readonly createPageModal: {
@@ -154,6 +155,7 @@ export interface TemplateLibraryCopy {
     readonly kindGallery: string;
     readonly kindAbout: string;
     readonly kindCustom: string;
+    readonly incompatibleKindNotice: string;
     readonly placementLabel: string;
     readonly placementNav: string;
     readonly placementNavHint: string;
@@ -188,6 +190,7 @@ export interface TemplateLibraryCopy {
     readonly doneRemap: string;
     readonly keptBlocksHint: string;
     readonly doneStarter: string;
+    readonly reasonLabels: Readonly<Record<string, string>>;
   };
 }
 
@@ -372,6 +375,7 @@ const zhCN: TemplateLibraryCopy = {
     applying: '正在写入页面…',
     appliedSuccess: '已更新到页面「{title}」',
     goToPage: '去编辑此页',
+    nonV2Unsupported: '该页面仍是旧版格式，暂不支持直接添加板块或替换整页版式。',
     close: '关闭',
   },
   createPageModal: {
@@ -390,6 +394,7 @@ const zhCN: TemplateLibraryCopy = {
     kindGallery: '作品展示页',
     kindAbout: '关于与联系',
     kindCustom: '自定义页面',
+    incompatibleKindNotice: '该板块或版式仅适用于系统专用页面，无法用于新建普通页面。',
     placementLabel: '显示位置',
     placementNav: '显示在网站顶部菜单',
     placementNavHint: '访客打开网站就能从顶部菜单直接点进这页',
@@ -424,6 +429,12 @@ const zhCN: TemplateLibraryCopy = {
     doneRemap: '已切换全站板块风格，共替换 {remapped} 个板块',
     keptBlocksHint: '其中 {count} 个自定义或特殊板块已保留原样',
     doneStarter: '已套用整站模板，共生成 {created} 个新页面',
+    reasonLabels: {
+      'not-a-project': '当前目录不是有效的站点项目',
+      'invalid-state': '当前站点状态或目标模板暂不满足切换条件',
+      'not-found': '找不到对应的模板或项目文件',
+      'no-compatible-block': '目标风格中没有可直接替换的兼容板块',
+    },
   },
 };
 
@@ -608,6 +619,7 @@ const zhTW: TemplateLibraryCopy = {
     applying: '正在寫入頁面…',
     appliedSuccess: '已更新到頁面「{title}」',
     goToPage: '去編輯此頁',
+    nonV2Unsupported: '此頁面仍為舊版格式，暫不支援直接新增板塊或替換整頁版式。',
     close: '關閉',
   },
   createPageModal: {
@@ -626,6 +638,7 @@ const zhTW: TemplateLibraryCopy = {
     kindGallery: '作品展示頁',
     kindAbout: '關於與聯絡',
     kindCustom: '自訂頁面',
+    incompatibleKindNotice: '此板塊或版式僅適用於系統專用頁面，無法用於建立一般頁面。',
     placementLabel: '顯示位置',
     placementNav: '顯示在網站頂部選單',
     placementNavHint: '訪客開啟網站就能從頂部選單直接點進這頁',
@@ -660,6 +673,12 @@ const zhTW: TemplateLibraryCopy = {
     doneRemap: '已切換全站板塊風格，共替換 {remapped} 個板塊',
     keptBlocksHint: '其中 {count} 個自訂或特殊板塊已保留原樣',
     doneStarter: '已套用整站範本，共生成 {created} 個新頁面',
+    reasonLabels: {
+      'not-a-project': '目前目錄不是有效的網站專案',
+      'invalid-state': '目前網站狀態或目標範本暫不滿足切換條件',
+      'not-found': '找不到對應的範本或專案檔案',
+      'no-compatible-block': '目標風格中沒有可直接替換的相容板塊',
+    },
   },
 };
 
@@ -850,6 +869,7 @@ const en: TemplateLibraryCopy = {
     applying: 'Updating page...',
     appliedSuccess: 'Updated page "{title}"',
     goToPage: 'Open Page Editor',
+    nonV2Unsupported: 'This page uses the legacy format and cannot receive v2 blocks or layouts.',
     close: 'Close',
   },
   createPageModal: {
@@ -868,6 +888,8 @@ const en: TemplateLibraryCopy = {
     kindGallery: 'Gallery Page',
     kindAbout: 'About & Contact',
     kindCustom: 'Custom Page',
+    incompatibleKindNotice:
+      'This block or layout only supports system-reserved pages and cannot create a regular page.',
     placementLabel: 'Menu Placement',
     placementNav: 'Show in top menu',
     placementNavHint: 'Visitors can click straight into this page from the main navigation bar',
@@ -906,6 +928,12 @@ const en: TemplateLibraryCopy = {
     doneRemap: 'Switched style family across {remapped} blocks',
     keptBlocksHint: '{count} custom or special blocks were kept as-is',
     doneStarter: 'Applied starter template and created {created} pages',
+    reasonLabels: {
+      'not-a-project': 'This folder is not a valid site project',
+      'invalid-state': 'The current site state or starter template cannot be switched right now',
+      'not-found': 'The requested template or project file could not be found',
+      'no-compatible-block': 'No compatible block exists in the target style family',
+    },
   },
 };
 
@@ -1092,6 +1120,7 @@ const ja: TemplateLibraryCopy = {
     applying: 'ページを更新中…',
     appliedSuccess: 'ページ「{title}」を更新しました',
     goToPage: 'このページを編集',
+    nonV2Unsupported: 'このページは旧形式のため、ブロックの追加や構成の置き換えはできません。',
     close: '閉じる',
   },
   createPageModal: {
@@ -1110,6 +1139,8 @@ const ja: TemplateLibraryCopy = {
     kindGallery: 'ギャラリーページ',
     kindAbout: 'プロフィール・連絡先',
     kindCustom: 'カスタムページ',
+    incompatibleKindNotice:
+      'このブロックまたは構成は専用ページ向けのため、通常ページの新規作成には使用できません。',
     placementLabel: '表示場所',
     placementNav: 'サイト上部メニューに表示',
     placementNavHint: '訪問者が上部のナビゲーションバーから直接開けます',
@@ -1146,6 +1177,12 @@ const ja: TemplateLibraryCopy = {
     doneRemap: '{remapped} 個のブロックを新しいスタイルに切り替えました',
     keptBlocksHint: 'うち {count} 個のカスタムまたは特殊ブロックはそのまま維持しました',
     doneStarter: 'サイト一式を適用し、{created} ページを作成しました',
+    reasonLabels: {
+      'not-a-project': '現在のフォルダーは有効なサイトプロジェクトではありません',
+      'invalid-state': '現在のサイト状態またはテンプレートが切り替え条件を満たしていません',
+      'not-found': '対象のテンプレートまたはファイルが見つかりません',
+      'no-compatible-block': '切り替え先スタイルに互換ブロックがありません',
+    },
   },
 };
 

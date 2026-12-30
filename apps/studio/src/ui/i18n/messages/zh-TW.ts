@@ -691,6 +691,7 @@ export const zhTWMessages = {
       structureParentCycle: '不能把頁面移到它自己或它的子頁下面。',
       structureChildrenInvalid: '移動後這些頁面的網址前綴會失效，請先調整它們：{titles}',
       pageNotFound: '頁面不存在或讀取失敗。',
+      projectLoading: '專案資訊仍在載入，請稍後再試。',
       writeFailed: '操作失敗',
     },
     modulesSection: {

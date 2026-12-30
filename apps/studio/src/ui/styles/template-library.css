@@ -881,7 +881,7 @@
 .tl-starters-grid,
 .tl-custom-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
   gap: 32px 24px;
 }
 
@@ -1272,7 +1272,7 @@
 .tl-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 120;
+  z-index: 1020;
   display: flex;
   align-items: center;
   justify-content: center;

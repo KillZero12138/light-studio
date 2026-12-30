@@ -12,6 +12,7 @@ import type {
 } from '../../data/types.js';
 import type { Locale } from '../../app/messages.js';
 import { errorKindLabels } from '../../app/messages.js';
+import { diagnosticMessage } from '../../data/mapping.js';
 import { SiteThemePanel } from '../../components/SiteThemePanel.js';
 import { ModalDialog } from './ModalDialog.js';
 import type { TemplateLibraryCopy } from './template-library-messages.js';
@@ -80,8 +81,16 @@ function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<StyleSwapPayload | null>(null);
 
+  const effectiveStarterId =
+    starterId !== '' && starters.some((starter) => starter.id === starterId)
+      ? starterId
+      : initialStarterId !== undefined &&
+          starters.some((starter) => starter.id === initialStarterId)
+        ? initialStarterId
+        : (starters[0]?.id ?? '');
+
   const executeSwap = async (): Promise<void> => {
-    if (busy || readOnly) return;
+    if (busy || readOnly || outcome !== null) return;
     setBusy(true);
     setErrorMsg(null);
     setOutcome(null);
@@ -103,12 +112,23 @@ function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement 
                 },
               };
       } else {
-        request = { mode: 'rebuild-starter', starterTemplateId: starterId };
+        request = { mode: 'rebuild-starter', starterTemplateId: effectiveStarterId };
       }
 
       const res = await client.styleSwap(request);
       if (!res.ok) {
-        setErrorMsg(errorKindLabels[res.errorKind] ?? res.errorKind);
+        const parts: string[] = [errorKindLabels[res.errorKind] ?? res.errorKind];
+        const reason = res.precondition?.reason;
+        if (reason !== undefined && reason !== '') {
+          const localizedReason = copy.styleSwap.reasonLabels[reason];
+          if (localizedReason !== undefined) {
+            parts.push(localizedReason);
+          }
+        }
+        if (res.diagnostics !== undefined && res.diagnostics.length > 0) {
+          parts.push(res.diagnostics.map((d) => diagnosticMessage(d)).join('；'));
+        }
+        setErrorMsg(parts.join('：'));
         setBusy(false);
         return;
       }
@@ -303,7 +323,7 @@ function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement 
                 return (
                   <div
                     key={starter.id}
-                    className={`tl-starter-pick-row ${starterId === starter.id ? 'is-selected' : ''}`}
+                    className={`tl-starter-pick-row ${effectiveStarterId === starter.id ? 'is-selected' : ''}`}
                   >
                     <label
                       className="tl-starter-pick-label"
@@ -312,7 +332,7 @@ function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement 
                       <input
                         type="radio"
                         name="tl-target-starter"
-                        checked={starterId === starter.id}
+                        checked={effectiveStarterId === starter.id}
                         onChange={() => setStarterId(starter.id)}
                       />
                       <span className="tl-starter-pick-meta">
@@ -345,26 +365,28 @@ function StyleSwapBody(props: Omit<StyleSwapDialogProps, 'open'>): ReactElement 
         <button type="button" className="tl-btn tl-btn-secondary" onClick={onClose}>
           {outcome !== null ? copy.styleSwap.close : copy.styleSwap.cancel}
         </button>
-        <button
-          type="button"
-          className="tl-btn tl-btn-primary"
-          data-psb="swap-confirm-btn"
-          disabled={
-            busy ||
-            readOnly ||
-            (tier === 'rebuild-starter' && starterId === '') ||
-            (tier === 'remap-blocks' && targetFamilyId === '')
-          }
-          onClick={() => void executeSwap()}
-        >
-          {busy
-            ? copy.styleSwap.applying
-            : tier === 'theme-only'
-              ? copy.styleSwap.applyThemeBtn
-              : tier === 'remap-blocks'
-                ? copy.styleSwap.applyRemapBtn
-                : copy.styleSwap.applyStarterBtn}
-        </button>
+        {outcome !== null ? null : (
+          <button
+            type="button"
+            className="tl-btn tl-btn-primary"
+            data-psb="swap-confirm-btn"
+            disabled={
+              busy ||
+              readOnly ||
+              (tier === 'rebuild-starter' && effectiveStarterId === '') ||
+              (tier === 'remap-blocks' && targetFamilyId === '')
+            }
+            onClick={() => void executeSwap()}
+          >
+            {busy
+              ? copy.styleSwap.applying
+              : tier === 'theme-only'
+                ? copy.styleSwap.applyThemeBtn
+                : tier === 'remap-blocks'
+                  ? copy.styleSwap.applyRemapBtn
+                  : copy.styleSwap.applyStarterBtn}
+          </button>
+        )}
       </footer>
     </>
   );

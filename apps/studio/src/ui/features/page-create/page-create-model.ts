@@ -84,22 +84,27 @@ export function isTitleValid(title: string): boolean {
 export type AddressIssue = 'format' | 'reserved' | 'taken';
 
 /**
- * 地址校验：格式（I-02，core-schema 唯一权威）→ 保留字（RESERVED_ADDRESSES，
- * 整串比对、大小写不敏感，与 CHK-01 / 创建路由同口径）→ 源语言占用（I-01）。
- * 全过返回 null。空地址不在这里报（步骤门禁按「未填」处理）。
+ * 地址校验：格式（I-02，core-schema 唯一权威；根页禁止含 `/`）→ 保留字
+ * （RESERVED_ADDRESSES，按首段比对、大小写不敏感，与 CHK-01 / 服务端同口径）→
+ * 源语言占用（I-01，大小写不敏感）。全过返回 null。空地址不在这里报（步骤门禁按「未填」处理）。
  */
 export function addressIssue(
   address: string,
   takenAddresses: readonly string[],
+  options?: { readonly isChild?: boolean },
 ): AddressIssue | null {
   if (!checkAddressFormat(address)) {
     return 'format';
   }
-  const lower = address.toLowerCase();
-  if (RESERVED_ADDRESSES.some((word) => word.toLowerCase() === lower)) {
+  if (options?.isChild !== true && address.includes('/')) {
+    return 'format';
+  }
+  const firstSegment = (address.split('/')[0] ?? '').toLowerCase();
+  if (RESERVED_ADDRESSES.some((word) => word.toLowerCase() === firstSegment)) {
     return 'reserved';
   }
-  if (takenAddresses.includes(address)) {
+  const lower = address.toLowerCase();
+  if (takenAddresses.some((taken) => taken.toLowerCase() === lower)) {
     return 'taken';
   }
   return null;
@@ -128,11 +133,16 @@ export function stepOneReady(draft: PageCreateDraft): boolean {
 }
 
 /** 步骤 2 门禁：标题有效、地址非空且三项校验全过。 */
-export function stepTwoReady(draft: PageCreateDraft, takenAddresses: readonly string[]): boolean {
+export function stepTwoReady(
+  draft: PageCreateDraft,
+  takenAddresses: readonly string[],
+  options?: { readonly isChild?: boolean },
+): boolean {
+  const isChild = options?.isChild ?? draft.parentId !== null;
   return (
     isTitleValid(draft.title) &&
     draft.address !== '' &&
-    addressIssue(draft.address, takenAddresses) === null
+    addressIssue(draft.address, takenAddresses, { isChild }) === null
   );
 }
 
@@ -142,9 +152,10 @@ export function canSubmitPageCreate(
   takenAddresses: readonly string[],
   parentAddress: string | undefined,
 ): boolean {
+  const isChild = draft.parentId !== null || parentAddress !== undefined;
   return (
     stepOneReady(draft) &&
-    stepTwoReady(draft, takenAddresses) &&
+    stepTwoReady(draft, takenAddresses, { isChild }) &&
     parseOrder(draft.orderText) !== 'invalid' &&
     !hasAddressPrefixIssue(draft.address, parentAddress)
   );

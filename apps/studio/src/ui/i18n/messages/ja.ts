@@ -709,6 +709,7 @@ export const jaMessages = {
       structureChildrenInvalid:
         '移動後に次のページアドレスが無効になります。先に修正してください：{titles}',
       pageNotFound: 'ページが存在しないか読み込めません。',
+      projectLoading: 'プロジェクト情報を読み込み中です。しばらくしてから再試行してください。',
       writeFailed: '変更に失敗しました',
     },
     modulesSection: {

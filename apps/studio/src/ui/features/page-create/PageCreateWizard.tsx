@@ -82,7 +82,7 @@ export function PageCreateWizard(props: PageCreateWizardProps): ReactElement {
   const addressEmpty = draft.address === '';
   const addressError: PageCreateDrawerProps['errors']['address'] = addressEmpty
     ? 'empty'
-    : addressIssue(draft.address, takenAddresses);
+    : addressIssue(draft.address, takenAddresses, { isChild: draft.parentId !== null });
   const errors = {
     title: !isTitleValid(draft.title),
     address: addressError,
@@ -222,10 +222,12 @@ export function PageCreateWizard(props: PageCreateWizardProps): ReactElement {
       parentAddress={parentAddress}
       parentOptions={[
         { id: 'root', label: messages.pageCreate.parentRoot },
-        ...props.pages.map((page) => ({
-          id: page.id,
-          label: `${'　'.repeat(depthOf(props.pages, page.id))}${page.title}`,
-        })),
+        ...props.pages
+          .filter((page) => page.kind !== 'home' && page.kind !== 'detail-preset')
+          .map((page) => ({
+            id: page.id,
+            label: `${'　'.repeat(depthOf(props.pages, page.id))}${page.title}`,
+          })),
       ]}
       sourceLocale={props.sourceLocale}
       step={step}
