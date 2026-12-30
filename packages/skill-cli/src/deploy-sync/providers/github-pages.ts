@@ -6,6 +6,8 @@ import {
   collectDeployReadyBundle,
   computeGitBlobSha1,
   computeManagedDiff,
+  isValidBranchRef,
+  isValidDeployPathSegment,
   parseManagedManifest,
   serializeManagedManifest,
 } from '../manifest.js';
@@ -145,6 +147,32 @@ async function ghFetch<T>(
   return { status: res.status, data: parsed as T };
 }
 
+function encodeGitHubTargetSegments(target: GitHubPagesTarget): {
+  readonly owner: string;
+  readonly repo: string;
+  readonly branch: string;
+  readonly refPath: string;
+} {
+  const rawOwner = target.owner.trim();
+  const rawRepo = target.repo.trim();
+  const rawBranch = target.branch.trim();
+  if (!isValidDeployPathSegment(rawOwner)) {
+    throw new Error(`非法的 GitHub owner：${rawOwner}`);
+  }
+  if (!isValidDeployPathSegment(rawRepo)) {
+    throw new Error(`非法的 GitHub repo：${rawRepo}`);
+  }
+  if (!isValidBranchRef(rawBranch)) {
+    throw new Error(`非法的 GitHub 分支名称：${rawBranch}`);
+  }
+  return {
+    owner: encodeURIComponent(rawOwner),
+    repo: encodeURIComponent(rawRepo),
+    branch: rawBranch,
+    refPath: rawBranch.split('/').map(encodeURIComponent).join('/'),
+  };
+}
+
 async function fetchRepoAndPagesState(
   target: GitHubPagesTarget,
   creds: GitHubPagesCredentials,
@@ -155,8 +183,7 @@ async function fetchRepoAndPagesState(
 }> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? DEFAULT_GH_API).replace(/\/+$/u, '');
-  const owner = encodeURIComponent(target.owner.trim());
-  const repo = encodeURIComponent(target.repo.trim());
+  const { owner, repo } = encodeGitHubTargetSegments(target);
   const secrets = [creds.token];
 
   const repoResp = await ghFetch<{
@@ -240,10 +267,7 @@ async function fetchBranchTreeAndManifest(
   readonly remoteHashByPath: Map<string, string>;
   readonly previousManagedPaths: Set<string>;
 }> {
-  const owner = encodeURIComponent(target.owner.trim());
-  const repo = encodeURIComponent(target.repo.trim());
-  const branch = target.branch.trim();
-  const refPath = branch.split('/').map(encodeURIComponent).join('/');
+  const { owner, repo, refPath } = encodeGitHubTargetSegments(target);
 
   const refResp = await ghFetch<{ readonly object?: { readonly sha?: string } }>(
     fetchImpl,
@@ -526,9 +550,7 @@ export async function syncGitHubPages(
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? DEFAULT_GH_API).replace(/\/+$/u, '');
   const now = options.now ?? (() => new Date());
-  const owner = encodeURIComponent(target.owner.trim());
-  const repo = encodeURIComponent(target.repo.trim());
-  const branch = target.branch.trim();
+  const { owner, repo, branch, refPath } = encodeGitHubTargetSegments(target);
   const secrets = [creds.token];
 
   onProgress?.({ phase: 'preflight', done: 0, total: 1 });
@@ -600,13 +622,16 @@ export async function syncGitHubPages(
   for (const [repoPath, sha] of uploadedBlobs.entries()) {
     treeEntries.push({ path: repoPath, mode: '100644', type: 'blob', sha });
   }
+  let deletedCount = 0;
   for (const delRel of diff.deleted) {
+    if (!remote.remoteHashByPath.has(delRel)) continue;
     treeEntries.push({
       path: toRepoPath(target.publishDir, delRel),
       mode: '100644',
       type: 'blob',
       sha: null,
     });
+    deletedCount += 1;
   }
 
   onProgress?.({ phase: 'cleanup', done: 0, total: 1 });
@@ -661,7 +686,6 @@ export async function syncGitHubPages(
       retryOptsOf(options, { maxRetries: 0 }),
     );
   } else {
-    const refPath = branch.split('/').map(encodeURIComponent).join('/');
     await ghFetch(
       fetchImpl,
       `${apiBase}/repos/${owner}/${repo}/git/refs/heads/${refPath}`,
@@ -680,7 +704,7 @@ export async function syncGitHubPages(
     url: state.resolvedUrl,
     commitSha: newCommitSha,
     uploadedCount: changedRelPaths.length,
-    deletedCount: diff.deleted.length,
+    deletedCount,
     skippedCount: diff.unchangedCount,
     filesCount: collected.files.length,
   };
@@ -700,9 +724,7 @@ export async function rollbackGitHubPages(
 }> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? DEFAULT_GH_API).replace(/\/+$/u, '');
-  const owner = encodeURIComponent(target.owner.trim());
-  const repo = encodeURIComponent(target.repo.trim());
-  const branch = target.branch.trim();
+  const { owner, repo, refPath } = encodeGitHubTargetSegments(target);
   const secrets = [creds.token];
 
   onProgress?.({ phase: 'preflight', done: 0, total: 1 });
@@ -814,7 +836,11 @@ export async function rollbackGitHubPages(
 
   let deletedCount = 0;
   for (const headManaged of remote.previousManagedPaths) {
-    if (!targetFilesSet.has(headManaged) && !PROTECTED_REMOTE_FILES.has(headManaged)) {
+    if (
+      !targetFilesSet.has(headManaged) &&
+      !PROTECTED_REMOTE_FILES.has(headManaged) &&
+      remote.remoteHashByPath.has(headManaged)
+    ) {
       treeEntries.push({
         path: toRepoPath(target.publishDir, headManaged),
         mode: '100644',
@@ -864,7 +890,6 @@ export async function rollbackGitHubPages(
     throw new Error('创建版本恢复提交失败。');
   }
 
-  const refPath = branch.split('/').map(encodeURIComponent).join('/');
   await ghFetch(
     fetchImpl,
     `${apiBase}/repos/${owner}/${repo}/git/refs/heads/${refPath}`,

@@ -9,6 +9,7 @@ import {
   isSafeRemoteRelativePath,
 } from '../manifest.js';
 import {
+  encodeRfc3986,
   formatOssV4SignatureDebug,
   isOssSignatureMismatchError,
   normalizeOssRegion,
@@ -56,9 +57,31 @@ interface OssManagedManifest {
   readonly files: Readonly<Record<string, OssManagedFileMeta>>;
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizePrefix(raw: string | undefined): string {
   if (raw === undefined) return '';
-  return raw.trim().replace(/^\/+|\/+$/gu, '');
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  if (hasControlChar(trimmed) || /[?#\\]/u.test(trimmed)) {
+    throw new Error(`非法的 OSS 目录前缀：${trimmed}`);
+  }
+  const segments = trimmed
+    .replace(/^\/+|\/+$/gu, '')
+    .split('/')
+    .filter((seg) => seg !== '');
+  if (segments.some((seg) => seg === '.' || seg === '..')) {
+    throw new Error(`非法的 OSS 目录前缀（禁止包含 . 或 ..）：${trimmed}`);
+  }
+  return segments.join('/');
 }
 
 function toOssObjectKey(prefix: string, relPath: string): string {
@@ -76,7 +99,13 @@ function targetKeyForOss(target: AlibabaOssTarget): string {
 
 export function resolveAlibabaOssUrl(target: AlibabaOssTarget): string {
   const prefix = normalizePrefix(target.prefix);
-  const suffix = prefix === '' ? '' : `/${prefix}`;
+  const suffix =
+    prefix === ''
+      ? ''
+      : `/${prefix
+          .split('/')
+          .map((seg) => encodeRfc3986(seg))
+          .join('/')}`;
   if (target.customDomain !== undefined && target.customDomain.trim() !== '') {
     const cleanDomain = target.customDomain
       .trim()

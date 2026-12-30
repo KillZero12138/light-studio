@@ -1101,16 +1101,18 @@ describe('Wave 2 CLI / MCP 图片导入审计修复回归（14 项全覆盖）',
   it('P2-02: parseInvocation 与 MCP targetRootOf 统一强制 240 组合路径预算与 Windows 保留名校验', async () => {
     expect(MAX_ROOT_PATH_LENGTH).toBe(MAX_COMBINED_PATH_BUDGET - MAX_INTERNAL_RELATIVE_PATH_LENGTH);
 
-    // 恰达边界（130）放行，超出 1 字符（131）拦截
-    const exactOk = `C:/${'a'.repeat(MAX_ROOT_PATH_LENGTH - 3)}`;
+    // 恰达边界（130）放行，超出 1 字符（131）拦截（按平台构造绝对根路径，兼容 POSIX/Windows）
+    const rootPrefix = process.platform === 'win32' ? 'C:/' : '/';
+    const baseCwd = process.platform === 'win32' ? 'C:/work' : '/work';
+    const exactOk = `${rootPrefix}${'a'.repeat(MAX_ROOT_PATH_LENGTH - rootPrefix.length)}`;
     expect(exactOk.length).toBe(MAX_ROOT_PATH_LENGTH);
-    const oneOver = `C:/${'a'.repeat(MAX_ROOT_PATH_LENGTH - 2)}`;
+    const oneOver = `${rootPrefix}${'a'.repeat(MAX_ROOT_PATH_LENGTH - rootPrefix.length + 1)}`;
     expect(oneOver.length).toBe(MAX_ROOT_PATH_LENGTH + 1);
 
-    const parsedOk = parseInvocation(['check', '--root', exactOk], 'C:/work');
+    const parsedOk = parseInvocation(['check', '--root', exactOk], baseCwd);
     expect('errorKind' in parsedOk).toBe(false);
 
-    const parsedOver = parseInvocation(['check', '--root', oneOver], 'C:/work');
+    const parsedOver = parseInvocation(['check', '--root', oneOver], baseCwd);
     expect('errorKind' in parsedOver && parsedOver.errorKind === 'usage').toBe(true);
 
     // MCP targetRootOf 直接调用 & 通过 createMcpServer tools/call 均拦截超长与保留名
@@ -1123,7 +1125,7 @@ describe('Wave 2 CLI / MCP 图片导入审计修复回归（14 项全覆盖）',
       targetRootOf({ root, quiet: true, serverMode: false, deps }, { root: oneOver }),
     ).toThrow(/站点根路径无效/u);
     expect(() =>
-      targetRootOf({ root, quiet: true, serverMode: false, deps }, { root: 'C:/work/CON' }),
+      targetRootOf({ root, quiet: true, serverMode: false, deps }, { root: `${baseCwd}/CON` }),
     ).toThrow(/站点根路径无效/u);
 
     const mcpOver = await callMcpToolJson(server, 1, 'psb_list_assets_and_works', {
@@ -1133,7 +1135,7 @@ describe('Wave 2 CLI / MCP 图片导入审计修复回归（14 项全覆盖）',
     expect(JSON.stringify(mcpOver.data)).toContain('too-long');
 
     const mcpReserved = await callMcpToolJson(server, 2, 'psb_list_assets_and_works', {
-      root: 'C:/work/AUX',
+      root: `${baseCwd}/AUX`,
     });
     expect(mcpReserved.isError).toBe(true);
     expect(JSON.stringify(mcpReserved.data)).toContain('reserved-name');

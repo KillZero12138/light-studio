@@ -2585,10 +2585,12 @@ export async function commitMemorySiteStateToDisk(
       readonly ok: true;
       readonly touchedPaths: readonly string[];
       readonly rollback: () => Promise<readonly string[]>;
+      readonly warnings?: readonly string[];
     }
   | { readonly ok: false; readonly failure: CliFailure }
 > {
   const touched = new Set<string>();
+  const warnings: string[] = [];
   const nowIso = deps.now().toISOString();
   const tracker = createDiskRollbackTracker();
   const worksRoot = worksDirPath(root);
@@ -2692,7 +2694,10 @@ export async function commitMemorySiteStateToDisk(
             asset,
             state.assets,
             allWorks,
-          ).catch(() => undefined);
+          ).catch((error: unknown) => {
+            const detail = error instanceof Error ? error.message : String(error);
+            warnings.push(`asset-variants:${asset.id}:${detail}`);
+          });
           const afterNames = await readdir(variantDir).catch(() => [] as string[]);
           const beforeSet = new Set(existingNames);
           for (const name of afterNames) {
@@ -3038,6 +3043,7 @@ export async function commitMemorySiteStateToDisk(
     ok: true,
     touchedPaths: [...touched].sort(),
     rollback: () => tracker.rollback(),
+    ...(warnings.length === 0 ? {} : { warnings }),
   };
 }
 
@@ -3069,6 +3075,45 @@ export interface ApplyProposalResult {
   readonly touchedPaths: readonly string[];
   readonly publishResults?: readonly Readonly<Record<string, unknown>>[];
   readonly rebasedFromRevision?: string;
+  readonly proposalStatusPersisted?: boolean;
+  readonly warnings?: readonly string[];
+}
+
+const POST_COMMIT_STATUS_RETRY_DELAYS_MS = [25, 75] as const;
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function proposalWriteFailureReason(failed: {
+  readonly diagnostics: readonly Diagnostic[];
+}): string {
+  const raw = failed.diagnostics[0]?.params?.['reason'];
+  return typeof raw === 'string' && raw !== '' ? raw : 'write-failed';
+}
+
+async function retryWriteProposal(
+  root: string,
+  proposal: ProposalRecord,
+): Promise<
+  | { readonly ok: true; readonly value: ProposalRecord }
+  | { readonly ok: false; readonly reason: string }
+> {
+  let lastReason = 'write-failed';
+  for (let attempt = 0; attempt <= POST_COMMIT_STATUS_RETRY_DELAYS_MS.length; attempt += 1) {
+    const saved = await writeProposal(root, proposal);
+    if (saved.ok) {
+      return { ok: true, value: saved.value };
+    }
+    lastReason = `write-failed:${proposalWriteFailureReason(saved)}`;
+    const delay = POST_COMMIT_STATUS_RETRY_DELAYS_MS[attempt];
+    if (delay !== undefined) {
+      await sleepMs(delay);
+    }
+  }
+  return { ok: false, reason: lastReason };
 }
 
 /**
@@ -3123,6 +3168,7 @@ export async function applyProposal(
     readonly rebasedFromRevision?: string;
     readonly touchedPaths: readonly string[];
     readonly pendingPublishes: readonly PendingPublishAction[];
+    readonly warnings: readonly string[];
   };
 
   const locked = await withWriteLock(
@@ -3273,6 +3319,7 @@ export async function applyProposal(
         return { ok: false, failure: committed.failure };
       }
 
+      const diskWarnings = written.warnings ?? [];
       if (validated.state.pendingPublishes.length > 0) {
         return {
           ok: true,
@@ -3286,6 +3333,7 @@ export async function applyProposal(
             ...(rebasedFromRevision === undefined ? {} : { rebasedFromRevision }),
             touchedPaths: written.touchedPaths,
             pendingPublishes: validated.state.pendingPublishes,
+            warnings: diskWarnings,
           },
         };
       }
@@ -3321,11 +3369,29 @@ export async function applyProposal(
         ...(committed.commitId === null ? {} : { commitId: committed.commitId }),
       };
 
-      const savedProposal = await writeProposal(root, updatedProposal);
+      const savedProposal = await retryWriteProposal(root, updatedProposal);
       if (!savedProposal.ok) {
+        const warning = `proposal-status-not-persisted:${proposalId}:${savedProposal.reason}`;
+        const allWarnings = [...diskWarnings, warning];
+        const fallbackProposal: ProposalRecord = {
+          ...proposal,
+          status: nextStatus,
+          updatedAt: updatedProposal.updatedAt,
+          items: updatedItems,
+          appliedItemIds: [...allAppliedIds],
+          ...(committed.commitId === null ? {} : { commitId: committed.commitId }),
+        };
         return {
-          ok: false,
-          failure: preconditionError('invalid-state', `.studio/ai-proposals/${proposalId}.json`),
+          ok: true,
+          value: {
+            proposal: fallbackProposal,
+            commitId: committed.commitId,
+            revision: resolvedRevision,
+            touchedPaths: written.touchedPaths,
+            proposalStatusPersisted: false,
+            warnings: allWarnings,
+            ...(rebasedFromRevision === undefined ? {} : { rebasedFromRevision }),
+          },
         };
       }
 
@@ -3336,6 +3402,7 @@ export async function applyProposal(
           commitId: committed.commitId,
           revision: resolvedRevision,
           touchedPaths: written.touchedPaths,
+          ...(diskWarnings.length === 0 ? {} : { warnings: diskWarnings }),
           ...(rebasedFromRevision === undefined ? {} : { rebasedFromRevision }),
         },
       };
@@ -3395,7 +3462,7 @@ export async function applyProposal(
       );
       const partialStatus: ProposalRecord['status'] =
         committedIds.size > 0 ? 'partially-applied' : deferred.proposal.status;
-      await withWriteLock(
+      const partialSaveLocked = await withWriteLock(
         root,
         {
           appVersion: deps.appVersion,
@@ -3404,7 +3471,6 @@ export async function applyProposal(
         { waitSeconds: 0, purpose: 'block-project' },
         async () => {
           const revRes = await computeContentRevision(root, deps.now);
-          const resolvedRev = revRes.ok ? revRes.value.revision : deferred.currentRevision;
           const partialItems: ProposalItem[] = deferred.proposal.items.map((item) => {
             if (committedIds.has(item.id)) {
               return { ...item, status: 'applied' };
@@ -3417,15 +3483,27 @@ export async function applyProposal(
           const partialProposal: ProposalRecord = {
             ...deferred.proposal,
             status: partialStatus,
-            baseRevision: resolvedRev,
+            ...(revRes.ok && committedIds.size > 0 ? { baseRevision: revRes.value.revision } : {}),
             updatedAt: deps.now().toISOString(),
             items: partialItems,
             appliedItemIds: [...committedIds],
             ...(deferred.commitId === null ? {} : { commitId: deferred.commitId }),
           };
-          await writeProposal(root, partialProposal);
+          return writeProposal(root, partialProposal);
         },
       );
+      if (!partialSaveLocked.ok) {
+        deps.stderr(
+          `psb proposal ${proposalId}: failed to acquire lock to record publish failure (${partialSaveLocked.failure.errorKind})\n`,
+        );
+      } else if (!partialSaveLocked.value.ok) {
+        deps.stderr(
+          `psb proposal ${proposalId}: failed to persist publish failure status (${proposalWriteFailureReason(partialSaveLocked.value)})\n`,
+        );
+      }
+      for (const warning of deferred.warnings) {
+        deps.stderr(`psb proposal ${proposalId}: ${warning}\n`);
+      }
       return { ok: false, failure: outcome.failure };
     }
     publishResults.push({
@@ -3434,76 +3512,112 @@ export async function applyProposal(
     });
   }
 
-  const saveLocked = await withWriteLock(
-    root,
-    {
-      appVersion: deps.appVersion,
-      ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
-    },
-    { waitSeconds: 0, purpose: 'block-project' },
-    async (): Promise<
-      | { readonly ok: true; readonly proposal: ProposalRecord; readonly revision: string }
-      | { readonly ok: false; readonly failure: CliFailure }
-    > => {
-      const nextRev = await computeContentRevision(root, deps.now);
-      const resolvedRevision = nextRev.ok ? nextRev.value.revision : deferred.currentRevision;
-      const updatedItems: ProposalItem[] = deferred.proposal.items.map((item) => {
-        if (deferred.allAppliedIds.has(item.id)) {
-          return { ...item, status: 'applied' };
-        }
-        if (item.status === 'discarded') {
-          return item;
-        }
-        return {
-          ...item,
-          status: deferred.nextStatus === 'partially-applied' ? 'pending' : 'skipped',
+  const updatedItems: ProposalItem[] = deferred.proposal.items.map((item) => {
+    if (deferred.allAppliedIds.has(item.id)) {
+      return { ...item, status: 'applied' };
+    }
+    if (item.status === 'discarded') {
+      return item;
+    }
+    return {
+      ...item,
+      status: deferred.nextStatus === 'partially-applied' ? 'pending' : 'skipped',
+    };
+  });
+  const fallbackUpdatedAt = deps.now().toISOString();
+  const fallbackProposal: ProposalRecord = {
+    ...deferred.proposal,
+    status: deferred.nextStatus,
+    updatedAt: fallbackUpdatedAt,
+    items: updatedItems,
+    appliedItemIds: [...deferred.allAppliedIds],
+    ...(deferred.commitId === null ? {} : { commitId: deferred.commitId }),
+  };
+
+  let lastReason = 'lock-unavailable';
+  let lastRevision = deferred.currentRevision;
+  for (let attempt = 0; attempt <= POST_COMMIT_STATUS_RETRY_DELAYS_MS.length; attempt += 1) {
+    const saveLocked = await withWriteLock(
+      root,
+      {
+        appVersion: deps.appVersion,
+        ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
+      },
+      { waitSeconds: 0, purpose: 'block-project' },
+      async (): Promise<
+        | { readonly ok: true; readonly proposal: ProposalRecord; readonly revision: string }
+        | { readonly ok: false; readonly reason: string; readonly revision: string }
+      > => {
+        const nextRev = await computeContentRevision(root, deps.now);
+        const resolvedRevision = nextRev.ok ? nextRev.value.revision : deferred.currentRevision;
+        const shouldAdvanceBaseRevision =
+          deferred.rebasedFromRevision !== undefined ||
+          (deferred.nextStatus === 'partially-applied' &&
+            !hasOverlappingStaleFullSnapshot(
+              deferred.selectedItems,
+              deferred.proposal.items,
+              deferred.allAppliedIds,
+            ));
+
+        const updatedProposal: ProposalRecord = {
+          ...deferred.proposal,
+          status: deferred.nextStatus,
+          ...(shouldAdvanceBaseRevision ? { baseRevision: resolvedRevision } : {}),
+          updatedAt: deps.now().toISOString(),
+          items: updatedItems,
+          appliedItemIds: [...deferred.allAppliedIds],
+          ...(deferred.commitId === null ? {} : { commitId: deferred.commitId }),
         };
-      });
 
-      const shouldAdvanceBaseRevision =
-        deferred.rebasedFromRevision !== undefined ||
-        (deferred.nextStatus === 'partially-applied' &&
-          !hasOverlappingStaleFullSnapshot(
-            deferred.selectedItems,
-            deferred.proposal.items,
-            deferred.allAppliedIds,
-          ));
-
-      const updatedProposal: ProposalRecord = {
-        ...deferred.proposal,
-        status: deferred.nextStatus,
-        ...(shouldAdvanceBaseRevision ? { baseRevision: resolvedRevision } : {}),
-        updatedAt: deps.now().toISOString(),
-        items: updatedItems,
-        appliedItemIds: [...deferred.allAppliedIds],
-        ...(deferred.commitId === null ? {} : { commitId: deferred.commitId }),
+        const savedProposal = await writeProposal(root, updatedProposal);
+        if (!savedProposal.ok) {
+          return {
+            ok: false,
+            reason: `write-failed:${proposalWriteFailureReason(savedProposal)}`,
+            revision: resolvedRevision,
+          };
+        }
+        return { ok: true, proposal: savedProposal.value, revision: resolvedRevision };
+      },
+    );
+    if (saveLocked.ok && saveLocked.value.ok) {
+      return {
+        ok: true,
+        value: {
+          proposal: saveLocked.value.proposal,
+          commitId: deferred.commitId,
+          revision: saveLocked.value.revision,
+          touchedPaths: deferred.touchedPaths,
+          publishResults,
+          ...(deferred.warnings.length === 0 ? {} : { warnings: deferred.warnings }),
+          ...(deferred.rebasedFromRevision === undefined
+            ? {}
+            : { rebasedFromRevision: deferred.rebasedFromRevision }),
+        },
       };
-
-      const savedProposal = await writeProposal(root, updatedProposal);
-      if (!savedProposal.ok) {
-        return {
-          ok: false,
-          failure: preconditionError('invalid-state', `.studio/ai-proposals/${proposalId}.json`),
-        };
-      }
-      return { ok: true, proposal: savedProposal.value, revision: resolvedRevision };
-    },
-  );
-  if (!saveLocked.ok) {
-    return { ok: false, failure: saveLocked.failure };
-  }
-  if (!saveLocked.value.ok) {
-    return saveLocked.value;
+    }
+    if (!saveLocked.ok) {
+      lastReason = `lock-${saveLocked.failure.errorKind}`;
+    } else if (!saveLocked.value.ok) {
+      lastReason = saveLocked.value.reason;
+      lastRevision = saveLocked.value.revision;
+    }
+    const delay = POST_COMMIT_STATUS_RETRY_DELAYS_MS[attempt];
+    if (delay !== undefined) {
+      await sleepMs(delay);
+    }
   }
 
   return {
     ok: true,
     value: {
-      proposal: saveLocked.value.proposal,
+      proposal: fallbackProposal,
       commitId: deferred.commitId,
-      revision: saveLocked.value.revision,
+      revision: lastRevision,
       touchedPaths: deferred.touchedPaths,
       publishResults,
+      proposalStatusPersisted: false,
+      warnings: [...deferred.warnings, `proposal-status-not-persisted:${proposalId}:${lastReason}`],
       ...(deferred.rebasedFromRevision === undefined
         ? {}
         : { rebasedFromRevision: deferred.rebasedFromRevision }),

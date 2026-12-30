@@ -5,7 +5,11 @@ import {
 import type { CommandContext } from '../../types.js';
 import { cloudflareAssetHash } from '../blake3.js';
 import { fetchWithTimeoutAndRetry, type DeployFetchRetryOptions } from '../http.js';
-import { collectDeployReadyBundle } from '../manifest.js';
+import {
+  collectDeployReadyBundle,
+  isValidBranchRef,
+  isValidDeployPathSegment,
+} from '../manifest.js';
 import {
   sanitizeSecretText,
   type CloudflarePagesCredentials,
@@ -150,6 +154,27 @@ function validateCloudflareBundleNotices(
   return notices;
 }
 
+function encodeCfTargetSegments(target: CloudflarePagesTarget): {
+  readonly accountId: string;
+  readonly projectName: string;
+} {
+  const rawAccount = target.accountId.trim();
+  const rawProject = target.projectName.trim();
+  if (!isValidDeployPathSegment(rawAccount)) {
+    throw new Error(`非法的 Cloudflare accountId：${rawAccount}`);
+  }
+  if (!isValidDeployPathSegment(rawProject)) {
+    throw new Error(`非法的 Cloudflare projectName：${rawProject}`);
+  }
+  if (target.branch.trim() !== '' && !isValidBranchRef(target.branch)) {
+    throw new Error(`非法的 Cloudflare 分支名称：${target.branch}`);
+  }
+  return {
+    accountId: encodeURIComponent(rawAccount),
+    projectName: encodeURIComponent(rawProject),
+  };
+}
+
 async function verifyProjectAndUrl(
   target: CloudflarePagesTarget,
   creds: CloudflarePagesCredentials,
@@ -157,8 +182,7 @@ async function verifyProjectAndUrl(
 ): Promise<{ readonly resolvedUrl: string; readonly productionBranch?: string }> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? DEFAULT_CF_API).replace(/\/+$/u, '');
-  const accountId = encodeURIComponent(target.accountId.trim());
-  const projectName = encodeURIComponent(target.projectName.trim());
+  const { accountId, projectName } = encodeCfTargetSegments(target);
   const projectInfo = await cfJson<{
     readonly subdomain?: string;
     readonly production_branch?: string;
@@ -245,8 +269,7 @@ async function getUploadJwtAndMissing(
 }> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? DEFAULT_CF_API).replace(/\/+$/u, '');
-  const accountId = encodeURIComponent(target.accountId.trim());
-  const projectName = encodeURIComponent(target.projectName.trim());
+  const { accountId, projectName } = encodeCfTargetSegments(target);
   const secrets = [creds.apiToken];
 
   const { resolvedUrl, productionBranch } = await verifyProjectAndUrl(target, creds, options);
@@ -435,8 +458,7 @@ export async function syncCloudflarePages(
 }> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? DEFAULT_CF_API).replace(/\/+$/u, '');
-  const accountId = encodeURIComponent(target.accountId.trim());
-  const projectName = encodeURIComponent(target.projectName.trim());
+  const { accountId, projectName } = encodeCfTargetSegments(target);
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
   const maxPollAttempts = options.maxPollAttempts ?? 30;
   const secrets = [creds.apiToken];
@@ -608,8 +630,7 @@ export async function rollbackCloudflarePages(
   }
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? DEFAULT_CF_API).replace(/\/+$/u, '');
-  const accountId = encodeURIComponent(target.accountId.trim());
-  const projectName = encodeURIComponent(target.projectName.trim());
+  const { accountId, projectName } = encodeCfTargetSegments(target);
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
   const maxPollAttempts = options.maxPollAttempts ?? 30;
   const secrets = [creds.apiToken];

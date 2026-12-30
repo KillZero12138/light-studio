@@ -345,6 +345,17 @@ describe('§3.1 / §2.1 约定 3：--help / --version 短路', () => {
     expect(version.version, '§2.1 约定 3：--version 退出码 0').toBe(true);
     expect(version.help).toBe(false);
   });
+
+  it('DCI-08: --help / --version 位于取值型选项的值位置时不触发帮助/版本短路', () => {
+    expectUsage(['init', '--name', '--help']);
+    expectUsage(['init', '--author', '--version']);
+    expectUsage(['init', '--root', '--help']);
+    expectUsage(['session', 'force-unlock', '--reason', '--version']);
+
+    const helpAfterValue = expectOutcome(['init', '--name', 'My Site', '--help']);
+    expect(helpAfterValue.help).toBe(true);
+    expect(helpAfterValue.version).toBe(false);
+  });
 });
 
 describe('§3.1 --session 的默认值来自 PSB_SESSION_ID', () => {

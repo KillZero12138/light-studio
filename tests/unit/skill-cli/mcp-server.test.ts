@@ -26,6 +26,7 @@ import {
   JsonRpcFrameParser,
   encodeJsonRpcFrame,
 } from '../../../packages/skill-cli/src/mcp/protocol.js';
+import { MAX_PENDING_FRAMES } from '../../../packages/skill-cli/src/mcp/server.js';
 import { upgradeDirToV2 } from '../../support/block-build-fixture.js';
 import { deriveOriginals } from '../../visual/prepare-site.entry.js';
 import { REPO_ROOT, copyMinimalFixture, makeDeps, removeDir } from './helpers.js';
@@ -855,5 +856,59 @@ describe('psb mcp 真实流与子进程 stdio 端到端', () => {
 
     const bodyParser = new JsonRpcFrameParser({ maxContentLengthBytes: 32, maxBufferBytes: 128 });
     expect(() => bodyParser.push('Content-Length: 64\r\n\r\n')).toThrow(/payload exceeded/u);
+  });
+
+  it('AMP-08: runMcpStdio 限制待处理队列上限并执行 stdin 暂停/恢复与过载错误响应', async () => {
+    const root = await createV2Site('mcp-backpressure');
+    const stdin = new PassThrough();
+    let pauseCount = 0;
+    let resumeCount = 0;
+    const origPause = stdin.pause.bind(stdin);
+    const origResume = stdin.resume.bind(stdin);
+    stdin.pause = () => {
+      pauseCount += 1;
+      return origPause();
+    };
+    stdin.resume = () => {
+      resumeCount += 1;
+      return origResume();
+    };
+
+    const outChunks: string[] = [];
+    const { deps } = makeDeps(root, {
+      productionStyleFamilyRoots: STYLE_FAMILY_ROOTS,
+      runtimeVendorRoots: RUNTIME_VENDOR_ROOTS,
+      stdin,
+      stdout: (text) => outChunks.push(text),
+    });
+
+    const task = runMcpStdio({ root, quiet: true, deps });
+    const total = MAX_PENDING_FRAMES + 10;
+    const burst =
+      Array.from({ length: total }, (_, idx) =>
+        JSON.stringify({ jsonrpc: '2.0', id: idx + 1, method: 'ping' }),
+      ).join('\n') + '\n';
+    stdin.write(burst);
+    stdin.end();
+
+    expect(await task).toBe(0);
+    const responses = outChunks
+      .join('')
+      .trim()
+      .split('\n')
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            id: number;
+            result?: unknown;
+            error?: { code: number; message: string };
+          },
+      );
+    expect(responses).toHaveLength(total);
+    const overloaded = responses.filter((r) => r.error?.code === -32000);
+    expect(overloaded).toHaveLength(10);
+    expect(overloaded[0]?.error?.message).toContain('Server overloaded');
+    expect(pauseCount).toBeGreaterThanOrEqual(1);
+    expect(resumeCount).toBeGreaterThanOrEqual(2);
   });
 });

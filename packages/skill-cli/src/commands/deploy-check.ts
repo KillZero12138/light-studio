@@ -8,6 +8,7 @@
  *   图片类型与缓存策略），并在当前目录存在正式产物时顺手核对本地盘面。
  */
 
+import type { LookupAddress, LookupOptions } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -527,7 +528,12 @@ function findSampleImageTarget(html: string, baseUrl: string): string | null {
   return null;
 }
 
-async function fetchPinnedHttpResponse(
+/**
+ * 以固定解析 IP 发起单次 HTTP(S) 探测请求，避免 DNS 重绑定。
+ *
+ * 导出仅供本地回环测试验证 Node `autoSelectFamily: true` 下的自定义 `lookup` 数组契约。
+ */
+export async function fetchPinnedHttpResponse(
   url: URL,
   pinnedIp: string,
   timeoutMs: number,
@@ -554,7 +560,19 @@ async function fetchPinnedHttpResponse(
           host: url.host,
           'cache-control': 'no-cache',
         },
-        lookup: (_host, _opts, cb) => {
+        lookup: (
+          _host: string,
+          opts: LookupOptions,
+          cb: (
+            err: NodeJS.ErrnoException | null,
+            address: string | LookupAddress[],
+            family?: number,
+          ) => void,
+        ) => {
+          if (opts.all === true) {
+            cb(null, [{ address: pinnedIp, family }]);
+            return;
+          }
           cb(null, pinnedIp, family);
         },
         ...(isHttps

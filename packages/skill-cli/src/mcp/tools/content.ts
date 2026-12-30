@@ -2777,6 +2777,7 @@ async function handleComposePageBlocks(
       operation: 'update-page-blocks',
       entityCount: 1,
       subOp: 'patch_params',
+      hasProjectBlock: targetBlock.source === 'project',
       items: [item],
       ...(expectedRevision === undefined ? {} : { expectedRevision }),
       dryRun,

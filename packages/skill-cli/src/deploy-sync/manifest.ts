@@ -283,6 +283,10 @@ export async function collectDeployReadyBundle(
     fileMap.set('robots.txt', new TextEncoder().encode('User-agent: *\nAllow: /\n'));
   }
 
+  const hasNoJekyll = fileMap.has('.nojekyll');
+  const hasHeaders = fileMap.has('_headers');
+  const hasRootGateway = fileMap.has('index.html');
+
   const sortedPaths = [...fileMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const files: DeployBundleFile[] = [];
   let totalBytes = 0;
@@ -325,9 +329,9 @@ export async function collectDeployReadyBundle(
       totalBytes,
       maxFileBytes,
       maxFilePath,
-      hasNoJekyll: fileMap.has('.nojekyll'),
-      hasHeaders: fileMap.has('_headers'),
-      hasRootGateway: fileMap.has('index.html'),
+      hasNoJekyll,
+      hasHeaders,
+      hasRootGateway,
     },
     files,
     headersText,
@@ -416,13 +420,29 @@ export function computeManagedDiff(
   const deleted: string[] = [];
   for (const prevPath of previousManagedPaths) {
     const p = normalizePosixRel(prevPath);
-    if (!localPaths.has(p) && !PROTECTED_REMOTE_FILES.has(p)) {
+    if (!localPaths.has(p) && !PROTECTED_REMOTE_FILES.has(p) && remoteHashByPath.has(p)) {
       deleted.push(p);
     }
   }
   deleted.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   return { added, updated, deleted, unchangedCount };
+}
+
+const UNSAFE_TARGET_CHAR_RE = /[#?%\\]/u;
+
+export function isValidDeployPathSegment(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === '' || trimmed === '.' || trimmed === '..') return false;
+  if (hasControlChar(trimmed) || UNSAFE_TARGET_CHAR_RE.test(trimmed)) return false;
+  return !trimmed.includes('/');
+}
+
+export function isValidBranchRef(branch: string): boolean {
+  const trimmed = branch.trim();
+  if (trimmed === '' || trimmed === '.' || trimmed === '..') return false;
+  if (hasControlChar(trimmed) || UNSAFE_TARGET_CHAR_RE.test(trimmed)) return false;
+  return trimmed.split('/').every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
 }
 
 function checkCleanText(
@@ -443,6 +463,15 @@ function checkCleanText(
   }
   if (trimmed.length > maxLen) {
     return { ok: false, error: `${field} 长度不能超过 ${String(maxLen)} 个字符` };
+  }
+  if (hasControlChar(trimmed)) {
+    return { ok: false, error: `${field} 不能包含控制字符` };
+  }
+  if (trimmed === '.' || trimmed === '..') {
+    return { ok: false, error: `${field} 不能为 . 或 ..` };
+  }
+  if (UNSAFE_TARGET_CHAR_RE.test(trimmed)) {
+    return { ok: false, error: `${field} 不能包含 #、?、% 或 \\` };
   }
   if (containsPotentialSecret(trimmed)) {
     return { ok: false, error: `安全限制：${field} 疑似包含密钥或令牌，禁止写入站点配置` };
@@ -493,10 +522,19 @@ export function validateDeploySyncTarget(
   if (rec['platform'] === 'cloudflare-pages') {
     const accountId = checkCleanText('accountId', rec['accountId'], true, 80);
     if (!accountId.ok) return accountId;
+    if (!isValidDeployPathSegment(accountId.value!)) {
+      return { ok: false, error: 'accountId 不能包含斜杠或非法路径字符' };
+    }
     const projectName = checkCleanText('projectName', rec['projectName'], true, 120);
     if (!projectName.ok) return projectName;
+    if (!isValidDeployPathSegment(projectName.value!)) {
+      return { ok: false, error: 'projectName 不能包含斜杠或非法路径字符' };
+    }
     const branch = checkCleanText('branch', rec['branch'] ?? 'main', true, 120);
     if (!branch.ok) return branch;
+    if (!isValidBranchRef(branch.value!)) {
+      return { ok: false, error: 'branch 不能包含空路径段、. 或 ..' };
+    }
     const env = rec['environment'] ?? 'production';
     if (env !== 'production' && env !== 'preview') {
       return { ok: false, error: 'environment 必须是 production 或 preview' };
@@ -517,10 +555,19 @@ export function validateDeploySyncTarget(
   if (rec['platform'] === 'github-pages') {
     const owner = checkCleanText('owner', rec['owner'], true, 80);
     if (!owner.ok) return owner;
+    if (!isValidDeployPathSegment(owner.value!)) {
+      return { ok: false, error: 'owner 不能包含斜杠或非法路径字符' };
+    }
     const repo = checkCleanText('repo', rec['repo'], true, 120);
     if (!repo.ok) return repo;
+    if (!isValidDeployPathSegment(repo.value!)) {
+      return { ok: false, error: 'repo 不能包含斜杠或非法路径字符' };
+    }
     const branch = checkCleanText('branch', rec['branch'] ?? 'gh-pages', true, 120);
     if (!branch.ok) return branch;
+    if (!isValidBranchRef(branch.value!)) {
+      return { ok: false, error: 'branch 不能包含空路径段、. 或 ..' };
+    }
     const rawDir = rec['publishDir'] ?? '/';
     if (rawDir !== '/' && rawDir !== '/docs') {
       return { ok: false, error: 'publishDir 必须是 / 或 /docs' };
@@ -557,9 +604,13 @@ export function validateDeploySyncTarget(
   }
   const domain = validateOptionalCustomDomain(rec['customDomain']);
   if (!domain.ok) return domain;
-  const normalizedPrefix = prefix.value?.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
-  if (normalizedPrefix !== undefined && normalizedPrefix.split('/').includes('..')) {
-    return { ok: false, error: 'prefix 不能包含 ..' };
+  const normalizedPrefix = prefix.value?.replace(/^\/+|\/+$/gu, '');
+  if (
+    normalizedPrefix !== undefined &&
+    normalizedPrefix !== '' &&
+    normalizedPrefix.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
+  ) {
+    return { ok: false, error: 'prefix 不能包含空路径段、. 或 ..' };
   }
   const target: AlibabaOssTarget = {
     platform: 'alibaba-oss',

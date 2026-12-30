@@ -349,6 +349,30 @@ export function createMcpServer(options: McpServerOptions): McpServerInstance {
   };
 }
 
+export const MAX_PENDING_FRAMES = 64;
+const SERVER_OVERLOADED_ERROR_CODE = -32000;
+
+function extractOverloadResponseId(raw: string): {
+  readonly isNotification: boolean;
+  readonly id: string | number | null;
+} {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isRecord(parsed)) {
+      if (!('id' in parsed)) {
+        return { isNotification: true, id: null };
+      }
+      const id = parsed['id'];
+      if (typeof id === 'string' || typeof id === 'number' || id === null) {
+        return { isNotification: false, id };
+      }
+    }
+  } catch {
+    return { isNotification: false, id: null };
+  }
+  return { isNotification: false, id: null };
+}
+
 export async function runMcpStdio(options: McpServerOptions): Promise<number> {
   const server = createMcpServer(options);
   const parser = new JsonRpcFrameParser();
@@ -363,8 +387,46 @@ export async function runMcpStdio(options: McpServerOptions): Promise<number> {
   };
 
   let chain: Promise<void> = Promise.resolve();
+  let pendingFrames = 0;
+  let inputPaused = false;
+  const resumeThreshold = Math.max(1, Math.floor(MAX_PENDING_FRAMES / 2));
+
+  const pauseInput = (): void => {
+    if (!inputPaused && typeof (input as { pause?: () => void }).pause === 'function') {
+      inputPaused = true;
+      (input as { pause: () => void }).pause();
+    }
+  };
+
+  const resumeInput = (): void => {
+    if (inputPaused && typeof (input as { resume?: () => void }).resume === 'function') {
+      inputPaused = false;
+      (input as { resume: () => void }).resume();
+    }
+  };
 
   const enqueueFrame = (raw: string, mode: FramingMode): void => {
+    if (pendingFrames >= MAX_PENDING_FRAMES) {
+      pauseInput();
+      const target = extractOverloadResponseId(raw);
+      if (!target.isNotification) {
+        writeFrame(
+          formatJsonRpcError(
+            target.id,
+            SERVER_OVERLOADED_ERROR_CODE,
+            `Server overloaded: pending MCP frame queue exceeded limit (${String(MAX_PENDING_FRAMES)})`,
+          ),
+          mode,
+        );
+      }
+      return;
+    }
+
+    pendingFrames += 1;
+    if (pendingFrames >= MAX_PENDING_FRAMES) {
+      pauseInput();
+    }
+
     chain = chain
       .then(async () => {
         const response = await server.processRawFrame(raw);
@@ -377,6 +439,12 @@ export async function runMcpStdio(options: McpServerOptions): Promise<number> {
           options.deps.stderr(
             `psb mcp: fatal frame processing error: ${error instanceof Error ? error.message : String(error)}\n`,
           );
+        }
+      })
+      .finally(() => {
+        pendingFrames -= 1;
+        if (inputPaused && pendingFrames < resumeThreshold) {
+          resumeInput();
         }
       });
   };

@@ -15,6 +15,11 @@ import {
   runBuild,
   serializeManagedManifest,
 } from '../../../packages/skill-cli/src/index.js';
+import { resolveAlibabaOssUrl } from '../../../packages/skill-cli/src/deploy-sync/providers/alibaba-oss.js';
+import {
+  rollbackGitHubPages,
+  syncGitHubPages,
+} from '../../../packages/skill-cli/src/deploy-sync/providers/github-pages.js';
 import { upgradeDirToV2 } from '../../support/block-build-fixture.js';
 import { deriveOriginals } from '../../visual/prepare-site.entry.js';
 import { REPO_ROOT, copyMinimalFixture, makeDeps, removeDir } from './helpers.js';
@@ -983,5 +988,212 @@ describe('deploy-sync 三平台全链路离线仿真（计划 / 同步 / 防误�
     expect(syncRes.ok).toBe(false);
     expect(syncRes.error).toContain('部分失败');
     expect(syncRes.error).toContain('stale-old.html');
+  });
+
+  it('PDR-06: collectDeployReadyBundle 在清空 fileMap 前计算 hasNoJekyll / hasHeaders / hasRootGateway', async () => {
+    const { root, ctx } = await createBuiltSite('bundle-flags');
+    const collected = await collectDeployReadyBundle(root, ctx);
+    expect(collected.ok).toBe(true);
+    if (!collected.ok) return;
+    expect(collected.summary.hasNoJekyll).toBe(true);
+    expect(collected.summary.hasHeaders).toBe(true);
+    expect(collected.summary.hasRootGateway).toBe(true);
+  });
+
+  it('PDR-03: GitHub Pages 同步与回退跳过远端已被手动删除的受管文件（不发出 sha: null）', async () => {
+    const { root, ctx } = await createBuiltSite('gh-manual-delete');
+    const collected = await collectDeployReadyBundle(root, ctx);
+    expect(collected.ok).toBe(true);
+    if (!collected.ok) return;
+
+    const manuallyDeleted = 'assets/manually-deleted.avif';
+    const stillRemote = 'assets/still-remote.avif';
+    const headManifest = serializeManagedManifest(
+      'github-pages',
+      [...collected.files.map((f) => f.path), manuallyDeleted, stillRemote],
+      new Date('2026-12-16T10:00:00.000Z'),
+    );
+    const targetManifest = serializeManagedManifest(
+      'github-pages',
+      collected.files.map((f) => f.path),
+      new Date('2026-12-16T09:00:00.000Z'),
+    );
+
+    const syncTrees: { tree: { path: string; sha: string | null }[] }[] = [];
+    const rollbackTrees: { tree: { path: string; sha: string | null }[] }[] = [];
+    let mode: 'sync' | 'rollback' = 'sync';
+
+    const mockFetch: typeof fetch = (input, init) => {
+      const u = urlOf(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (u.endsWith('/repos/alice/photos')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ permissions: { push: true } }), { status: 200 }),
+        );
+      }
+      if (u.endsWith('/repos/alice/photos/pages')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ html_url: 'https://alice.github.io/photos' }), {
+            status: 200,
+          }),
+        );
+      }
+      if (u.includes('/git/ref/heads/gh-pages')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ object: { sha: 'commit-head' } }), { status: 200 }),
+        );
+      }
+      if (u.endsWith('/git/commits/commit-head')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ tree: { sha: 'tree-head' } }), { status: 200 }),
+        );
+      }
+      if (u.endsWith('/git/commits/commit-old')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ tree: { sha: 'tree-old' } }), { status: 200 }),
+        );
+      }
+      if (u.includes('/git/trees/tree-head')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              truncated: false,
+              tree: [
+                { path: MANAGED_MANIFEST_FILE, mode: '100644', type: 'blob', sha: 'blob-head-m' },
+                { path: stillRemote, mode: '100644', type: 'blob', sha: 'blob-still-remote' },
+              ],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (u.includes('/git/trees/tree-old')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              truncated: false,
+              tree: [
+                { path: MANAGED_MANIFEST_FILE, mode: '100644', type: 'blob', sha: 'blob-old-m' },
+                ...collected.files.map((f, idx) => ({
+                  path: f.path,
+                  mode: '100644',
+                  type: 'blob',
+                  sha: `blob-old-${String(idx)}`,
+                })),
+              ],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (u.endsWith('/git/blobs/blob-head-m')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ content: Buffer.from(headManifest, 'utf8').toString('base64') }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (u.endsWith('/git/blobs/blob-old-m')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ content: Buffer.from(targetManifest, 'utf8').toString('base64') }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (u.endsWith('/git/blobs') && method === 'POST') {
+        return Promise.resolve(new Response(JSON.stringify({ sha: 'blob-new' }), { status: 201 }));
+      }
+      if (u.endsWith('/git/trees') && method === 'POST') {
+        const parsed = JSON.parse(bodyTextOf(init?.body)) as {
+          tree: { path: string; sha: string | null }[];
+        };
+        if (mode === 'sync') syncTrees.push(parsed);
+        else rollbackTrees.push(parsed);
+        return Promise.resolve(new Response(JSON.stringify({ sha: 'tree-next' }), { status: 201 }));
+      }
+      if (u.endsWith('/git/commits') && method === 'POST') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ sha: 'commit-next' }), { status: 201 }),
+        );
+      }
+      if (u.includes('/git/refs/heads/gh-pages') && method === 'PATCH') {
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      }
+      return Promise.resolve(new Response('not mocked: ' + u, { status: 404 }));
+    };
+
+    const target = {
+      platform: 'github-pages' as const,
+      owner: 'alice',
+      repo: 'photos',
+      branch: 'gh-pages',
+      publishDir: '/' as const,
+    };
+    const creds = { token: 'ghp_test_token' };
+
+    const synced = await syncGitHubPages(root, ctx, target, creds, { fetchImpl: mockFetch });
+    expect(synced.deletedCount).toBe(1);
+    const syncDeletes = syncTrees[0]!.tree.filter((e) => e.sha === null).map((e) => e.path);
+    expect(syncDeletes).toEqual([stillRemote]);
+
+    mode = 'rollback';
+    const rolled = await rollbackGitHubPages(target, creds, 'commit-old', { fetchImpl: mockFetch });
+    expect(rolled.deletedCount).toBe(1);
+    const rollbackDeletes = rollbackTrees[0]!.tree.filter((e) => e.sha === null).map((e) => e.path);
+    expect(rollbackDeletes).toEqual([stillRemote]);
+  });
+
+  it('PDR-05 & PDR-07: OSS URL 对前缀逐段做 RFC-3986 编码并拒绝非法前缀；GitHub provider 直接拒绝畸形分支段', async () => {
+    expect(
+      resolveAlibabaOssUrl({
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'my-bucket',
+        prefix: 'my site/album (1)/展品!*',
+      }),
+    ).toBe(
+      'https://my-bucket.oss-cn-hongkong.aliyuncs.com/my%20site/album%20%281%29/%E5%B1%95%E5%93%81%21%2A',
+    );
+    expect(() =>
+      resolveAlibabaOssUrl({
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'my-bucket',
+        prefix: 'album?foo=bar',
+      }),
+    ).toThrow();
+    expect(() =>
+      resolveAlibabaOssUrl({
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'my-bucket',
+        prefix: 'album#top',
+      }),
+    ).toThrow();
+    expect(() =>
+      resolveAlibabaOssUrl({
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'my-bucket',
+        prefix: 'a/../b',
+      }),
+    ).toThrow();
+
+    await expect(
+      rollbackGitHubPages(
+        {
+          platform: 'github-pages',
+          owner: 'alice',
+          repo: 'photos',
+          branch: 'release/../main',
+          publishDir: '/',
+        },
+        { token: 'ghp_test_token' },
+        'commit-old',
+        { fetchImpl: () => Promise.reject(new Error('should not fetch')) },
+      ),
+    ).rejects.toThrow(/分支/);
   });
 });

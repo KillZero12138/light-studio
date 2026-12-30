@@ -4,6 +4,7 @@
 
 import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import { getDefaultAutoSelectFamily, setDefaultAutoSelectFamily } from 'node:net';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -18,6 +19,7 @@ import {
   runExport,
   type DeployCheckValue,
 } from '../../../packages/skill-cli/src/index.js';
+import { fetchPinnedHttpResponse } from '../../../packages/skill-cli/src/commands/deploy-check.js';
 import { upgradeDirToV2 } from '../../support/block-build-fixture.js';
 import { deriveOriginals } from '../../visual/prepare-site.entry.js';
 import { REPO_ROOT, copyMinimalFixture, makeDeps, removeDir } from './helpers.js';
@@ -715,5 +717,31 @@ describe('psb deploy-check SSRF 防护与重定向逐跳复验', () => {
     const liveVal = liveOutcome.value as DeployCheckValue;
     const staleItem = liveVal.items.find((i) => i.code === 'deploy.dist_stale');
     expect(staleItem?.severity).toBe('warning');
+  });
+
+  it('PDR-01: fetchPinnedHttpResponse 在 Node autoSelectFamily 开启时正确响应 lookup({ all: true }) 数组契约', async () => {
+    let observedHost: string | undefined;
+    const { server } = await startTestServer((req, res) => {
+      observedHost = req.headers.host;
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('pinned-ok');
+    });
+    const addr = server.address();
+    if (addr === null || typeof addr === 'string') {
+      throw new Error('Expected TCP address');
+    }
+
+    const prevAutoSelect = getDefaultAutoSelectFamily();
+    setDefaultAutoSelectFamily(true);
+    try {
+      const targetUrl = new URL(`http://pinned.example.invalid:${String(addr.port)}/health`);
+      const res = await fetchPinnedHttpResponse(targetUrl, '127.0.0.1', 5000, true);
+      expect(res.status).toBe(200);
+      expect(res.bodyText).toBe('pinned-ok');
+      expect(res.headers.get('content-type')).toContain('text/plain');
+      expect(observedHost).toBe(`pinned.example.invalid:${String(addr.port)}`);
+    } finally {
+      setDefaultAutoSelectFamily(prevAutoSelect);
+    }
   });
 });

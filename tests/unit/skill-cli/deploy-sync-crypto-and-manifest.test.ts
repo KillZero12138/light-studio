@@ -23,6 +23,7 @@ import {
   saveDeploySnapshot,
   saveDeployTarget,
   signOssV4Request,
+  validateDeploySyncTarget,
   type DeployBundleFile,
 } from '../../../packages/skill-cli/src/index.js';
 import { copyMinimalFixture, removeDir } from './helpers.js';
@@ -394,5 +395,157 @@ describe('deploy-sync 受管差量防误删、快照留存与目标配置脱敏'
       'utf8',
     );
     expect(preservedBlob).toBe('site-a');
+  });
+
+  it('PDR-03: computeManagedDiff 仅把仍存在于远端的受管失效文件放入删除列表', () => {
+    const fileHtml: DeployBundleFile = {
+      path: 'index.html',
+      bytes: new TextEncoder().encode('<html>ok</html>'),
+      sha256: '1'.repeat(64),
+      contentType: 'text/html; charset=utf-8',
+      cacheControl: 'no-cache',
+    };
+    const previousManaged = new Set(['index.html', 'still-remote.avif', 'already-deleted.avif']);
+    const remoteHashes = new Map([
+      ['index.html', 'same-sha'],
+      ['still-remote.avif', 'remote-sha'],
+    ]);
+    const diff = computeManagedDiff([fileHtml], previousManaged, remoteHashes, (f) =>
+      computeGitBlobSha1(f.bytes),
+    );
+    expect(diff.deleted).toEqual(['still-remote.avif']);
+  });
+
+  it('PDR-05 & PDR-07: validateDeploySyncTarget 拦截控制字符、. / ..、# ? % \\ 及非法分支路径段', () => {
+    const badTargets: readonly Record<string, unknown>[] = [
+      {
+        platform: 'github-pages',
+        owner: '.',
+        repo: 'demo',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: '..',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user/evil',
+        repo: 'demo',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo?x=1',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo#frag',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo%2f',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo\\sub',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo\u0000x',
+        branch: 'gh-pages',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo',
+        branch: 'release//main',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo',
+        branch: 'release/../main',
+        publishDir: '/',
+      },
+      {
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'demo',
+        branch: 'release/./main',
+        publishDir: '/',
+      },
+      {
+        platform: 'cloudflare-pages',
+        accountId: 'acc-1',
+        projectName: 'proj/evil',
+        branch: 'main',
+        environment: 'production',
+      },
+      {
+        platform: 'cloudflare-pages',
+        accountId: 'acc-1',
+        projectName: 'proj',
+        branch: 'feat//v1',
+        environment: 'preview',
+      },
+      {
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'light-gallery',
+        prefix: 'photos?query=1',
+      },
+      {
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'light-gallery',
+        prefix: 'photos#anchor',
+      },
+      {
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'light-gallery',
+        prefix: 'photos\nline2',
+      },
+      {
+        platform: 'alibaba-oss',
+        region: 'cn-hongkong',
+        bucket: 'light-gallery',
+        prefix: 'photos/../secret',
+      },
+    ];
+    for (const bad of badTargets) {
+      expect(validateDeploySyncTarget(bad).ok, JSON.stringify(bad)).toBe(false);
+    }
+
+    expect(
+      validateDeploySyncTarget({
+        platform: 'github-pages',
+        owner: 'user',
+        repo: 'user.github.io',
+        branch: 'release/1.2',
+        publishDir: '/',
+      }).ok,
+    ).toBe(true);
   });
 });

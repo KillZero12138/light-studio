@@ -491,6 +491,91 @@ function isContentEntityAction(value: string): value is ContentEntityAction {
  * `content <path>` 各有一张表）；`link set` 的选项全部挂在命令级一张表上，
  * 越出所选模式的选项在判值期拒绝。
  */
+function findOptionSpec(
+  command: string | undefined,
+  subcommand: string | undefined,
+  sub2: string | undefined,
+  name: string,
+): OptionSpec | undefined {
+  const global = GLOBAL_OPTIONS.find((option) => option.name === name);
+  if (global !== undefined) {
+    return global;
+  }
+  const commandSpecs =
+    command !== undefined && isCommandName(command) ? COMMAND_OPTIONS[command] : undefined;
+  const own = commandSpecs?.find((option) => option.name === name);
+  if (own !== undefined) {
+    return own;
+  }
+  const sessionSpec =
+    command === 'session' ? SESSION_OPTIONS[subcommand as SessionAction] : undefined;
+  const found = sessionSpec?.find((option) => option.name === name);
+  if (found !== undefined) {
+    return found;
+  }
+  const protoSpec = command === 'proto' ? PROTO_OPTIONS[subcommand as ProtoAction] : undefined;
+  const protoFound = protoSpec?.find((option) => option.name === name);
+  if (protoFound !== undefined) {
+    return protoFound;
+  }
+  const contentSpec =
+    command === 'content' && subcommand !== undefined
+      ? CONTENT_OPTIONS[contentActionPathOf(subcommand, sub2) as ContentActionPath]
+      : undefined;
+  return contentSpec?.find((option) => option.name === name);
+}
+
+/**
+ * 在分词之前扫描选项位上的 `--help` / `--version`：跳过取值型选项紧跟的参数值，
+ * 避免 `--name --help` 或 `--author --version` 被误判为帮助/版本短路（DCI-08）。
+ */
+function detectHelpOrVersionFlag(argv: readonly string[]): {
+  readonly help: boolean;
+  readonly version: boolean;
+} {
+  let command: string | undefined;
+  let subcommand: string | undefined;
+  let sub2: string | undefined;
+  let sawHelp = false;
+  let sawVersion = false;
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index] ?? '';
+    if (token === '--help') {
+      sawHelp = true;
+      continue;
+    }
+    if (token === '--version') {
+      sawVersion = true;
+      continue;
+    }
+    if (token.startsWith('--')) {
+      const name = token.slice(2);
+      const spec =
+        name === '' || name.includes('=')
+          ? undefined
+          : findOptionSpec(command, subcommand, sub2, name);
+      if (spec?.kind === 'value') {
+        index += 1;
+      }
+      continue;
+    }
+    if (command === undefined) {
+      command = token;
+    } else if (subcommand === undefined) {
+      subcommand = token;
+    } else if (
+      command === 'content' &&
+      sub2 === undefined &&
+      isContentEntityActionWorthy(subcommand)
+    ) {
+      sub2 = token;
+    }
+  }
+
+  return { help: sawHelp, version: !sawHelp && sawVersion };
+}
+
 function tokenize(argv: readonly string[]): RawTokens | CliFailure {
   const values = new Map<string, string[]>();
   const flags = new Set<string>();
@@ -499,34 +584,9 @@ function tokenize(argv: readonly string[]): RawTokens | CliFailure {
   let command: string | undefined;
   let subcommand: string | undefined;
   let sub2: string | undefined;
-  let commandSpecs: readonly OptionSpec[] = [];
 
-  const findSpec = (name: string): OptionSpec | undefined => {
-    const global = GLOBAL_OPTIONS.find((option) => option.name === name);
-    if (global !== undefined) {
-      return global;
-    }
-    const own = commandSpecs.find((option) => option.name === name);
-    if (own !== undefined) {
-      return own;
-    }
-    const sessionSpec =
-      command === 'session' ? SESSION_OPTIONS[subcommand as SessionAction] : undefined;
-    const found = sessionSpec?.find((option) => option.name === name);
-    if (found !== undefined) {
-      return found;
-    }
-    const protoSpec = command === 'proto' ? PROTO_OPTIONS[subcommand as ProtoAction] : undefined;
-    const protoFound = protoSpec?.find((option) => option.name === name);
-    if (protoFound !== undefined) {
-      return protoFound;
-    }
-    const contentSpec =
-      command === 'content' && subcommand !== undefined
-        ? CONTENT_OPTIONS[contentActionPathOf(subcommand, sub2) as ContentActionPath]
-        : undefined;
-    return contentSpec?.find((option) => option.name === name);
-  };
+  const findSpec = (name: string): OptionSpec | undefined =>
+    findOptionSpec(command, subcommand, sub2, name);
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index] ?? '';
@@ -575,7 +635,6 @@ function tokenize(argv: readonly string[]): RawTokens | CliFailure {
           received: token,
         });
       }
-      commandSpecs = COMMAND_OPTIONS[token];
       continue;
     }
     if (subcommand === undefined) {
@@ -1480,11 +1539,13 @@ export function parseInvocation(
   env: Readonly<Record<string, string | undefined>> = {},
 ): ParseOutcome | CliFailure {
   // `--help` / `--version` 在**分词之前**就短路：裸调用（还没有命令名）也必须成功，
-  // 而 `tokenize` 会把「没有命令」当 usage 错误。§3.1 说它们是唯二打纯文本的调用。
-  if (argv.includes('--help')) {
+  // 而 `tokenize` 会把「没有命令」当 usage 错误。仅认选项位上的 `--help` / `--version`，
+  // 跳过取值型选项的值位置（DCI-08）。
+  const shortCircuit = detectHelpOrVersionFlag(argv);
+  if (shortCircuit.help) {
     return { help: true, version: false };
   }
-  if (argv.includes('--version')) {
+  if (shortCircuit.version) {
     return { help: false, version: true };
   }
 

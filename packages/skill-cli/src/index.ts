@@ -184,6 +184,7 @@ export { runSession } from './commands/session.js';
 export { runContent } from './commands/content.js';
 export { runLinkSet } from './commands/link.js';
 export { runExport } from './commands/export.js';
+export { buildMultiLocaleGatewayHtml } from './export-scaffold.js';
 export {
   CLOUDFLARE_DIRECT_UPLOAD_MAX_FILES,
   CLOUDFLARE_MAX_FILE_BYTES,
