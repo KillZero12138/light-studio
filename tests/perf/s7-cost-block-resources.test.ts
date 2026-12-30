@@ -325,7 +325,7 @@ describe('W16 §7 成本计量补充：块实例规模 / 重复测量 / 字体�
     for (const record of tiers) {
       expect(record.buildMs).toBeGreaterThan(0);
       expect(record.manifest.schemaVersion).toBe(2);
-      expect(record.manifest.renderContractVersion).toBe(3);
+      expect(record.manifest.renderContractVersion).toBe(4);
       expect(record.manifest.purpose).toBe('production');
     }
     const closures = tiers.map((record) => closureOf(record));

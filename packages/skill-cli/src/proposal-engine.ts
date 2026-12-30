@@ -2767,6 +2767,23 @@ export async function commitMemorySiteStateToDisk(
               ),
             };
           }
+          // 检查 <ver>/ 之内的各级中间子目录是否被预先替换成软链接。
+          const relParts = name.split(/[\\/]+/u).filter((part) => part.length > 0);
+          let walkDir = targetDir;
+          for (let partIdx = 0; partIdx < relParts.length - 1; partIdx += 1) {
+            walkDir = join(walkDir, relParts[partIdx] ?? '');
+            const dirStat = await lstat(walkDir).catch(() => null);
+            if (dirStat !== null && dirStat.isSymbolicLink()) {
+              await tracker.rollback();
+              return {
+                ok: false,
+                failure: preconditionError(
+                  'invalid-state',
+                  `blocks/${stagedEntry.blockId}/${stagedEntry.version}/${name}`,
+                ),
+              };
+            }
+          }
           const fileStat = await lstat(candidatePath).catch(() => null);
           if (fileStat !== null && fileStat.isSymbolicLink()) {
             await tracker.rollback();

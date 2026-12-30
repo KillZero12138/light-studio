@@ -233,7 +233,7 @@ describe('W16 §8 样式/字体资源边界计量', () => {
     for (const run of runs) {
       expect(run.buildMs).toBeGreaterThan(0);
       expect(run.manifest.schemaVersion).toBe(2);
-      expect(run.manifest.renderContractVersion).toBe(3);
+      expect(run.manifest.renderContractVersion).toBe(4);
     }
     const blockPage = runs[0]!.manifest.pages.find((page) => page.blocks.length === 3);
     expect(blockPage).toBeDefined();
