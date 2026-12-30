@@ -123,6 +123,28 @@ describe('ConfirmDialog', () => {
     expect(cancelled).toBe(1);
   });
 
+  it('未传按钮文案时使用英文兜底（Cancel / Confirm）', () => {
+    const idleTree = ConfirmDialog({
+      open: true,
+      title: 'Delete work',
+      message: 'Confirm action',
+      onConfirm: () => {},
+      onCancel: () => {},
+    });
+    expect(findByPsb(idleTree, 'confirm-dialog-cancel')!.props['children']).toBe('Cancel');
+    expect(findByPsb(idleTree, 'confirm-dialog-confirm')!.props['children']).toBe('Confirm');
+
+    const pendingTree = ConfirmDialog({
+      open: true,
+      title: 'Delete work',
+      message: 'Confirm action',
+      pending: true,
+      onConfirm: () => {},
+      onCancel: () => {},
+    });
+    expect(findByPsb(pendingTree, 'confirm-dialog-confirm')!.props['children']).toBe('Confirm');
+  });
+
   it('自定义文案与 danger 变体落在确认按钮上', () => {
     const tree = ConfirmDialog({
       open: true,

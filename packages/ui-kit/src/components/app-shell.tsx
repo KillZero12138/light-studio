@@ -38,7 +38,7 @@ export interface AppShellProps {
   readonly nav: ReactNode;
   readonly status?: ReactNode;
   readonly main: ReactNode;
-  /** 跳过导航链接的文案；缺省中文，页面按当前语言传入。 */
+  /** 跳过导航链接的文案；缺省英文兜底，页面按当前语言传入。 */
   readonly skipLabel?: string;
   /** 抽屉内容；不传则不渲染抽屉。 */
   readonly aside?: ReactNode;
@@ -76,7 +76,7 @@ export function AppShell(props: AppShellProps): ReactElement {
       data-topbar={topbar === undefined ? undefined : 'true'}
     >
       <a className="psb-skip-link" href="#psb-main-content" onClick={focusMain}>
-        {props.skipLabel ?? '跳到主内容'}
+        {props.skipLabel ?? 'Skip to main content'}
       </a>
       {topbar === undefined ? null : (
         <header className="psb-topbar" data-psb="topbar">
@@ -101,11 +101,11 @@ export function AppShell(props: AppShellProps): ReactElement {
       </div>
       {aside === undefined ? null : (
         <Drawer
-          closeLabel={props.drawerCloseLabel ?? '关闭'}
+          closeLabel={props.drawerCloseLabel ?? 'Close'}
           id={props.drawerId}
           onClose={props.onDrawerClose ?? NOOP}
           open={drawerOpen}
-          title={props.drawerTitle ?? '检查'}
+          title={props.drawerTitle ?? 'Checks'}
         >
           {aside}
         </Drawer>

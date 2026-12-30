@@ -39,7 +39,7 @@ describe('SideDialog', () => {
     expect(JSON.stringify(tree)).toContain('向导内容');
     const close = findByPsb(tree, 'side-dialog-close');
     expect(close).toBeDefined();
-    expect(JSON.stringify(close)).toContain('关闭');
+    expect(JSON.stringify(close)).toContain('Close');
   });
 
   it('footer 给了才渲染底栏；className 与 dataPsb 透传到弹层根', () => {

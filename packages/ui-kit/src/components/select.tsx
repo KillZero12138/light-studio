@@ -41,8 +41,10 @@ export interface SelectProps {
   readonly onValueChange?: (value: string) => void;
   readonly placeholder?: string;
   readonly label?: string;
+  readonly ariaHidden?: boolean;
   readonly ariaLabelledBy?: string;
   readonly ariaInvalid?: boolean;
+  readonly tabIndex?: number;
   readonly title?: string;
   readonly id?: string;
   readonly name?: string;
@@ -91,10 +93,12 @@ export function Select(props: SelectProps): ReactElement {
     value,
     defaultValue,
     onValueChange,
-    placeholder = '请选择…',
+    placeholder = 'Select…',
     label,
+    ariaHidden,
     ariaLabelledBy,
     ariaInvalid,
+    tabIndex,
     title,
     id,
     name,
@@ -160,6 +164,7 @@ export function Select(props: SelectProps): ReactElement {
       {...(typeof encodedDefaultValue === 'string' ? { defaultValue: encodedDefaultValue } : {})}
     >
       <BaseSelect.Trigger
+        aria-hidden={ariaHidden}
         aria-invalid={ariaInvalid === true ? true : undefined}
         aria-label={label}
         aria-labelledby={ariaLabelledBy}
@@ -172,6 +177,7 @@ export function Select(props: SelectProps): ReactElement {
         data-variant={variant}
         id={id}
         ref={triggerRef}
+        tabIndex={tabIndex}
         title={title}
       >
         <BaseSelect.Value className="psb-select-value" placeholder={placeholder}>
@@ -214,7 +220,11 @@ export function Select(props: SelectProps): ReactElement {
           className="psb-select-positioner"
           sideOffset={6}
         >
-          <BaseSelect.Popup className="psb-select-popup" data-psb={`${dataPsb}-popup`}>
+          <BaseSelect.Popup
+            className="psb-select-popup"
+            data-psb={`${dataPsb}-popup`}
+            data-psb-select-popup="true"
+          >
             <BaseSelect.List>
               {options.map((option) => renderSelectOptionItem(option, dataPsb, encodeOptionValue))}
               {groups?.map((group) => (

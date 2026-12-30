@@ -48,6 +48,7 @@ describe('PageHeader', () => {
       }),
     );
     expect(html).toContain('data-psb="page-breadcrumbs"');
+    expect(html).toContain('aria-label="Breadcrumb"');
     expect(html).toContain('href="#/works"');
     expect(html).toContain('>作品</a>');
     expect(html).toContain('aria-current="page"');

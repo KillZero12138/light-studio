@@ -86,7 +86,7 @@ export function ConfirmDialog(props: ConfirmDialogProps): ReactElement | null {
               type="button"
               onClick={onCancel}
             >
-              {cancelLabel ?? '取消'}
+              {cancelLabel ?? 'Cancel'}
             </button>
             {alternateAction === undefined ? null : (
               <button
@@ -112,8 +112,8 @@ export function ConfirmDialog(props: ConfirmDialogProps): ReactElement | null {
               onClick={onConfirm}
             >
               {pending === true
-                ? (pendingLabel ?? confirmLabel ?? '确认')
-                : (confirmLabel ?? '确认')}
+                ? (pendingLabel ?? confirmLabel ?? 'Confirm')
+                : (confirmLabel ?? 'Confirm')}
             </button>
           </div>
         </Dialog.Popup>

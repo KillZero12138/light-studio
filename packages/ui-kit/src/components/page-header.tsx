@@ -17,7 +17,7 @@ export interface PageHeaderProps {
   readonly actions?: ReactNode;
   /** `| undefined` 是给调用方的便利：读取中等瞬态可以直接传条件表达式。 */
   readonly breadcrumb?: readonly PageHeaderBreadcrumb[] | undefined;
-  /** 路径导航的无障碍名称；缺省中文，页面按当前语言传入。 */
+  /** 路径导航的无障碍名称；缺省英文兜底，页面按当前语言传入。 */
   readonly breadcrumbLabel?: string;
 }
 
@@ -28,7 +28,7 @@ export function PageHeader(props: PageHeaderProps): ReactElement {
       <div className="psb-page-header-main">
         {breadcrumb === undefined || breadcrumb.length === 0 ? null : (
           <nav
-            aria-label={props.breadcrumbLabel ?? '当前位置'}
+            aria-label={props.breadcrumbLabel ?? 'Breadcrumb'}
             className="psb-breadcrumbs"
             data-psb="page-breadcrumbs"
           >

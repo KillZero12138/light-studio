@@ -244,6 +244,21 @@ describe('build-showcase-pages.mjs 运行时产物验证', () => {
       expect(indexHtml).toContain('./soft-minimal/');
       expect(indexHtml).toMatch(/[1-9]\d* 正式板块/u);
       expect(indexHtml).not.toMatch(/(?:^|[^\d])0 正式板块/u);
+
+      // 回归测试（Issue #43）：两个风格样板站均须产出 WebP + AVIF 派生图
+      for (const slug of ['swiss-editorial', 'soft-minimal'] as const) {
+        const publicAssetsDir = join(workDir, slug, 'assets', 'public');
+        expect(existsSync(publicAssetsDir), `${slug} assets/public`).toBe(true);
+        const derivedFiles = collectFiles(publicAssetsDir);
+        expect(
+          derivedFiles.some((file) => file.endsWith('.webp')),
+          `${slug} should contain generated .webp derivatives`,
+        ).toBe(true);
+        expect(
+          derivedFiles.some((file) => file.endsWith('.avif')),
+          `${slug} should contain generated .avif derivatives`,
+        ).toBe(true);
+      }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -15,7 +15,7 @@ export interface PreviewFrameProps {
   readonly device?: DeviceKind;
   /** 宽度档位（px，Wave 12 S5）；缺省沿用 device 的类上限。 */
   readonly maxWidth?: number;
-  /** 无障碍框架标题；缺省保持「站点预览」以兼容既有调用方。 */
+  /** 无障碍框架标题；缺省英文兜底，页面按当前语言传入。 */
   readonly title?: string;
 }
 
@@ -30,7 +30,7 @@ export function PreviewFrame(props: PreviewFrameProps): ReactElement {
         data-psb="preview-frame"
         data-kind={props.kind}
         src={props.src}
-        title={props.title ?? '站点预览'}
+        title={props.title ?? 'Site preview'}
       />
     </DeviceFrame>
   );

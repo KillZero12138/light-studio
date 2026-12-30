@@ -59,15 +59,17 @@ describe('AppShell', () => {
     expect(html).not.toContain('data-psb="drawer"');
   });
 
-  it('提供 aside 时渲染抽屉与内容', () => {
+  it('提供 aside 时渲染抽屉与内容，并缺省使用英文兜底文案', () => {
     const html = renderToStaticMarkup(AppShell({ nav: '导航', main: '主区', aside: '右栏' }));
     expect(html).toContain('data-psb="drawer"');
     expect(html).toContain('右栏');
+    expect(html).toContain('Checks');
+    expect(html).toContain('aria-label="Close"');
   });
 
-  it('首个停靠点是「跳到主内容」，主区可编程聚焦', () => {
+  it('首个停靠点是跳过导航链接（默认英文兜底），主区可编程聚焦', () => {
     const html = renderToStaticMarkup(AppShell({ nav: '导航', main: '主区' }));
-    expect(html).toContain('跳到主内容');
+    expect(html).toContain('Skip to main content');
     expect(html).toContain('href="#psb-main-content"');
     expect(html.indexOf('psb-skip-link')).toBeLessThan(html.indexOf('data-psb="sidebar"'));
     expect(html).toContain('id="psb-main-content"');
@@ -166,6 +168,7 @@ describe('PreviewFrame', () => {
     expect(html).toContain('src="http://127.0.0.1:8642/preview/zh-CN/"');
     expect(html).toContain('data-kind="preview"');
     expect(html).toContain('data-device="desktop"');
+    expect(html).toContain('title="Site preview"');
   });
 
   it('published 产物与平板设备都透传', () => {

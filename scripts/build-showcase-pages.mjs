@@ -78,13 +78,14 @@ function assertSafeDir(target) {
   }
 }
 
-function runNode(scriptPath, args) {
+function runNode(scriptPath, args, extraEnv = {}) {
   const result = spawnSync(process.execPath, [scriptPath, ...args], {
     cwd: REPO_ROOT,
     stdio: 'inherit',
     env: {
       ...process.env,
       PSB_PRODUCTION_STYLE_FAMILIES: STYLE_FAMILIES_DIR,
+      ...extraEnv,
     },
   });
   if (result.error) throw result.error;
@@ -202,7 +203,7 @@ ${cards}
 `;
 }
 
-function runNodeCapture(script, args) {
+function runNodeCapture(script, args, extraEnv = {}) {
   const result = spawnSync(process.execPath, [script, ...args], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
@@ -210,6 +211,7 @@ function runNodeCapture(script, args) {
     env: {
       ...process.env,
       PSB_PRODUCTION_STYLE_FAMILIES: STYLE_FAMILIES_DIR,
+      ...extraEnv,
     },
   });
   if (result.error) throw result.error;
@@ -297,29 +299,35 @@ if (existsSync(outDir)) rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 mkdirSync(workDir, { recursive: true });
 
+// Warm up packages/skill-cli/dist/cli.mjs once from current source, then reuse it across all demo CLI calls.
+runNode(PSB_LAUNCHER, ['--version'], { PSB_SKIP_REBUILD: '0' });
+const cachedCliEnv = { PSB_SKIP_REBUILD: '1' };
+
 const statsByFamily = {};
 const cacheHeaderRules = [];
 for (const demo of DEMOS) {
   const siteRoot = path.join(workDir, demo.slug);
   console.log(`\n[showcase] Preparing & building ${demo.slug} (${demo.template})...`);
-  runNode(PREPARE_DEMO, [
-    '--root',
-    siteRoot,
-    '--reset',
-    '--template',
-    demo.template,
-    '--name',
-    `Light Studio · ${demo.title}`,
-  ]);
-  runNode(PSB_LAUNCHER, ['build', '--root', siteRoot]);
-  runNode(PSB_LAUNCHER, ['verify', '--root', siteRoot]);
-  const deployCheck = runNodeCapture(PSB_LAUNCHER, [
-    'deploy-check',
-    '--root',
-    siteRoot,
-    '--platform',
-    'github-pages',
-  ]);
+  runNode(
+    PREPARE_DEMO,
+    [
+      '--root',
+      siteRoot,
+      '--reset',
+      '--template',
+      demo.template,
+      '--name',
+      `Light Studio · ${demo.title}`,
+    ],
+    cachedCliEnv,
+  );
+  runNode(PSB_LAUNCHER, ['build', '--root', siteRoot], cachedCliEnv);
+  runNode(PSB_LAUNCHER, ['verify', '--root', siteRoot], cachedCliEnv);
+  const deployCheck = runNodeCapture(
+    PSB_LAUNCHER,
+    ['deploy-check', '--root', siteRoot, '--platform', 'github-pages'],
+    cachedCliEnv,
+  );
   if (deployCheck.status !== 0) {
     throw new Error(
       `deploy-check 失败（${demo.slug}，退出码 ${String(deployCheck.status)}）：${deployCheck.stderr || deployCheck.stdout}`,

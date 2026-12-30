@@ -56,7 +56,7 @@ export function SideDialog(props: SideDialogProps): ReactElement | null {
           <header className="psb-side-dialog-header">
             <Dialog.Title className="psb-side-dialog-title">{title}</Dialog.Title>
             <button
-              aria-label={closeLabel ?? '关闭'}
+              aria-label={closeLabel ?? 'Close'}
               className="psb-button psb-button--subtle psb-button--sm"
               data-psb={closeDataPsb ?? 'side-dialog-close'}
               onClick={onClose}

@@ -7,10 +7,11 @@
  * `skill-cli` 的 CLI 入口，产物放在 `packages/skill-cli/dist/cli.mjs`，让 `deps.ts`
  * 的 `../package.json` 正好指到真实的 `packages/skill-cli/package.json`。
  *
- * 不做增量缓存：源码命令必须跑当前源码，宁可每次多花一次 esbuild。
+ * 默认不做增量缓存：源码命令必须跑当前源码；仅当调用方显式传入 `PSB_SKIP_REBUILD=1`
+ * 且 `packages/skill-cli/dist/cli.mjs` 已存在时，复用刚构建好的产物（供样板站批量脚本使用）。
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -21,48 +22,52 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const entry = join(repoRoot, 'packages', 'skill-cli', 'src', 'cli.ts');
 const outfile = join(repoRoot, 'packages', 'skill-cli', 'dist', 'cli.mjs');
 const invocationCwd = process.env.INIT_CWD ?? process.cwd();
-/**
- * `sharp` 是原生依赖，不能打进 bundle；它的真实位置在 `packages/media` 的
- * pnpm 依赖树里，仓库根不一定解析得到。把导入改写成绝对路径并保持 external，
- * 既不改 lockfile，也不在 `dist/` 里造 node_modules。
- */
-const requireFromMedia = createRequire(join(repoRoot, 'packages', 'media', 'package.json'));
-const sharpEntry = requireFromMedia.resolve('sharp');
+const skipRebuild = process.env.PSB_SKIP_REBUILD === '1' && existsSync(outfile);
 
-try {
-  mkdirSync(dirname(outfile), { recursive: true });
-  await build({
-    absWorkingDir: repoRoot,
-    entryPoints: [entry],
-    outfile,
-    bundle: true,
-    platform: 'node',
-    format: 'esm',
-    target: 'node24',
-    conditions: ['@psb/source'],
-    external: ['@img/*'],
-    plugins: [
-      {
-        name: 'psb-external-sharp',
-        setup(pluginBuild) {
-          pluginBuild.onResolve({ filter: /^sharp$/ }, () => ({
-            path: pathToFileURL(sharpEntry).href,
-            external: true,
-          }));
+if (!skipRebuild) {
+  /**
+   * `sharp` 是原生依赖，不能打进 bundle；它的真实位置在 `packages/media` 的
+   * pnpm 依赖树里，仓库根不一定解析得到。把导入改写成绝对路径并保持 external，
+   * 既不改 lockfile，也不在 `dist/` 里造 node_modules。
+   */
+  const requireFromMedia = createRequire(join(repoRoot, 'packages', 'media', 'package.json'));
+  const sharpEntry = requireFromMedia.resolve('sharp');
+
+  try {
+    mkdirSync(dirname(outfile), { recursive: true });
+    await build({
+      absWorkingDir: repoRoot,
+      entryPoints: [entry],
+      outfile,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node24',
+      conditions: ['@psb/source'],
+      external: ['@img/*'],
+      plugins: [
+        {
+          name: 'psb-external-sharp',
+          setup(pluginBuild) {
+            pluginBuild.onResolve({ filter: /^sharp$/ }, () => ({
+              path: pathToFileURL(sharpEntry).href,
+              external: true,
+            }));
+          },
         },
+      ],
+      sourcemap: false,
+      legalComments: 'none',
+      logLevel: 'warning',
+      charset: 'utf8',
+      banner: {
+        js: "import { createRequire as __psbCreateRequire } from 'node:module';const require = __psbCreateRequire(import.meta.url);",
       },
-    ],
-    sourcemap: false,
-    legalComments: 'none',
-    logLevel: 'warning',
-    charset: 'utf8',
-    banner: {
-      js: "import { createRequire as __psbCreateRequire } from 'node:module';const require = __psbCreateRequire(import.meta.url);",
-    },
-  });
-} catch (error) {
-  process.stderr.write(`psb: 源码启动器构建失败：${String(error)}\n`);
-  process.exit(5);
+    });
+  } catch (error) {
+    process.stderr.write(`psb: 源码启动器构建失败：${String(error)}\n`);
+    process.exit(5);
+  }
 }
 
 /**

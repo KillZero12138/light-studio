@@ -3,6 +3,9 @@
  * Select / Switch / Checkbox / Tabs / Tooltip / TooltipProvider、
  * Lightbox Portal 隔离修复与四级按钮语义、AppShell 40px 顶栏槽位。
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -104,6 +107,27 @@ describe('阶段 3-1 Base UI 控件', () => {
     expect(html).toContain('psb-select-option-icon');
     expect(html).toContain('data-psb="custom-opt-icon"');
     expect(html).toContain('已公开');
+  });
+
+  it('Select 透传 ariaHidden / tabIndex、使用英文默认占位，并标记弹层供焦点陷阱识别', () => {
+    const html = renderToStaticMarkup(
+      createElement(Select, {
+        label: 'Mirror',
+        value: '',
+        ariaHidden: true,
+        tabIndex: -1,
+        options: [{ value: 'a', label: 'Option A' }],
+      }),
+    );
+    expect(html).toContain('aria-hidden="true"');
+    expect(html).toContain('tabindex="-1"');
+    expect(html).toContain('Select…');
+
+    const source = readFileSync(
+      resolve(import.meta.dirname, '../../../packages/ui-kit/src/components/select.tsx'),
+      'utf8',
+    );
+    expect(source).toMatch(/<BaseSelect\.Popup[\s\S]*?data-psb-select-popup="true"/u);
   });
 
   it('Switch 渲染开关与关联文字并触发 onCheckedChange', () => {
