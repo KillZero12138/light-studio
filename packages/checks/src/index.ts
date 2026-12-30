@@ -1524,7 +1524,7 @@ function checkPageRelations(input: CheckInput): Diagnostic[] {
     for (const locale of locales) {
       const address =
         localizedValue(item.slug, locale) ?? input.project.addresses[locale]?.[item.pageId];
-      if (address === undefined) {
+      if (address === undefined || address === '') {
         diagnostics.push(
           emit(
             'page.nav_missing_translation',
@@ -1941,7 +1941,7 @@ function checkPublishArtifact(input: CheckInput): Diagnostic[] {
   const sitemap = new Set(artifact.sitemapLocs);
   const sitemapTarget = artifactTarget(`${localeRoot}/sitemap.xml`);
   for (const history of artifact.history ?? []) {
-    if (sitemap.has(history.address) && history.hasMetaRefresh) {
+    if (history.hasMetaRefresh) {
       diagnostics.push(
         emit(
           'build.withdrawn_in_sitemap',
@@ -1951,7 +1951,7 @@ function checkPublishArtifact(input: CheckInput): Diagnostic[] {
       );
       continue;
     }
-    if (sitemap.has(history.address) && history.hasJsRedirect) {
+    if (history.hasJsRedirect) {
       diagnostics.push(
         emit(
           'build.withdrawn_in_sitemap',

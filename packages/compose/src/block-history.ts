@@ -140,27 +140,50 @@ export function blockHistoryViews(input: {
             )
           )
             continue;
+          const ancestorIds = new Set<string>();
+          let cursor =
+            snapshot.collections.find((collection) => collection.id === collectionId)?.parentId ??
+            null;
+          while (cursor !== null && !ancestorIds.has(cursor) && cursor !== collectionId) {
+            const ancestor = snapshot.collections.find((collection) => collection.id === cursor);
+            if (ancestor === undefined) break;
+            ancestorIds.add(cursor);
+            cursor = ancestor.parentId;
+          }
           const follows = snapshot.pages.find(
             (page) =>
               !page.withdrawn &&
               page.kind !== 'detail-preset' &&
               !snapshot.exclude?.pageIds.includes(page.id) &&
               addresses[page.id] &&
-              page.layout.blocks.some((block) =>
-                block.source !== 'system'
-                  ? Object.values(block.bindings).some(
-                      (binding) =>
-                        binding.type === 'collection' && binding.collectionId === collectionId,
-                    )
-                  : typeof block.legacyPayload === 'object' &&
-                    block.legacyPayload['type'] !== 'catalog' &&
-                    (
-                      block.legacyPayload['source'] as
-                        { mode?: string; collectionId?: string } | undefined
-                    )?.mode === 'follow' &&
-                    (block.legacyPayload['source'] as { collectionId?: string }).collectionId ===
-                      collectionId,
-              ),
+              page.layout.blocks.some((block) => {
+                if (block.source !== 'system') {
+                  return Object.values(block.bindings).some(
+                    (binding) =>
+                      binding.type === 'collection' &&
+                      (binding.collectionId === collectionId ||
+                        (binding.includeDescendants && ancestorIds.has(binding.collectionId))),
+                  );
+                }
+                const payload = block.legacyPayload;
+                if (
+                  typeof payload !== 'object' ||
+                  payload === null ||
+                  payload['type'] === 'catalog'
+                ) {
+                  return false;
+                }
+                const legacySource = payload['source'] as
+                  | { mode?: string; collectionId?: string; includeDescendants?: boolean }
+                  | undefined;
+                return (
+                  legacySource?.mode === 'follow' &&
+                  legacySource.collectionId !== undefined &&
+                  (legacySource.collectionId === collectionId ||
+                    (legacySource.includeDescendants === true &&
+                      ancestorIds.has(legacySource.collectionId)))
+                );
+              }),
           );
           if (follows) destination = input.current.find((page) => page.id === follows.id);
           if (destination) break;

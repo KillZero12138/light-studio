@@ -65,6 +65,17 @@ export async function readPageDocument(root: string, pageId: string): Promise<Pa
   return { kind: 'v1', path, rawText, frontmatter, body, value: parsed.data };
 }
 
+export interface PageDocumentProblem {
+  readonly path: string;
+  readonly expected: string;
+  readonly error: ProjectFileError;
+}
+
+export interface TolerantPageDocuments {
+  readonly pages: PageDocument[];
+  readonly problems: PageDocumentProblem[];
+}
+
 /** Read all page files in lexical filename order for deterministic migration plans. */
 export async function readPageDocuments(root: string): Promise<PageDocument[]> {
   let names: string[];
@@ -79,4 +90,61 @@ export async function readPageDocuments(root: string): Promise<PageDocument[]> {
     pages.push(await readPageDocument(root, name.slice(0, -3)));
   }
   return pages;
+}
+
+/**
+ * Read all page files in lexical filename order without aborting on the first corrupt file.
+ * Unreadable or invalid markdown files are skipped and recorded in `problems`.
+ */
+export async function readPageDocumentsTolerant(root: string): Promise<TolerantPageDocuments> {
+  const dir = pagesDirPath(root);
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') {
+      return { pages: [], problems: [] };
+    }
+    return {
+      pages: [],
+      problems: [
+        {
+          path: dir,
+          expected: 'readable pages directory',
+          error: new ProjectFileError(dir, 'unreadable', errorMessage(error)),
+        },
+      ],
+    };
+  }
+  const pageNames = names.filter((name) => name.toLowerCase().endsWith('.md')).sort();
+  const pages: PageDocument[] = [];
+  const problems: PageDocumentProblem[] = [];
+  for (const name of pageNames) {
+    const pageId = name.slice(0, -3);
+    const filePath = join(dir, name);
+    try {
+      pages.push(await readPageDocument(root, pageId));
+    } catch (error) {
+      if (error instanceof ProjectFileError) {
+        const isInvalidId = !ID_PATTERN.test(pageId);
+        const fileError = isInvalidId
+          ? new ProjectFileError(filePath, error.reason, error.detail)
+          : error;
+        const expected = isInvalidId
+          ? 'valid ULID page filename'
+          : error.reason === 'unreadable'
+            ? 'readable UTF-8 page markdown file'
+            : 'valid Page or PageV2 frontmatter';
+        problems.push({ path: filePath, expected, error: fileError });
+      } else {
+        problems.push({
+          path: filePath,
+          expected: 'valid Page or PageV2 YAML frontmatter',
+          error: new ProjectFileError(filePath, 'invalid-shape', errorMessage(error)),
+        });
+      }
+    }
+  }
+  return { pages, problems };
 }

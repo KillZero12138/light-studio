@@ -934,14 +934,19 @@ describe('resolvePageBlocks', () => {
     const linksValue = resolved.blocks[0]?.inputs['content']?.value as Array<{
       href: string | null;
     }>;
-    expect(linksValue.map((item) => item.href)).toEqual([null, null]);
+    // PT-54: withdrawn W1 is omitted from links value/count; excluded W2 leaves required I_BLOCKLINK empty (block.empty).
+    expect(linksValue.map((item) => item.href)).toEqual([null]);
     // Only truly missing W_MISSING emits block.binding_missing; withdrawn W1 and excluded W2 do NOT!
-    expect(resolved.diagnostics).toHaveLength(1);
-    expect(resolved.diagnostics[0]).toMatchObject({
+    const missingDiagnostics = resolved.diagnostics.filter(
+      (diag) => diag.code === 'block.binding_missing',
+    );
+    expect(missingDiagnostics).toHaveLength(1);
+    expect(missingDiagnostics[0]).toMatchObject({
       code: 'block.binding_missing',
       params: { entityId: 'W_MISSING', kind: 'work' },
     });
-    expect(resolved.blocks[1]?.state).toBe('ready');
+    expect(resolved.diagnostics.some((diag) => diag.code === 'block.empty')).toBe(true);
+    expect(resolved.blocks[1]?.state).toBe('neutral-empty');
     expect(resolved.blocks[1]?.blockLink?.href).toBeNull();
   });
 

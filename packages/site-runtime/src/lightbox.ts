@@ -1037,8 +1037,16 @@ export function initDarkroomLightbox(doc = typeof document !== 'undefined' ? doc
     if (!section) return;
 
     const anchor = target.closest('a[href]');
-    if (anchor && !anchor.querySelector('img')) {
-      return;
+    if (anchor) {
+      const mediaTarget =
+        target.tagName === 'IMG' ? target : target.closest('img, picture, [data-psb-media]');
+      const targetsMedia =
+        Boolean(mediaTarget) &&
+        anchor.contains(mediaTarget) &&
+        (mediaTarget.tagName === 'IMG' || Boolean(mediaTarget.querySelector('img')));
+      if (!targetsMedia) {
+        return;
+      }
     }
     const control = target.closest('button, input, select, textarea, summary, [role="button"]');
     if (control && control.tagName !== 'IMG' && !control.querySelector('img')) {
@@ -1071,7 +1079,7 @@ export function initDarkroomLightbox(doc = typeof document !== 'undefined' ? doc
     openLightbox(items, startIndex, triggerEl);
   };
 
-  for (const section of sections) {
+  const enhanceSectionImages = (section) => {
     const items = extractSectionLightboxItems(section);
     for (const item of items) {
       const img = item.img;
@@ -1085,6 +1093,42 @@ export function initDarkroomLightbox(doc = typeof document !== 'undefined' ? doc
           img.setAttribute('aria-label', item.caption || item.alt || 'Open image');
         }
       }
+    }
+  };
+
+  for (const section of sections) {
+    enhanceSectionImages(section);
+  }
+
+  const observers = [];
+  const ObserverCtor =
+    (win && typeof win.MutationObserver === 'function' ? win.MutationObserver : null) ||
+    (typeof MutationObserver === 'function' ? MutationObserver : null);
+  if (ObserverCtor) {
+    for (const section of sections) {
+      const observer = new ObserverCtor((mutations) => {
+        let hasAddedImage = false;
+        for (const mutation of mutations) {
+          if (!mutation.addedNodes) continue;
+          for (const node of mutation.addedNodes) {
+            if (
+              node &&
+              node.nodeType === 1 &&
+              (node.tagName === 'IMG' ||
+                (typeof node.querySelector === 'function' && Boolean(node.querySelector('img'))))
+            ) {
+              hasAddedImage = true;
+              break;
+            }
+          }
+          if (hasAddedImage) break;
+        }
+        if (hasAddedImage) {
+          enhanceSectionImages(section);
+        }
+      });
+      observer.observe(section, { childList: true, subtree: true });
+      observers.push(observer);
     }
   }
 
@@ -1107,6 +1151,9 @@ export function initDarkroomLightbox(doc = typeof document !== 'undefined' ? doc
   doc.addEventListener('keydown', onDocumentKeyDown);
 
   const cleanup = () => {
+    for (const observer of observers) {
+      observer.disconnect();
+    }
     closeLightbox();
     doc.removeEventListener('click', onDocumentClick);
     doc.removeEventListener('keydown', onDocumentKeyDown);

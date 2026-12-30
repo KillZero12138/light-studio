@@ -139,12 +139,20 @@ describe('W16 block/page schema', () => {
       'tel:',
       'https://beian.mps.gov.cn/#/query/webSearch?code=',
       'https://beian.mps.gov.cn/#/query/webSearch?code=abc',
+      'https://beian.mps.gov.cn./#/query/webSearch?code=abc',
+      'https://beian.mps.gov.cn../?code=abc',
+      'https://beian.mps.gov.cn/?code=12345&code=abc',
+      'https://beian.mps.gov.cn/?code=12345&code=',
+      'https://beian.mps.gov.cn/?code=12345#/query/webSearch?code=xyz',
     ]) {
       expect(isSafeExternalUrl(bad), bad).toBe(false);
       expect(LinkTargetSchema.safeParse({ type: 'external', url: bad }).success, bad).toBe(false);
     }
     expect(
       isSafeExternalUrl('https://beian.mps.gov.cn/#/query/webSearch?code=11010002000001'),
+    ).toBe(true);
+    expect(
+      isSafeExternalUrl('https://beian.mps.gov.cn./?code=12345#/query/webSearch?code=67890'),
     ).toBe(true);
     expect(isSafeExternalUrl('https://beian.mps.gov.cn/')).toBe(true);
   });

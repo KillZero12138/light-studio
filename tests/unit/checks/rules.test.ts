@@ -679,6 +679,19 @@ describe('CHK-09 页面引用', () => {
     );
     expect(missingTranslation?.params).toEqual({ navIndex: 1, locale: 'en', pageId: 'p1' });
   });
+
+  it('PT-56: 导航地址为空字符串时也报 page.nav_missing_translation', () => {
+    const diagnostics = run('CHK-09', {
+      pages: [page({ id: 'p1' })],
+      project: project({
+        site: { sourceLocale: 'zh', locales: ['zh', 'en'], preset: 'editorial-black' },
+        addresses: { zh: { p1: 'home' }, en: { p1: '' } },
+        navigation: [{ pageId: 'p1' }],
+      }),
+    });
+    expect(codes(diagnostics)).toEqual(['page.nav_missing_translation']);
+    expect(diagnostics[0]?.params).toEqual({ navIndex: 0, locale: 'en', pageId: 'p1' });
+  });
 });
 
 function chk10(overrides: Partial<CheckInput> = {}): readonly Diagnostic[] {
@@ -980,6 +993,56 @@ describe('CHK-12 产物可发布性', () => {
       reason: 'meta_refresh',
     });
     expect(diagnostics[0]?.target).toEqual({ kind: 'artifact', id: 'dist/zh/sitemap.xml' });
+  });
+
+  it('PT-55: moved-alias 不在 sitemap.xml 中时仍检查 meta_refresh 与 js_redirect', () => {
+    const metaDiag = run('CHK-12', {
+      artifact: artifact({
+        sitemapLocs: [],
+        history: [
+          {
+            pageId: 'p1',
+            slug: 'old-meta',
+            address: '/zh/old-meta/',
+            indexable: false,
+            hasMetaRefresh: true,
+            hasJsRedirect: false,
+            withdrawn: false,
+            internalHrefs: [],
+          },
+        ],
+      }),
+    });
+    expect(codes(metaDiag)).toEqual(['build.withdrawn_in_sitemap']);
+    expect(metaDiag[0]?.params).toEqual({
+      pageId: 'p1',
+      slug: 'old-meta',
+      reason: 'meta_refresh',
+    });
+
+    const jsDiag = run('CHK-12', {
+      artifact: artifact({
+        sitemapLocs: [],
+        history: [
+          {
+            pageId: 'p2',
+            slug: 'old-js',
+            address: '/zh/old-js/',
+            indexable: false,
+            hasMetaRefresh: false,
+            hasJsRedirect: true,
+            withdrawn: false,
+            internalHrefs: [],
+          },
+        ],
+      }),
+    });
+    expect(codes(jsDiag)).toEqual(['build.withdrawn_in_sitemap']);
+    expect(jsDiag[0]?.params).toEqual({
+      pageId: 'p2',
+      slug: 'old-js',
+      reason: 'js_redirect',
+    });
   });
 
   it('五个 scope 变化即 stale，manifestPath 有默认值', () => {

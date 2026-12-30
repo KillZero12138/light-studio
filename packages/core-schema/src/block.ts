@@ -74,10 +74,13 @@ export function isSafeExternalUrl(raw: string): boolean {
       ) {
         return false;
       }
-      if (parsed.hostname.toLowerCase() === 'beian.mps.gov.cn') {
-        const codeMatch = /(?:^|[?#&])code=([^&#]*)/iu.exec(`${parsed.search}${parsed.hash}`);
-        if (codeMatch !== null && !/^\d+$/u.test(codeMatch[1] ?? '')) {
-          return false;
+      const hostname = parsed.hostname.toLowerCase().replace(/\.+$/u, '');
+      if (hostname === 'beian.mps.gov.cn') {
+        const queryAndHash = `${parsed.search}${parsed.hash}`;
+        for (const codeMatch of queryAndHash.matchAll(/(?:^|[?#&])code=([^&#]*)/giu)) {
+          if (!/^\d+$/u.test(codeMatch[1] ?? '')) {
+            return false;
+          }
         }
       }
       return true;

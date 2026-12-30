@@ -361,8 +361,9 @@ function resolveCatalogCount(target: CatalogEntry['target'], ctx: ComposeContext
   const rootCollection = ctx.index.collections.get(module.source.collectionId);
   if (
     rootCollection === undefined ||
-    // 撤下的合集不可数（站点不出现，ADR-0041 / D-179），按「算不出」处理。
-    ctx.index.withdrawnCollections.has(rootCollection.id)
+    // 撤下的合集自身不可数（站点不出现，ADR-0041 / D-179）；仅在不包含子合集时短路为 null，
+    // 包含子合集时跳过自身 workIds 并继续统计未撤下的后代（D-131 不级联）。
+    (!module.source.includeDescendants && ctx.index.withdrawnCollections.has(rootCollection.id))
   ) {
     return null;
   }
@@ -371,6 +372,7 @@ function resolveCatalogCount(target: CatalogEntry['target'], ctx: ComposeContext
   const includeDescendants = module.source.includeDescendants;
   const visitedCollections = new Set<string>();
   const countedWorks = new Set<string>();
+  let hasActiveDescendant = false;
   const walk = (collectionId: string): void => {
     if (visitedCollections.has(collectionId)) {
       return;
@@ -381,6 +383,9 @@ function resolveCatalogCount(target: CatalogEntry['target'], ctx: ComposeContext
       return;
     }
     if (!ctx.index.withdrawnCollections.has(collection.id)) {
+      if (collectionId !== rootCollection.id) {
+        hasActiveDescendant = true;
+      }
       for (const workId of collection.workIds) {
         if (
           ctx.index.works.has(workId) &&
@@ -401,6 +406,9 @@ function resolveCatalogCount(target: CatalogEntry['target'], ctx: ComposeContext
     }
   };
   walk(rootCollection.id);
+  if (ctx.index.withdrawnCollections.has(rootCollection.id) && !hasActiveDescendant) {
+    return null;
+  }
   return countedWorks.size;
 }
 
@@ -660,6 +668,16 @@ function resolveDeletedWorkTarget(
       // 合集自身也已删除、不存在或已撤下：呈现页无从谈起，试下一候选。
       continue;
     }
+    const ancestorIds = new Set<string>();
+    let cursor = ctx.index.collections.get(collectionId)?.parentId ?? null;
+    while (cursor !== null && !ancestorIds.has(cursor) && cursor !== collectionId) {
+      const ancestor = ctx.index.collections.get(cursor);
+      if (ancestor === undefined) {
+        break;
+      }
+      ancestorIds.add(cursor);
+      cursor = ancestor.parentId;
+    }
     for (const page of ctx.index.pages.values()) {
       if (page.withdrawn || ctx.index.excludedPages.has(page.id)) {
         continue;
@@ -668,7 +686,8 @@ function resolveDeletedWorkTarget(
         (module) =>
           module.type !== 'catalog' &&
           module.source.mode === 'follow' &&
-          module.source.collectionId === collectionId,
+          (module.source.collectionId === collectionId ||
+            (module.source.includeDescendants && ancestorIds.has(module.source.collectionId))),
       );
       if (!follows) {
         continue;
@@ -769,7 +788,7 @@ function buildComposedSite(input: ComposeInput): Result<ComposedSite> {
       continue;
     }
     selectedPageCount += 1;
-    const hreflang = hreflangEntries(project, page.id);
+    const hreflang = page.withdrawn ? [] : hreflangEntries(project, page.id);
     const pageBlocking: Diagnostic[] = [];
     const pageWarnings: Diagnostic[] = [];
     const moduleData: ComposedModuleData[] = [];
@@ -880,7 +899,7 @@ function buildComposedSite(input: ComposeInput): Result<ComposedSite> {
           address,
           title: projectedWork.title,
           layout: 'detail-preset',
-          hreflang: hreflangEntries(project, work.id),
+          hreflang: [],
         },
         ctx,
         inputs,

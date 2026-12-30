@@ -175,8 +175,8 @@ export interface ResolvedFooterLinkItem {
 }
 
 /**
- * 解析站点页脚附加链接（ADR-0122 / D-324）：按目标语言 → 源语言 → 首个非空译文（按语言键排序）
- * 解析展示文案，并过滤空白项；缺省图标回退 `'none'`。
+ * 解析站点页脚附加链接（ADR-0122 / D-324）：按目标语言 → 源语言解析展示文案，
+ * 缺失时跳过该条；缺省图标回退 `'none'`。
  */
 export function resolveFooterLinks(
   items: readonly FooterLinkItem[] | undefined,
@@ -188,15 +188,9 @@ export function resolveFooterLinks(
   }
   const resolved: ResolvedFooterLinkItem[] = [];
   for (const item of items) {
-    let label =
+    const label =
       matchLocalizedTargetOnly(item.label, locale) ||
       matchLocalizedTargetOnly(item.label, sourceLocale);
-    if (label === '') {
-      const fallbackEntry = Object.entries(item.label)
-        .filter(([, val]) => typeof val === 'string' && val.trim().length > 0)
-        .sort(([left], [right]) => left.localeCompare(right))[0];
-      label = fallbackEntry?.[1] ?? '';
-    }
     const trimmed = label.trim();
     if (trimmed === '') {
       continue;
@@ -694,10 +688,12 @@ export function legacyCatalogMetadata(
       ? null
       : { workIds: rootCollection.workIds, withdrawn: rootCollection.withdrawn },
   );
-  if (rootCollection === undefined || rootCollection.withdrawn) return metadata;
+  if (rootCollection === undefined || (!includeDescendants && rootCollection.withdrawn))
+    return metadata;
 
   const visitedCollections = new Set<string>();
   const visibleWorkIds = new Set<string>();
+  let hasActiveDescendant = false;
   const walk = (collectionId: string): void => {
     if (visitedCollections.has(collectionId)) return;
     visitedCollections.add(collectionId);
@@ -714,6 +710,9 @@ export function legacyCatalogMetadata(
     );
     if (collection === undefined) return;
     if (!collection.withdrawn) {
+      if (collectionId !== rootCollectionId) {
+        hasActiveDescendant = true;
+      }
       context.dependencies.consume('collection', collection.id);
       for (const id of collection.workIds) {
         const work = context.snapshot.works.find((candidate) => candidate.id === id);
@@ -742,6 +741,7 @@ export function legacyCatalogMetadata(
     }
   };
   walk(rootCollectionId);
+  if (rootCollection.withdrawn && !hasActiveDescendant) return metadata;
   metadata.count = visibleWorkIds.size;
   return metadata;
 }
@@ -811,11 +811,14 @@ function applyWorkOverrides(
   };
 }
 
-export function resolveLinkTarget(context: BlockInputContext, target: LinkTarget): string | null {
+function resolveLinkTargetInternal(
+  context: BlockInputContext,
+  target: LinkTarget,
+): { readonly href: string | null; readonly suppressed: boolean } {
   if (target.type === 'external') {
     const valid = isSafeExternalUrl(target.url);
     if (!valid) missing(context, 'external', target.url);
-    return valid ? target.url : null;
+    return { href: valid ? target.url : null, suppressed: false };
   }
   const entityId = target.type === 'work' ? target.workId : target.pageId;
   reference(context, target.type === 'work' ? 'work' : 'page', entityId);
@@ -846,23 +849,30 @@ export function resolveLinkTarget(context: BlockInputContext, target: LinkTarget
       visible && anchorExists,
     );
     if (suppressed) {
-      return null;
+      return { href: null, suppressed: true };
     }
     if (!visible || !anchorExists) {
       missing(context, target.type, target.instanceId);
-      return null;
+      return { href: null, suppressed: false };
     }
     const address = href(context, entityId);
-    return address === null ? null : `${address}#block-${target.instanceId}`;
+    return {
+      href: address === null ? null : `${address}#block-${target.instanceId}`,
+      suppressed: false,
+    };
   }
   if (suppressed) {
-    return null;
+    return { href: null, suppressed: true };
   }
   if (!visible) {
     missing(context, target.type, entityId);
-    return null;
+    return { href: null, suppressed: false };
   }
-  return href(context, entityId);
+  return { href: href(context, entityId), suppressed: false };
+}
+
+export function resolveLinkTarget(context: BlockInputContext, target: LinkTarget): string | null {
+  return resolveLinkTargetInternal(context, target).href;
 }
 
 export function resolveBinding(
@@ -988,20 +998,25 @@ export function resolveBinding(
       };
     }
     case 'links': {
-      const value: ResolvedBlockLink[] = binding.entries.map((entry) => {
+      const value: ResolvedBlockLink[] = binding.entries.flatMap((entry) => {
         const { target } = entry;
         const label = localized(
           entry.label,
           context.options.locale,
           context.snapshot.project.site.sourceLocale,
         );
-        const resolvedHref = resolveLinkTarget(context, target);
-        return {
-          label,
-          target,
-          href: resolvedHref,
-          ...(entry.role === undefined ? {} : { role: entry.role }),
-        };
+        const resolved = resolveLinkTargetInternal(context, target);
+        if (resolved.suppressed) {
+          return [];
+        }
+        return [
+          {
+            label,
+            target,
+            href: resolved.href,
+            ...(entry.role === undefined ? {} : { role: entry.role }),
+          },
+        ];
       });
       return { value, count: value.length };
     }
@@ -1088,7 +1103,9 @@ export function acknowledgementContentSnapshot(
       locationName: asset.locationName ?? {},
       exif: paramsEnabled ? publicExif(asset.exif) : null,
       params: paramsEnabled ? asset.params : [],
-      files: snapshot.assetFiles?.[asset.id] ?? [],
+      files: [...(snapshot.assetFiles?.[asset.id] ?? [])].sort(
+        (left, right) => left.w - right.w || left.format.localeCompare(right.format),
+      ),
     };
   });
 

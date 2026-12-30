@@ -404,7 +404,7 @@ function neutralBlock(
         if (!hasHref && title === '' && intro === '' && !hasCount) return [];
         const href = hasHref ? resolvedBlockHref(page, entry.href!) : undefined;
         const extra =
-          href !== undefined && isSafeExternalUrl(href)
+          href !== undefined && isSafeExternalUrl(href) && /^https?:\/\//i.test(href)
             ? ' target="_blank" rel="noopener noreferrer"'
             : '';
         return [
@@ -434,9 +434,10 @@ function neutralBlock(
         )
           return [];
         const targetHref = resolvedBlockHref(page, link['href']);
-        const extra = isSafeExternalUrl(targetHref)
-          ? ' target="_blank" rel="noopener noreferrer"'
-          : '';
+        const extra =
+          isSafeExternalUrl(targetHref) && /^https?:\/\//i.test(targetHref)
+            ? ' target="_blank" rel="noopener noreferrer"'
+            : '';
         return [
           '<p><a href="' +
             escapeBlockText(targetHref) +

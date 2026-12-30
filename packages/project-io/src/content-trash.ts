@@ -470,12 +470,17 @@ function allocateSafeAddress(
 ): string {
   const prefix = parentPrefix === null ? '' : `${parentPrefix}/`;
   const remaining = ADDRESS_MAX_LENGTH - prefix.length;
-  const isFreeCandidate = (candidate: string): boolean =>
-    candidate.length > 0 &&
-    candidate.length <= ADDRESS_MAX_LENGTH &&
-    checkAddressFormat(candidate) &&
-    !RESERVED_LOWER.has(candidate.toLowerCase()) &&
-    !takenLower.has(candidate.toLowerCase());
+  const isFreeCandidate = (candidate: string): boolean => {
+    const firstSegment = candidate.toLowerCase().split('/')[0] ?? '';
+    return (
+      candidate.length > 0 &&
+      candidate.length <= ADDRESS_MAX_LENGTH &&
+      checkAddressFormat(candidate) &&
+      (parentPrefix !== null || !candidate.includes('/')) &&
+      !RESERVED_LOWER.has(firstSegment) &&
+      !takenLower.has(candidate.toLowerCase())
+    );
+  };
 
   if (remaining >= 1) {
     const rawBase = sanitizeSlugSegment(baseStem) || 'item';
@@ -584,11 +589,14 @@ function ensureEntityAddresses(params: {
         ? parentAddr
         : null;
 
+    const existingFirstSegment =
+      typeof existing === 'string' ? (existing.toLowerCase().split('/')[0] ?? '') : '';
     const existingValid =
       typeof existing === 'string' &&
       existing.trim() !== '' &&
       checkAddressFormat(existing) &&
-      !RESERVED_LOWER.has(existing.toLowerCase()) &&
+      (parentPrefix !== null || !existing.includes('/')) &&
+      !RESERVED_LOWER.has(existingFirstSegment) &&
       !takenByOthers.has(existing.toLowerCase()) &&
       (parentPrefix === null || existing.startsWith(`${parentPrefix}/`));
 
@@ -1296,26 +1304,26 @@ export async function restorePageFromTrash(
 
   // 扫描现存页面以校验 home / detail-preset 单例约束与父页面存活状态。
   const pagesDir = pagesDirPath(root);
-  const activePageIds = new Set<string>();
+  const activePages = new Map<string, { readonly kind: unknown; readonly withdrawn: boolean }>();
   let hasActiveHome = false;
   let hasActiveDetailPreset = false;
   for (const file of await listMarkdownFiles(pagesDir)) {
-    let otherText: string;
+    let otherFront: unknown;
     try {
-      otherText = await readFile(join(pagesDir, file), 'utf8');
+      const otherText = await readFile(join(pagesDir, file), 'utf8');
+      otherFront = readFrontMatter(otherText);
     } catch {
       continue;
     }
-    const otherFront = readFrontMatter(otherText);
     const otherId =
       isRecord(otherFront) && typeof otherFront['id'] === 'string'
         ? otherFront['id']
         : file.slice(0, -'.md'.length);
-    activePageIds.add(otherId);
-    if (isRecord(otherFront)) {
-      if (otherFront['kind'] === 'home') hasActiveHome = true;
-      if (otherFront['kind'] === 'detail-preset') hasActiveDetailPreset = true;
-    }
+    const otherKind = isRecord(otherFront) ? otherFront['kind'] : undefined;
+    const otherWithdrawn = isRecord(otherFront) && otherFront['withdrawn'] === true;
+    activePages.set(otherId, { kind: otherKind, withdrawn: otherWithdrawn });
+    if (otherKind === 'home') hasActiveHome = true;
+    if (otherKind === 'detail-preset') hasActiveDetailPreset = true;
   }
 
   if (page.kind === 'home' && hasActiveHome) {
@@ -1325,9 +1333,23 @@ export async function restorePageFromTrash(
     return { ok: false, reason: 'detail-preset-exists' };
   }
 
-  // 父页面不存在时按 Owner Q1=1 自动升顶；按 Owner Q2=1 默认不挂回顶部导航，
-  // 若 frontmatter 的 inNavigation 为 true 但 project.navigation 无该页，需同步置 false（ADR-0057 §2.2）。
-  const parentPromotedToRoot = page.parentId !== null && !activePageIds.has(page.parentId);
+  // 父页面不存在，或存活父页面为 home（含任一语言占用 index）、detail-preset、withdrawn 时，
+  // 按 Owner Q1=1 自动升顶，避免子页挂在不可作父级的页面下或生成违规前缀（CHK-01）。
+  // 按 Owner Q2=1 默认不挂回顶部导航，若 frontmatter 的 inNavigation 为 true 但 project.navigation 无该页，
+  // 需同步置 false（ADR-0057 §2.2）。
+  const survivingParent = page.parentId === null ? undefined : activePages.get(page.parentId);
+  const parentHasIndexAddress =
+    page.parentId !== null &&
+    projectDoc.value.site.locales.some(
+      (loc) => projectDoc.value.addresses[loc]?.[page.parentId!] === 'index',
+    );
+  const parentPromotedToRoot =
+    page.parentId !== null &&
+    (survivingParent === undefined ||
+      survivingParent.kind === 'home' ||
+      survivingParent.kind === 'detail-preset' ||
+      survivingParent.withdrawn ||
+      parentHasIndexAddress);
   const effectiveParentId = parentPromotedToRoot ? null : page.parentId;
   const inProjectNav = projectDoc.value.navigation.some((item) => item.pageId === pageId);
   const needsResetInNavigation = page.inNavigation === true && !inProjectNav;

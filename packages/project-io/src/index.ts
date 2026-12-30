@@ -116,8 +116,8 @@ export {
 export type { ProjectDocument } from './project-file.js';
 
 export { parseProjectV2Document } from './project-v2.js';
-export { readPageDocument, readPageDocuments } from './page-layout.js';
-export type { PageDocument } from './page-layout.js';
+export { readPageDocument, readPageDocuments, readPageDocumentsTolerant } from './page-layout.js';
+export type { PageDocument, PageDocumentProblem, TolerantPageDocuments } from './page-layout.js';
 export { readComposition, writeComposition, writeCompositionLocked } from './compositions.js';
 export type { ProjectBlocksReader } from './project-blocks.js';
 export {

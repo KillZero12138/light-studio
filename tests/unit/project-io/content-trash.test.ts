@@ -799,4 +799,117 @@ describe('unified content trash primitives (ADR-0121)', () => {
       expect(rCol.collection.workIds).toEqual([WORK_1, WORK_2]);
     }
   });
+
+  it('PT-05: promotes children of home/detail-preset/withdrawn parents to root with non-slash, non-reserved slugs', async () => {
+    const root = await makeTempDir('content-trash-pt05', dirs);
+    await seedV2Site(root);
+
+    const CHILD_OF_HOME = '01J9Z6Q8V3XK2M4N5P7R9T1W5A';
+    const CHILD_OF_DETAIL = '01J9Z6Q8V3XK2M4N5P7R9T1W5B';
+    const CHILD_OF_WITHDRAWN = '01J9Z6Q8V3XK2M4N5P7R9T1W5C';
+    const CHILD_RESERVED = '01J9Z6Q8V3XK2M4N5P7R9T1W5D';
+    const PAGE_WITHDRAWN_PARENT = '01J9Z6Q8V3XK2M4N5P7R9T1W5E';
+
+    await writeFile(
+      join(pagesDirPath(root), `${PAGE_WITHDRAWN_PARENT}.md`),
+      writeFrontMatter(
+        {
+          ...samplePageV2Front(PAGE_WITHDRAWN_PARENT, 'custom', null, '已撤下父页'),
+          withdrawn: true,
+        },
+        '',
+      ),
+      'utf8',
+    );
+    await writeFile(
+      join(pagesDirPath(root), `${PAGE_DETAIL}.md`),
+      writeFrontMatter(samplePageV2Front(PAGE_DETAIL, 'detail-preset', null, '详情样板'), ''),
+      'utf8',
+    );
+
+    const projPath = join(root, PROJECT_FILE_NAME);
+    const proj = JSON.parse(await readFile(projPath, 'utf8')) as ProjectV2;
+    proj.addresses['zh-CN'] = {
+      ...proj.addresses['zh-CN'],
+      [PAGE_WITHDRAWN_PARENT]: 'retired',
+      [CHILD_OF_HOME]: 'index/sub',
+      [CHILD_OF_DETAIL]: 'detail/sub',
+      [CHILD_OF_WITHDRAWN]: 'retired/sub',
+      [CHILD_RESERVED]: 'about/team',
+    };
+    proj.addresses['en'] = {
+      ...proj.addresses['en'],
+      [PAGE_WITHDRAWN_PARENT]: 'retired',
+      [CHILD_OF_HOME]: 'index/sub',
+      [CHILD_OF_DETAIL]: 'detail/sub',
+      [CHILD_OF_WITHDRAWN]: 'retired/sub',
+      [CHILD_RESERVED]: 'about/team',
+    };
+    await writeFile(projPath, canonicalJson(proj), 'utf8');
+
+    const trashPagesDir = trashContentEntityPath(root, 'pages');
+    await mkdir(trashPagesDir, { recursive: true });
+    const entries = [
+      { id: CHILD_OF_HOME, parentId: PAGE_HOME, title: '首页子页' },
+      { id: CHILD_OF_DETAIL, parentId: PAGE_DETAIL, title: '样板子页' },
+      { id: CHILD_OF_WITHDRAWN, parentId: PAGE_WITHDRAWN_PARENT, title: '撤下父页子页' },
+      { id: CHILD_RESERVED, parentId: PAGE_PARENT, title: '保留前缀子页' },
+    ];
+    for (const item of entries) {
+      await writeFile(
+        join(trashPagesDir, `${item.id}.md`),
+        writeFrontMatter(samplePageV2Front(item.id, 'custom', item.parentId, item.title), ''),
+        'utf8',
+      );
+    }
+    await writeFile(
+      trashManifestPath(root),
+      canonicalJson(
+        entries.map((item, idx) => ({
+          deletedAt: `2026-12-23T01:0${String(idx)}:00.000Z`,
+          command: 'content page delete',
+          commit: '',
+          kind: 'page',
+          id: item.id,
+          title: item.title,
+          originalPath: `content/pages/${item.id}.md`,
+          trashPath: `.trash/content/pages/${item.id}.md`,
+          detached: [],
+          references: {
+            collectionIds: [],
+            pageIds: [],
+            workIds: [],
+            childCollectionIds: [],
+            childPageIds: [],
+            navigationSlots: [],
+          },
+        })),
+      ),
+      'utf8',
+    );
+
+    const rHome = await restorePageFromTrash(root, CHILD_OF_HOME);
+    const rDetail = await restorePageFromTrash(root, CHILD_OF_DETAIL);
+    const rWithdrawn = await restorePageFromTrash(root, CHILD_OF_WITHDRAWN);
+    const rReserved = await restorePageFromTrash(root, CHILD_RESERVED);
+
+    expect(rHome.ok && rHome.parentPromotedToRoot).toBe(true);
+    expect(rDetail.ok && rDetail.parentPromotedToRoot).toBe(true);
+    expect(rWithdrawn.ok && rWithdrawn.parentPromotedToRoot).toBe(true);
+    expect(rReserved.ok && !rReserved.parentPromotedToRoot).toBe(true);
+
+    const afterDoc = await readProjectDocument(root);
+    expect(afterDoc.ok).toBe(true);
+    if (!afterDoc.ok) return;
+    for (const loc of ['zh-CN', 'en'] as const) {
+      for (const promotedId of [CHILD_OF_HOME, CHILD_OF_DETAIL, CHILD_OF_WITHDRAWN]) {
+        const slug = afterDoc.value.value.addresses[loc]?.[promotedId] ?? '';
+        expect(slug, `${loc}:${promotedId}`).not.toBe('');
+        expect(slug, `${loc}:${promotedId}`).not.toContain('/');
+        expect(slug.split('/')[0], `${loc}:${promotedId}`).not.toBe('index');
+      }
+      const reservedChildSlug = afterDoc.value.value.addresses[loc]?.[CHILD_RESERVED] ?? '';
+      expect(reservedChildSlug, `${loc}:${CHILD_RESERVED}`).toMatch(/^about-studio\/team-restored/);
+    }
+  });
 });
