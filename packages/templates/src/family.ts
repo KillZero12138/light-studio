@@ -233,7 +233,9 @@ async function readStyleFamily(source: ResourceSource): Promise<Result<FamilyMan
   }
   let raw: unknown;
   try {
-    raw = JSON.parse(new TextDecoder().decode(bytes));
+    raw = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/u, ''),
+    );
   } catch {
     return {
       ok: false,

@@ -167,11 +167,9 @@ function rewriteAttributeSelector(
   ids: ReadonlyMap<string, string>,
   referencedIds: Set<string>,
 ): boolean {
-  if (attribute.attribute === 'data-psb-instance' || attribute.attribute === 'data-psb-root')
-    return false;
+  const property = decodeCssEscapes(String(attribute.attribute)).toLowerCase();
+  if (property === 'data-psb-instance' || property === 'data-psb-root') return false;
   if (attribute.value === undefined || attribute.operator === undefined) return true;
-
-  const property = String(attribute.attribute).toLowerCase();
   const isIdRef =
     property === 'id' ||
     property === 'for' ||
@@ -402,6 +400,80 @@ function canResolveRootInherit(root: Root): boolean {
   return true;
 }
 
+const CONTAINER_QUERY_KEYWORDS = new Set([
+  'not',
+  'and',
+  'or',
+  'none',
+  'initial',
+  'inherit',
+  'unset',
+  'revert',
+  'revert-layer',
+]);
+
+const ANIMATION_NAME_PROPS = new Set([
+  'animation',
+  'animation-name',
+  '-webkit-animation',
+  '-webkit-animation-name',
+]);
+
+function rewriteContainerAtRuleParams(params: string, instanceId: string): string {
+  const parsed = valueParser(params);
+  let atSegmentStart = true;
+  for (const node of parsed.nodes) {
+    if (node.type === 'space' || node.type === 'comment') continue;
+    if (node.type === 'div' && node.value === ',') {
+      atSegmentStart = true;
+      continue;
+    }
+    if (atSegmentStart) {
+      atSegmentStart = false;
+      if (
+        node.type === 'word' &&
+        !CONTAINER_QUERY_KEYWORDS.has(decodeCssEscapes(node.value).toLowerCase())
+      ) {
+        node.value = `${instanceId}-${node.value}`;
+      }
+    }
+  }
+  return valueParser.stringify(parsed.nodes);
+}
+
+function rewriteContainerNameList(nodes: valueParser.Node[], instanceId: string): void {
+  for (const node of nodes) {
+    if (node.type === 'word') {
+      const lower = decodeCssEscapes(node.value).toLowerCase();
+      if (!CONTAINER_QUERY_KEYWORDS.has(lower)) {
+        node.value = `${instanceId}-${node.value}`;
+      }
+    }
+  }
+}
+
+function rewriteContainerDeclarationValue(
+  propLower: string,
+  value: string,
+  instanceId: string,
+): string {
+  if (propLower === 'container-name') {
+    const parsed = valueParser(value);
+    rewriteContainerNameList(parsed.nodes, instanceId);
+    return valueParser.stringify(parsed.nodes);
+  }
+  if (propLower === 'container') {
+    const parsed = valueParser(value);
+    const slashIndex = parsed.nodes.findIndex(
+      (node) => node.type === 'div' && node.value.trim() === '/',
+    );
+    const nameNodes = slashIndex === -1 ? parsed.nodes : parsed.nodes.slice(0, slashIndex);
+    rewriteContainerNameList(nameNodes, instanceId);
+    return valueParser.stringify(parsed.nodes);
+  }
+  return value;
+}
+
 function transformAtRules(
   root: Root,
   options: ScopeCssOptions,
@@ -431,6 +503,9 @@ function transformAtRules(
       atRule.params = namespacedProperty(atRule.params.trim(), options.instanceId);
     }
     if (name === 'layer') atRule.params = rewriteLayerParams(atRule.params, options.instanceId);
+    if (name === 'container') {
+      atRule.params = rewriteContainerAtRuleParams(atRule.params, options.instanceId);
+    }
     if (name === 'font-face') {
       atRule.walkDecls('font-family', (declaration) => {
         const family = firstFamily(declaration.value);
@@ -470,8 +545,10 @@ function transformRuleSelector(
 }
 
 function rewriteValueNames(value: string, names: ReadonlyMap<string, string>): string {
+  if (names.size === 0) return value;
   const parsed = valueParser(value);
   parsed.walk((node) => {
+    if (node.type === 'function') return false;
     if (node.type !== 'word' && node.type !== 'string') return undefined;
     const replacement = names.get(node.value);
     if (replacement !== undefined) node.value = replacement;
@@ -511,19 +588,28 @@ export function scopeCss(css: string, options: ScopeCssOptions): Result<ScopedCs
   let unsafeFixed = false;
   let missingFragment = false;
   root.walkDecls((declaration) => {
+    const propLower = decodeCssEscapes(declaration.prop).toLowerCase();
     if (
-      decodeCssEscapes(declaration.prop).toLowerCase() === 'position' &&
+      propLower === 'position' &&
       decodeCssEscapes(declaration.value).trim().toLowerCase() === 'fixed'
     )
       unsafeFixed = true;
     if (declaration.prop.startsWith('--'))
       declaration.prop = namespacedProperty(declaration.prop, options.instanceId);
-    if (declaration.prop.toLowerCase() === 'font-family') {
+    if (propLower === 'font-family') {
       declaration.value = rewriteFamilyList(declaration.value, transformed.fontFamilies);
     }
     const rewritten = rewriteCssValue(declaration.value, options.instanceId, ids);
     if (rewritten.missingId !== undefined) missingFragment = true;
-    declaration.value = rewriteValueNames(rewritten.value, transformed.keyframes);
+    let nextValue = rewriteContainerDeclarationValue(
+      propLower,
+      rewritten.value,
+      options.instanceId,
+    );
+    if (ANIMATION_NAME_PROPS.has(propLower)) {
+      nextValue = rewriteValueNames(nextValue, transformed.keyframes);
+    }
+    declaration.value = nextValue;
   });
 
   if (missingFragment) return adaptationFailure(options, 'html-reference');
@@ -663,6 +749,9 @@ export function inspectCssScope(
     if (name === 'layer') {
       atRule.params = rewriteLayerParams(atRule.params, instanceId);
     }
+    if (name === 'container') {
+      atRule.params = rewriteContainerAtRuleParams(atRule.params, instanceId);
+    }
     if (name === 'font-face') {
       atRule.walkDecls('font-family', (declaration) => {
         const family = firstFamily(declaration.value);
@@ -704,8 +793,9 @@ export function inspectCssScope(
 
   root.walkDecls((declaration) => {
     const pos = posOfNode(declaration);
+    const propLower = decodeCssEscapes(declaration.prop).toLowerCase();
     if (
-      decodeCssEscapes(declaration.prop).toLowerCase() === 'position' &&
+      propLower === 'position' &&
       decodeCssEscapes(declaration.value).trim().toLowerCase() === 'fixed'
     ) {
       diagnostics.push({
@@ -717,7 +807,7 @@ export function inspectCssScope(
     if (declaration.prop.startsWith('--')) {
       declaration.prop = namespacedProperty(declaration.prop, instanceId);
     }
-    if (declaration.prop.toLowerCase() === 'font-family') {
+    if (propLower === 'font-family') {
       declaration.value = rewriteFamilyList(declaration.value, fontFamilies);
     }
     const rewritten = rewriteCssValue(declaration.value, instanceId, ids);
@@ -728,7 +818,11 @@ export function inspectCssScope(
         ...pos,
       });
     }
-    declaration.value = rewriteValueNames(rewritten.value, keyframes);
+    let nextValue = rewriteContainerDeclarationValue(propLower, rewritten.value, instanceId);
+    if (ANIMATION_NAME_PROPS.has(propLower)) {
+      nextValue = rewriteValueNames(nextValue, keyframes);
+    }
+    declaration.value = nextValue;
   });
 
   if (diagnostics.length > 0) {

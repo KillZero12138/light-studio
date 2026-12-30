@@ -88,6 +88,7 @@ export function buildThemeTokensSnapshot(
   }
 
   const cssVariables: Record<string, string> = {
+    ...familyTokens,
     '--psb-bg': pal.bg,
     '--psb-bg-alt': pal.bgAlt,
     '--psb-ink': pal.ink,
@@ -104,7 +105,6 @@ export function buildThemeTokensSnapshot(
     '--psb-radius-sm': rad.btn,
     '--psb-scale-mul': String(sc.mul),
     '--psb-ease-editorial': 'cubic-bezier(0.22,1,0.36,1)',
-    ...familyTokens,
   };
 
   return {

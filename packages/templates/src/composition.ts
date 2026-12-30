@@ -6,6 +6,8 @@
  */
 import { PageCompositionSchema, type PageComposition } from '@psb/core-schema';
 
+import { loadBlockVariants } from './block-load.js';
+import { validateParamsValue, type BlockManifest } from './block-manifest.js';
 import { diagnostic } from './diagnostics.js';
 import { computeManifestDigest, loadStyleFamily } from './family.js';
 import type { FamilyManifest } from './family.js';
@@ -51,6 +53,57 @@ function caseCollisions(names: string[]): string[][] {
   return [...groups.values()].filter((group) => new Set(group).size > 1);
 }
 
+export function validateCompositionEntryAgainstManifest(
+  composition: PageComposition,
+  entry: PageComposition['entries'][number],
+  manifest: BlockManifest | undefined,
+): { readonly field: string; readonly reason: string } | null {
+  if (manifest === undefined) {
+    return { field: 'entries', reason: 'entry-unregistered' };
+  }
+  const variant = manifest.variants.find((candidate) => candidate.id === entry.variantId);
+  if (variant === undefined) {
+    return { field: 'entries.variantId', reason: 'variant-missing' };
+  }
+  const paramsValid =
+    variant.paramsSchema === undefined
+      ? Object.keys(entry.params).length === 0
+      : validateParamsValue(variant.paramsSchema, entry.params);
+  if (!paramsValid) {
+    return { field: 'entries.params', reason: 'params-invalid' };
+  }
+  if (!composition.pageKinds.every((kind) => manifest.pageKinds.includes(kind))) {
+    return { field: 'pageKinds', reason: 'page-kind-mismatch' };
+  }
+  const slotsValid = Object.entries(entry.bindingSlots).every(([name, slot]) =>
+    manifest.inputs.some(
+      (input) =>
+        input.name === name &&
+        (input.type === slot.type ||
+          (input.type === 'text' && slot.type === 'entity-field') ||
+          (['works', 'collection'].includes(input.type) &&
+            ['works', 'collection'].includes(slot.type))) &&
+        (!input.required || slot.required),
+    ),
+  );
+  if (!slotsValid) {
+    return { field: 'entries.bindingSlots', reason: 'binding-slots-invalid' };
+  }
+  const requiredCovered = manifest.inputs.every(
+    (input) =>
+      !input.required || input.type === 'context' || Object.hasOwn(entry.bindingSlots, input.name),
+  );
+  if (!requiredCovered) {
+    return { field: 'entries.bindingSlots', reason: 'required-input-missing' };
+  }
+  return null;
+}
+
+export interface CollectCompositionsOptions {
+  readonly preloadedManifests?: ReadonlyMap<string, BlockManifest>;
+  readonly onlyPreloadedManifests?: boolean;
+}
+
 /**
  * 校验族根下的组合资源：族登记 ∩ 磁盘，逐个复核；未登记文件与损坏文件只出诊断、不进列表。
  * 返回值只在本函数内使用（诊断随 registry 暴露；Result 成功态不携带 warning，D-051）。
@@ -58,6 +111,7 @@ function caseCollisions(names: string[]): string[][] {
 export async function collectCompositions(
   source: ResourceSource,
   family: FamilyManifest,
+  options?: CollectCompositionsOptions,
 ): Promise<{
   listings: CompositionListing[];
   recipes: CompositionRecipeListing[];
@@ -65,6 +119,12 @@ export async function collectCompositions(
 }> {
   const diagnostics: Diagnostic[] = [];
   const recipes: CompositionRecipeListing[] = [];
+  const manifestCache = new Map<string, BlockManifest | null>();
+  if (options?.preloadedManifests !== undefined) {
+    for (const [key, manifest] of options.preloadedManifests.entries()) {
+      manifestCache.set(key, manifest);
+    }
+  }
   const diskNames = ((await source.listDir(COMPOSITIONS_DIR)) ?? []).filter(
     (name) => !name.startsWith('.') && name.endsWith('.json'),
   );
@@ -105,13 +165,24 @@ export async function collectCompositions(
       );
       continue;
     }
+    let text: string;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/u, '');
+    } catch {
+      diagnostics.push(compositionInvalid(compositionPath, entry.id, COMPOSITIONS_DIR, 'encoding'));
+      continue;
+    }
     let raw: unknown;
     try {
-      raw = JSON.parse(new TextDecoder().decode(bytes));
+      raw = JSON.parse(text);
     } catch {
       diagnostics.push(
         compositionInvalid(compositionPath, entry.id, COMPOSITIONS_DIR, 'composition-json-parse'),
       );
+      continue;
+    }
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      diagnostics.push(compositionInvalid(compositionPath, entry.id, 'schema', 'schema'));
       continue;
     }
     const parsed = PageCompositionSchema.safeParse(raw);
@@ -139,6 +210,39 @@ export async function collectCompositions(
     if (unregisteredEntry !== undefined) {
       diagnostics.push(
         compositionInvalid(compositionPath, entry.id, 'entries', 'entry-unregistered'),
+      );
+      continue;
+    }
+    let entryProblem: { readonly field: string; readonly reason: string } | null = null;
+    for (const candidate of composition.entries) {
+      const key = `${candidate.blockId}@${candidate.blockVersion}`;
+      let manifest = manifestCache.get(key);
+      if (manifest === undefined) {
+        if (options?.onlyPreloadedManifests === true) {
+          manifest = null;
+        } else {
+          const loaded = await loadBlockVariants(
+            source,
+            { blockId: candidate.blockId, version: candidate.blockVersion },
+            { preloadedFamily: family },
+          );
+          manifest = loaded.ok ? (loaded.value[0]?.manifest ?? null) : null;
+        }
+        manifestCache.set(key, manifest);
+      }
+      const problem = validateCompositionEntryAgainstManifest(
+        composition,
+        candidate,
+        manifest ?? undefined,
+      );
+      if (problem !== null) {
+        entryProblem = problem;
+        break;
+      }
+    }
+    if (entryProblem !== null) {
+      diagnostics.push(
+        compositionInvalid(compositionPath, entry.id, entryProblem.field, entryProblem.reason),
       );
       continue;
     }
@@ -186,7 +290,11 @@ export async function listCompositions(
 /** Return validated recipe documents for callers that must instantiate compositions. */
 export async function listCompositionRecipes(
   source: ResourceSource,
-  options?: { readonly preloadedFamily?: FamilyManifest },
+  options?: {
+    readonly preloadedFamily?: FamilyManifest;
+    readonly preloadedManifests?: ReadonlyMap<string, BlockManifest>;
+    readonly onlyPreloadedManifests?: boolean;
+  },
 ): Promise<Result<readonly CompositionRecipeListing[]>> {
   const family =
     options?.preloadedFamily !== undefined
@@ -195,6 +303,13 @@ export async function listCompositionRecipes(
   if (!family.ok) {
     return family;
   }
-  const collected = await collectCompositions(source, family.value);
+  const collected = await collectCompositions(source, family.value, {
+    ...(options?.preloadedManifests === undefined
+      ? {}
+      : { preloadedManifests: options.preloadedManifests }),
+    ...(options?.onlyPreloadedManifests === undefined
+      ? {}
+      : { onlyPreloadedManifests: options.onlyPreloadedManifests }),
+  });
   return { ok: true, value: collected.recipes };
 }

@@ -173,6 +173,7 @@ const FORBIDDEN_HTML_TAGS = new Set([
   'link',
   'meta',
   'form',
+  'template',
 ]);
 
 const FORBIDDEN_HTML_ATTRS = new Set(['srcdoc', 'srcset', 'action', 'formaction']);
@@ -323,6 +324,7 @@ interface HtmlNode {
   tagName?: string;
   attrs?: Array<{ name: string; value: string }>;
   childNodes?: HtmlNode[];
+  content?: HtmlNode;
 }
 
 function validateCustomHtml(
@@ -349,8 +351,22 @@ function validateCustomHtml(
         failureReason = 'forbidden-html-attr';
         return;
       }
-      if (name === 'src' || name === 'poster') {
+      if (
+        name === 'src' ||
+        name === 'poster' ||
+        name === 'background' ||
+        name === 'data' ||
+        name === 'longdesc' ||
+        name === 'cite'
+      ) {
         if (hasForbiddenProtocolOrRemoteUrl(attr.value, false)) {
+          failureReason = 'unsafe-html-url';
+          return;
+        }
+      }
+      if (name === 'ping') {
+        const tokens = attr.value.trim().split(/\s+/u).filter(Boolean);
+        if (tokens.some((token) => hasForbiddenProtocolOrRemoteUrl(token, false))) {
           failureReason = 'unsafe-html-url';
           return;
         }
@@ -395,6 +411,9 @@ function validateCustomHtml(
     for (const child of node.childNodes ?? []) {
       inspect(child);
       if (failureReason !== null) return;
+    }
+    if (node.content !== undefined) {
+      inspect(node.content);
     }
   };
 
@@ -662,6 +681,12 @@ async function readProjectBlockVariantsInternal(
       diagnostics: [blockInvalid(targetId, ref.blockId, BLOCK_MANIFEST_FILE, 'block-json-parse')],
     };
   }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      diagnostics: [blockInvalid(targetId, ref.blockId, BLOCK_MANIFEST_FILE, 'schema')],
+    };
+  }
 
   const loose = raw as { manifestVersion?: unknown; renderContractVersion?: unknown };
   if (
@@ -732,10 +757,7 @@ async function readProjectBlockVariantsInternal(
       diagnostics: [blockInvalid(targetId, ref.blockId, 'provenance', 'provenance-rejected')],
     };
   }
-  if (
-    parsedManifest.digest !== undefined &&
-    parsedManifest.digest !== computeManifestDigest(raw as Record<string, unknown>)
-  ) {
+  if (parsedManifest.digest !== undefined && parsedManifest.digest !== computeManifestDigest(raw)) {
     return {
       ok: false,
       diagnostics: [blockInvalid(targetId, ref.blockId, 'digest', 'digest-mismatch')],

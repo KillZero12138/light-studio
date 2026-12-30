@@ -255,11 +255,16 @@ export const RuntimeAssetsSchema = z.array(RuntimeAssetIdSchema).superRefine((it
   }
 });
 
+const PreviewThumbnailPathSchema = z
+  .string()
+  .min(1)
+  .regex(/\.webp$/iu);
+
 export const BlockPreviewSchema = z
   .object({
-    thumbnail: z.string().min(1).optional(),
-    thumbnailDark: z.string().min(1).optional(),
-    thumbnailLight: z.string().min(1).optional(),
+    thumbnail: PreviewThumbnailPathSchema.optional(),
+    thumbnailDark: PreviewThumbnailPathSchema.optional(),
+    thumbnailLight: PreviewThumbnailPathSchema.optional(),
     sourceViewport: z.string().min(1).optional(),
   })
   .strict();

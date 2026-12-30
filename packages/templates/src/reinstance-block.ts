@@ -84,7 +84,12 @@ export function reinstanceBlock(
           attribute.name === 'list' ||
           attribute.name.startsWith('aria-')
         )
-          attribute.value = attribute.value.split(' ').map(token).join(' ');
+          attribute.value = attribute.value
+            .trim()
+            .split(/\s+/u)
+            .filter(Boolean)
+            .map(token)
+            .join(' ');
         else if (
           [
             'clip-path',
@@ -108,8 +113,20 @@ export function reinstanceBlock(
       rule.selector = selectorParser((selectors) => {
         selectors.walk((node) => {
           if (node.type === 'id') node.value = token(node.value);
-          if (node.type === 'attribute' && node.value !== undefined)
-            node.setValue(token(node.value), { quoteMark: '"' });
+          if (node.type === 'attribute' && node.value !== undefined) {
+            const attrName = String(node.attribute).toLowerCase();
+            const nextValue =
+              attrName === 'id' ||
+              attrName === 'href' ||
+              attrName === 'xlink:href' ||
+              attrName === 'for' ||
+              attrName === 'headers' ||
+              attrName === 'list' ||
+              attrName.startsWith('aria-')
+                ? node.value.trim().split(/\s+/u).filter(Boolean).map(token).join(' ')
+                : token(node.value);
+            node.setValue(nextValue, { quoteMark: '"' });
+          }
         });
       }).processSync(rule.selector);
     });

@@ -67,6 +67,7 @@ interface HtmlNode {
   parentNode?: HtmlNode | null;
   attrs?: Array<{ name: string; value: string }>;
   childNodes?: HtmlNode[];
+  content?: HtmlNode;
   value?: string;
 }
 export interface BlockImagePreloadCandidate {
@@ -419,6 +420,9 @@ export function hasNestedInteractiveNode(node: HtmlNode, insideInteractive = fal
   const nextInside = insideInteractive || interactive;
   for (const child of node.childNodes ?? []) {
     if (hasNestedInteractiveNode(child, nextInside)) return true;
+  }
+  if (node.content !== undefined && hasNestedInteractiveNode(node.content, nextInside)) {
+    return true;
   }
   return false;
 }
@@ -1437,6 +1441,9 @@ export function prepareBlockMarkup(
         }
       }
       node.childNodes = kept;
+    }
+    if (node.content !== undefined) {
+      walk(node.content);
     }
   };
   let css: string;

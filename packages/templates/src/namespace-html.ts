@@ -13,6 +13,7 @@ interface HtmlNode {
   tagName?: string;
   parentNode?: HtmlNode;
   childNodes?: HtmlNode[];
+  content?: HtmlNode;
   attrs?: Array<{ name: string; value: string }>;
   value?: string;
 }
@@ -57,6 +58,7 @@ const URL_FRAGMENT_ATTRIBUTES = new Set([
 function walk(node: HtmlNode, visit: (node: HtmlNode) => void): void {
   visit(node);
   for (const child of node.childNodes ?? []) walk(child, visit);
+  if (node.content !== undefined) walk(node.content, visit);
 }
 
 function mapReferenceList(value: string, ids: ReadonlyMap<string, string>): string | undefined {
@@ -127,6 +129,7 @@ export function namespaceHtml(html: string, options: NamespaceHtmlOptions): Resu
       retained.push(child);
     }
     if (node.childNodes !== undefined) node.childNodes = retained;
+    if (node.content !== undefined) rewriteNode(node.content);
 
     if (node.tagName === 'link') {
       const rel = node.attrs?.find((attribute) => attribute.name === 'rel')?.value ?? '';

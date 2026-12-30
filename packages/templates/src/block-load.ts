@@ -122,7 +122,7 @@ export async function validatePreviewResources(
         continue;
       }
       seen.add(candidate);
-      if (validateRelativePath(candidate) !== null) {
+      if (validateRelativePath(candidate) !== null || !/\.webp$/iu.test(candidate)) {
         return blockResource(manifestPath, blockId, candidate, 'invalid-path');
       }
       const fullPath = `${versionDir}/${candidate}`;
@@ -298,13 +298,19 @@ async function readBlockBundles(
   }
   let raw: unknown;
   try {
-    raw = JSON.parse(manifestText);
+    raw = JSON.parse(manifestText.replace(/^\uFEFF/u, ''));
   } catch {
     return {
       ok: false,
       diagnostics: [
         blockInvalid(manifestPath, ref.blockId, BLOCK_MANIFEST_FILE, 'block-json-parse'),
       ],
+    };
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      diagnostics: [blockInvalid(manifestPath, ref.blockId, BLOCK_MANIFEST_FILE, 'schema')],
     };
   }
 

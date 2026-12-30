@@ -8,6 +8,7 @@
  *    L7，packages.md §3）。这里也不读进程参数、不读自己的 package.json（G5）。
  * 3. **诊断只给证据，不给句子**：文案按 code 查表（AGENTS.md §3.3）。
  */
+import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, basename, resolve, sep } from 'node:path';
 
 import { PageKindSchema } from '@psb/core-schema';
@@ -18,7 +19,7 @@ import { diagnostic, toPosixPath } from './diagnostics.js';
 import { TEMPLATE_ID_MAX_LENGTH, TEMPLATE_ID_PATTERN, TemplateManifestSchema } from './manifest.js';
 import { scanStyleSource } from './scan.js';
 import { MODULE_TYPES, SLOT_NAMES } from './slots.js';
-import { listFiles, readTextIfExists } from './source.js';
+import { isWithinRoot, listFiles, readTextIfExists } from './source.js';
 import type { Result, TemplateBundle, TemplateStyle } from './types.js';
 
 /** `template.json` 的固定文件名（§3.1）。 */
@@ -78,12 +79,13 @@ export async function loadTemplate(
     ]);
   }
 
+  const cleanManifestText = manifestText.replace(/^\uFEFF/u, '');
   let raw: unknown;
   try {
-    raw = JSON.parse(manifestText);
+    raw = JSON.parse(cleanManifestText);
   } catch (error) {
     const position = jsonErrorPosition(error);
-    const line = position < 0 ? 0 : lineAt(manifestText, position);
+    const line = position < 0 ? 0 : lineAt(cleanManifestText, position);
     return fail(warnings, [
       diagnostic({
         code: 'template.invalid_json',
@@ -91,6 +93,16 @@ export async function loadTemplate(
         params: { path: manifestPath, line, reason: 'syntax' },
         target: manifestTarget,
         ...(line > 0 ? { evidence: { path: manifestPath, range: [line, line] } } : {}),
+      }),
+    ]);
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return fail(warnings, [
+      diagnostic({
+        code: 'template.invalid_json',
+        severity: 'error',
+        params: { path: manifestPath, line: 0, reason: 'schema:' },
+        target: manifestTarget,
       }),
     ]);
   }
@@ -260,7 +272,7 @@ export async function loadTemplate(
   }
 
   const assets = await listFiles(resolve(root, ASSETS_DIRECTORY));
-  const rendererScript = await readTextIfExists(resolve(root, RENDERER_FILE));
+  const rendererScript = await readInside(root, RENDERER_FILE);
   const bundle: TemplateBundle = {
     dir: root,
     manifest,
@@ -350,13 +362,36 @@ function invalidId(
   });
 }
 
-/** 读模板根内的文件；解析结果跑出根目录时当作不存在（防 `../../etc/passwd`）。 */
+/** 读模板根内的常规文件；解析结果或 realpath 跑出根目录时当作不存在（防 `../../etc/passwd` 与软链越界）。 */
 async function readInside(root: string, entry: string): Promise<string | null> {
+  if (isAbsolute(entry)) {
+    return null;
+  }
   const absolute = resolve(root, entry);
   if (absolute !== root && !absolute.startsWith(root + sep)) {
     return null;
   }
-  return readTextIfExists(absolute);
+  try {
+    const [resolvedRoot, resolvedFile] = await Promise.all([realpath(root), realpath(absolute)]);
+    if (!isWithinRoot(resolvedRoot, resolvedFile)) {
+      return null;
+    }
+    const info = await stat(resolvedFile);
+    if (!info.isFile()) {
+      return null;
+    }
+    return readTextIfExists(resolvedFile);
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      ((error as { code?: unknown }).code === 'ENOENT' ||
+        (error as { code?: unknown }).code === 'ENOTDIR')
+    ) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 /** 失败结果的统一出口：已累积的 warning 一并带回，不丢证据。 */

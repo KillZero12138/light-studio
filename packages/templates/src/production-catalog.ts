@@ -1,8 +1,7 @@
-import { validateParamsValue } from './block-manifest.js';
 import type { BlockManifest } from './block-manifest.js';
 import { loadBlock, loadBlockVariants } from './block-load.js';
 import type { BlockRef } from './block-load.js';
-import { listCompositionRecipes } from './composition.js';
+import { listCompositionRecipes, validateCompositionEntryAgainstManifest } from './composition.js';
 import type { PageComposition } from '@psb/core-schema';
 import { loadStyleFamily } from './family.js';
 import type { ResourceSource } from './source.js';
@@ -34,27 +33,14 @@ function compositionUsesValidatedBlocks(
   composition: PageComposition,
   manifests: ReadonlyMap<string, BlockManifest>,
 ): boolean {
-  return composition.entries.every((entry) => {
-    const manifest = manifests.get(`${entry.blockId}@${entry.blockVersion}`);
-    const variant = manifest?.variants.find((candidate) => candidate.id === entry.variantId);
-    return (
-      manifest !== undefined &&
-      variant !== undefined &&
-      variant.paramsSchema !== undefined &&
-      validateParamsValue(variant.paramsSchema, entry.params) &&
-      composition.pageKinds.every((kind) => manifest.pageKinds.includes(kind)) &&
-      Object.entries(entry.bindingSlots).every(([name, slot]) =>
-        manifest.inputs.some(
-          (input) =>
-            input.name === name &&
-            (input.type === slot.type ||
-              (input.type === 'text' && slot.type === 'entity-field') ||
-              (['works', 'collection'].includes(input.type) &&
-                ['works', 'collection'].includes(slot.type))),
-        ),
-      )
-    );
-  });
+  return composition.entries.every(
+    (entry) =>
+      validateCompositionEntryAgainstManifest(
+        composition,
+        entry,
+        manifests.get(`${entry.blockId}@${entry.blockVersion}`),
+      ) === null,
+  );
 }
 
 /**
@@ -177,6 +163,8 @@ export async function loadProductionFamilyCatalog(
 
   const compositionResult = await listCompositionRecipes(source, {
     preloadedFamily: family.value,
+    preloadedManifests: manifests,
+    onlyPreloadedManifests: true,
   });
   if (!compositionResult.ok) {
     return compositionResult;
