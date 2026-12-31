@@ -483,7 +483,7 @@ describe('D2-A 界面组件四语覆盖、SVG 按钮轮廓与只读保护', () =
       }),
     );
     expect(lockedHtml).toMatch(
-      /aria-checked="false"[^>]*data-psb="settings-default-lightbox-switch"[^>]*disabled=""/u,
+      /(?:role="switch"[^>]*aria-disabled="true"[^>]*aria-checked="false"[^>]*data-psb="settings-default-lightbox-switch"|aria-checked="false"[^>]*data-psb="settings-default-lightbox-switch"[^>]*disabled="")/u,
     );
 
     const v1Html = renderToStaticMarkup(
