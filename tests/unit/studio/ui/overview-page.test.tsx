@@ -58,6 +58,12 @@ function renderWithImages(node: React.ReactElement): string {
   return renderToStaticMarkup(createElement(ImageStoreContext.Provider, { value: store }, node));
 }
 
+function expectedLocalDateTime(iso: string): string {
+  const date = new Date(iso);
+  const pad2 = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
 afterEach(() => {
   setUiLanguage('zh-CN');
 });
@@ -176,7 +182,8 @@ describe('ProjectOverviewPage（1:1 原型对齐）', () => {
     expect(html).not.toContain('schemaVersion');
     expect(html).not.toContain('v2');
     expect(html).toContain('保存作品 标题');
-    expect(html).toContain('2026-12-08 19:40');
+    expect(html).toContain(expectedLocalDateTime('2026-12-08T19:40:00+08:00'));
+    expect(html).not.toContain('2026-12-08T19:40:00+08:00');
     expect(html).toContain('林晚');
     expect(html).not.toContain('content/works/');
     expect(html).not.toContain('01JD8Q2W3X4Y5Z6A7B8C9DW001');
