@@ -5,8 +5,9 @@
  * - `.photo-contact-sheet` 接触印样无文件名/格式标签，点击触发灯箱，上限 12 张；
  * - 站点抬头不泄露内部版本号（v2）与模板内码，变更记录清洗哈希 / CLI 命令 / ULID 与内部路径。
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
+import { setUiLanguage } from '../../../../apps/studio/src/ui/app/messages.js';
 import { createElement, renderToStaticMarkup } from '../../../../apps/studio/src/ui/testing.js';
 import { ProjectOverviewPage } from '../../../../apps/studio/src/ui/routes/ProjectOverviewPage.js';
 import { formatCommitSummary } from '../../../../apps/studio/src/ui/routes/project-overview-model.js';
@@ -56,6 +57,10 @@ function renderWithImages(node: React.ReactElement): string {
   });
   return renderToStaticMarkup(createElement(ImageStoreContext.Provider, { value: store }, node));
 }
+
+afterEach(() => {
+  setUiLanguage('zh-CN');
+});
 
 describe('ProjectOverviewPage（1:1 原型对齐）', () => {
   it('渲染 .overview-wrap、4 格 .stat-strip 与无文件名标签的 .photo-contact-sheet', () => {
@@ -136,6 +141,7 @@ describe('ProjectOverviewPage（1:1 原型对齐）', () => {
     expect(emptyHtml).toContain('data-psb="overview-empty-import"');
     expect(emptyHtml).toContain('href="#/import"');
     expect(emptyHtml).not.toContain('data-psb="overview-contact-sheet"');
+    expect(emptyHtml).not.toContain('data-psb="overview-viewall"');
   });
 
   it('不露出工程版本号与模板内码；.overview-right 时间线展示清洗记录与三态', () => {
@@ -158,6 +164,8 @@ describe('ProjectOverviewPage（1:1 原型对齐）', () => {
       }),
     );
     expect(html).toContain('data-psb="overview-toggle-changelog"');
+    expect(html).toContain('data-psb="overview-close-changelog"');
+    expect(html).toContain('overview-changelog-toggle-label');
     expect(html).toContain('aria-controls="overview-right-pane"');
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain('class="overview-right"');
@@ -194,5 +202,22 @@ describe('ProjectOverviewPage（1:1 原型对齐）', () => {
       }),
     );
     expect(emptyTimelineHtml).toContain('还没有改动记录');
+  });
+
+  it('英文界面下主区、接触印样按钮与右侧时间线统一使用英文文案', () => {
+    setUiLanguage('en');
+    const html = renderWithImages(
+      createElement(ProjectOverviewPage, {
+        project: PROJECT,
+        counts: COUNTS,
+        assets: ASSETS,
+        timeline: { status: 'ready', commits: [] },
+      }),
+    );
+    expect(html).toContain('aria-label="Preview 夜雨站台"');
+    expect(html).toContain('Recent changes');
+    expect(html).toContain('No change records yet');
+    expect(html).not.toContain('预览 夜雨站台');
+    expect(html).not.toContain('还没有改动记录');
   });
 });
